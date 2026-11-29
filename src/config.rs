@@ -113,7 +113,7 @@ impl AppConfig {
             edge_resistance_tv: 180,
             clipboard_sync: true,
             auto_internal_on_tv: false,
-            debug_log: false,
+            debug_log: true,
             tv_monitor_hint: "Mi Monitor".to_string(),
             tv_edge_side: EdgeSide::Left,
             dp_input: 29,
@@ -413,6 +413,7 @@ mod tests {
         assert_eq!(cfg.edge_resistance_tv, 0);
         assert!(!cfg.clipboard_sync);
         assert!(cfg.auto_internal_on_tv);
+        assert!(cfg.debug_log);
         assert_eq!(cfg.tv_edge_side, EdgeSide::Right);
         // Required action ignores empty value; optional action clears cleanly
         assert!(cfg.keymap.get(KeyAction::ReturnDp).is_some());

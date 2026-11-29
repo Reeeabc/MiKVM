@@ -18,6 +18,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const SETTINGS_CLASS: &str = "MiKVMSettingsWnd";
@@ -31,14 +32,17 @@ const ID_BTN_SAVE: i32 = 207;
 const ID_BTN_CANCEL: i32 = 208;
 const ID_BTN_KEYMAP: i32 = 209;
 const ID_LBL_GUIDE: i32 = 210;
+const ID_BTN_OPEN_LOG: i32 = 211;
 const ID_LBL_CHK_TAKEOVER: i32 = 214;
 const ID_LBL_CHK_AUTOSTART: i32 = 216;
 const ID_CHK_EDGE: i32 = 220;
 const ID_CHK_CLIP: i32 = 221;
 const ID_CHK_AUTO_INT: i32 = 222;
+const ID_CHK_DEBUG_LOG: i32 = 223;
 const ID_LBL_CHK_EDGE: i32 = 230;
 const ID_LBL_CHK_CLIP: i32 = 231;
 const ID_LBL_CHK_AUTO_INT: i32 = 232;
+const ID_LBL_CHK_DEBUG_LOG: i32 = 233;
 const ID_EDIT_RES_PC: i32 = 240;
 const ID_EDIT_RES_TV: i32 = 241;
 const WM_TEST_DONE: u32 = WM_APP + 50;
@@ -111,7 +115,7 @@ where
         let sc = |v: f32| (v * s).round() as i32;
 
         let cw = sc(468.0);
-        let ch = sc(512.0);
+        let ch = sc(540.0);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         let mut wr = RECT { left: 0, top: 0, right: cw, bottom: ch };
         AdjustWindowRectEx(&mut wr, style, 0, 0);
@@ -155,7 +159,7 @@ where
 
         let pad = sc(20.0);
         let inner = cw - pad * 2;
-        let (addr, auto_to, edge_sw, res_pc, res_tv, clip_sync, auto_int, guide) = cfg
+        let (addr, auto_to, edge_sw, res_pc, res_tv, clip_sync, auto_int, debug_log, guide) = cfg
             .lock()
             .map(|c| {
                 (
@@ -166,6 +170,7 @@ where
                     c.edge_resistance_tv,
                     c.clipboard_sync,
                     c.auto_internal_on_tv,
+                    c.debug_log,
                     c.keymap.summary_text(),
                 )
             })
@@ -178,6 +183,7 @@ where
                     180,
                     true,
                     false,
+                    true,
                     crate::keymap::KeyMap::default().summary_text(),
                 )
             });
@@ -222,10 +228,11 @@ where
         let chk_clip = make_checkbox("电脑 ↔ 电视剪贴板按需同步（自动过滤密码隐私）", sc(152.0), ID_CHK_CLIP, ID_LBL_CHK_CLIP);
         let chk_int = make_checkbox("切电视时自动临时切为「仅电脑屏幕」（回 DP 还原）", sc(180.0), ID_CHK_AUTO_INT, ID_LBL_CHK_AUTO_INT);
         let chk_as = make_checkbox("Windows 开机自动启动", sc(208.0), ID_CHK_AUTOSTART, ID_LBL_CHK_AUTOSTART);
+        let chk_dbg = make_checkbox("记录诊断日志（同目录 mikvm.log，排查问题用）", sc(236.0), ID_CHK_DEBUG_LOG, ID_LBL_CHK_DEBUG_LOG);
 
         // Edge resistance section placed cleanly below all checkboxes with ample spacing
-        make_ctrl("STATIC", "撞边推力（0~300，越大越防误触，0 为一碰即过）：", 0, 0, pad, sc(240.0), inner, sc(20.0), 0);
-        let res_y = sc(264.0);
+        make_ctrl("STATIC", "撞边推力（0~300，越大越防误触，0 为一碰即过）：", 0, 0, pad, sc(268.0), inner, sc(20.0), 0);
+        let res_y = sc(292.0);
         make_ctrl("STATIC", "电脑 → 电视：", 0, 0, pad, res_y + sc(3.0), sc(98.0), sc(22.0), 0);
         make_ctrl("EDIT", &res_pc.to_string(), WS_EX_CLIENTEDGE, ES_AUTOHSCROLL | WS_TABSTOP, pad + sc(100.0), res_y, sc(68.0), sc(25.0), ID_EDIT_RES_PC);
         make_ctrl("STATIC", "电视 → 电脑：", 0, 0, pad + sc(196.0), res_y + sc(3.0), sc(98.0), sc(22.0), 0);
@@ -236,12 +243,14 @@ where
         SendMessageW(chk_clip, BM_SETCHECK, if clip_sync { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
         SendMessageW(chk_int, BM_SETCHECK, if auto_int { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
         SendMessageW(chk_as, BM_SETCHECK, if is_autostart_enabled() { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
+        SendMessageW(chk_dbg, BM_SETCHECK, if debug_log { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
 
-        make_ctrl("STATIC", &guide, 0, WS_BORDER, pad, sc(302.0), inner, sc(146.0), ID_LBL_GUIDE);
+        make_ctrl("STATIC", &guide, 0, WS_BORDER, pad, sc(330.0), inner, sc(146.0), ID_LBL_GUIDE);
 
-        make_ctrl("BUTTON", "自定义快捷键...", 0, WS_TABSTOP, pad, ch - sc(46.0), sc(126.0), sc(32.0), ID_BTN_KEYMAP);
-        make_ctrl("BUTTON", "保存", 0, BS_DEFPUSHBUTTON | WS_TABSTOP, cw - pad - sc(168.0), ch - sc(46.0), sc(78.0), sc(32.0), ID_BTN_SAVE);
-        make_ctrl("BUTTON", "取消", 0, WS_TABSTOP, cw - pad - sc(82.0), ch - sc(46.0), sc(82.0), sc(32.0), ID_BTN_CANCEL);
+        make_ctrl("BUTTON", "自定义快捷键...", 0, WS_TABSTOP, pad, ch - sc(46.0), sc(118.0), sc(32.0), ID_BTN_KEYMAP);
+        make_ctrl("BUTTON", "打开日志", 0, WS_TABSTOP, pad + sc(126.0), ch - sc(46.0), sc(78.0), sc(32.0), ID_BTN_OPEN_LOG);
+        make_ctrl("BUTTON", "保存", 0, BS_DEFPUSHBUTTON | WS_TABSTOP, cw - pad - sc(160.0), ch - sc(46.0), sc(76.0), sc(32.0), ID_BTN_SAVE);
+        make_ctrl("BUTTON", "取消", 0, WS_TABSTOP, cw - pad - sc(76.0), ch - sc(46.0), sc(76.0), sc(32.0), ID_BTN_CANCEL);
 
         SETTINGS_STATE.with(|c| {
             *c.borrow_mut() = Some(SettingsState {
@@ -322,7 +331,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                 | ID_LBL_CHK_AUTOSTART
                 | ID_LBL_CHK_EDGE
                 | ID_LBL_CHK_CLIP
-                | ID_LBL_CHK_AUTO_INT => {
+                | ID_LBL_CHK_AUTO_INT
+                | ID_LBL_CHK_DEBUG_LOG => {
                     let chk_id = id - 10;
                     let chk = GetDlgItem(hwnd, chk_id);
                     if !chk.is_null() {
@@ -414,6 +424,28 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     }
                     0
                 }
+                ID_BTN_OPEN_LOG => {
+                    let target = crate::diag::log_path().and_then(|p| {
+                        if p.exists() {
+                            Some(p)
+                        } else {
+                            p.parent().map(|d| d.to_path_buf())
+                        }
+                    });
+                    if let Some(path) = target {
+                        let op_w = to_wide("open");
+                        let file_w = to_wide(&path.to_string_lossy());
+                        ShellExecuteW(
+                            hwnd,
+                            op_w.as_ptr(),
+                            file_w.as_ptr(),
+                            ptr::null(),
+                            ptr::null(),
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                    0
+                }
                 ID_BTN_SAVE => {
                     let raw = get_edit_text(hwnd, ID_EDIT_ADDR);
                     let addr = AppConfig::normalize_address(&raw);
@@ -424,6 +456,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     let clip_sync = SendMessageW(GetDlgItem(hwnd, ID_CHK_CLIP), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     let auto_int = SendMessageW(GetDlgItem(hwnd, ID_CHK_AUTO_INT), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     let auto_start = SendMessageW(GetDlgItem(hwnd, ID_CHK_AUTOSTART), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+                    let debug_log = SendMessageW(GetDlgItem(hwnd, ID_CHK_DEBUG_LOG), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
 
                     let cb: Option<Box<dyn Fn()>> = SETTINGS_STATE.with(|c| {
                         let mut b = c.borrow_mut();
@@ -443,6 +476,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                                 }
                                 cfg.clipboard_sync = clip_sync;
                                 cfg.auto_internal_on_tv = auto_int;
+                                cfg.debug_log = debug_log;
                                 cfg.save();
                             }
                             set_autostart(auto_start);
@@ -450,6 +484,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         }
                         None
                     });
+                    crate::diag::set_enabled(debug_log);
                     DestroyWindow(hwnd);
                     if let Some(f) = cb {
                         f();

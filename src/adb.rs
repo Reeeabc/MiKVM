@@ -73,6 +73,7 @@ pub struct DeviceController {
     daemon: Mutex<Option<DaemonProc>>,
     jars_verified: Mutex<bool>,
     keep_warm: AtomicBool,
+    daemon_fail_logged: AtomicBool,
     cached_bl: AtomicI32,
     cached_vol: AtomicI32,
     queue: Mutex<SliderQueue>,
@@ -90,6 +91,7 @@ impl DeviceController {
             daemon: Mutex::new(None),
             jars_verified: Mutex::new(false),
             keep_warm: AtomicBool::new(false),
+            daemon_fail_logged: AtomicBool::new(false),
             cached_bl: AtomicI32::new(-1),
             cached_vol: AtomicI32::new(-1),
             queue: Mutex::new(SliderQueue::default()),
@@ -183,6 +185,7 @@ impl DeviceController {
 
     pub fn run_adb(&self, args: &[&str], timeout_ms: u64) -> (i32, String, String) {
         if !self.adb_path.exists() {
+            diag_log!("ADB", "adb.exe not found at {}", self.adb_path.display());
             return (-1, String::new(), "adb.exe not found".to_string());
         }
         let mut child = match Command::new(&self.adb_path)
@@ -194,7 +197,10 @@ impl DeviceController {
             .spawn()
         {
             Ok(c) => c,
-            Err(e) => return (-1, String::new(), e.to_string()),
+            Err(e) => {
+                diag_log!("ADB", "spawn failed ({:?}): {}", args.first(), e);
+                return (-1, String::new(), e.to_string());
+            }
         };
 
         let mut stdout = child.stdout.take();
@@ -215,11 +221,13 @@ impl DeviceController {
         });
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut timed_out = false;
         let code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code().unwrap_or(-1),
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        timed_out = true;
                         let _ = child.kill();
                         let _ = child.wait();
                         break -1;
@@ -232,6 +240,14 @@ impl DeviceController {
 
         let out_str = out_handle.join().unwrap_or_default();
         let err_str = err_handle.join().unwrap_or_default();
+        if timed_out {
+            diag_log!(
+                "ADB",
+                "command timed out ({}ms): {:?}",
+                timeout_ms,
+                args.iter().take(4).collect::<Vec<_>>()
+            );
+        }
         (code, out_str, err_str)
     }
 
@@ -249,8 +265,19 @@ impl DeviceController {
         let combined = format!("{} {}", out, err).to_ascii_lowercase();
         if combined.contains("connected to") || combined.contains("already connected") {
             let (_, st2, _) = self.run_adb(&["-s", addr, "get-state"], 2500);
-            return st2.trim() == "device";
+            if st2.trim() == "device" {
+                return true;
+            }
+            diag_log!("ADB", "connect {} post-state={}", addr, st2.trim());
+            return false;
         }
+        diag_log!(
+            "ADB",
+            "connect {} failed: {} {}",
+            addr,
+            out.trim(),
+            err.trim()
+        );
         false
     }
 
@@ -335,7 +362,10 @@ impl DeviceController {
             if p.exists() {
                 if let Some(s) = p.to_str() {
                     let remote = format!("/data/local/tmp/{}", name);
-                    let _ = self.run_adb(&["-s", &addr, "push", s, &remote], 6000);
+                    let (rc, _, err) = self.run_adb(&["-s", &addr, "push", s, &remote], 6000);
+                    if rc != 0 {
+                        diag_log!("ADB", "push {} failed rc={} err={}", name, rc, err.trim());
+                    }
                 }
             }
         }
@@ -388,11 +418,19 @@ impl DeviceController {
         let mut stdout = BufReader::new(stdout_raw);
         let mut ready_line = String::new();
         if stdout.read_line(&mut ready_line).unwrap_or(0) > 0 && ready_line.trim() == "READY" {
+            self.daemon_fail_logged.store(false, Ordering::Relaxed);
             *guard = Some(DaemonProc { child, stdin, stdout });
             true
         } else {
             let _ = child.kill();
             let _ = child.wait();
+            if !self.daemon_fail_logged.swap(true, Ordering::Relaxed) {
+                diag_log!(
+                    "ADB",
+                    "MiTVDaemon unavailable (rootless or failed), first_line='{}'",
+                    ready_line.trim()
+                );
+            }
             false
         }
     }
@@ -718,21 +756,33 @@ impl DeviceController {
 
     pub fn switch_to_tv_desktop(&self) -> bool {
         if !self.ensure_connected() {
+            diag_log!("ADB", "switch_to_tv_desktop failed: disconnected");
             return false;
         }
-        let _ = self.shell("cmd input keyevent 3", 3500);
+        let (rc, _, err) = self.shell("cmd input keyevent 3", 3500);
+        if rc != 0 {
+            diag_log!("ADB", "switch_to_tv_desktop rc={} err={}", rc, err.trim());
+        } else {
+            diag_log!("ADB", "switch_to_tv_desktop ok");
+        }
         true
     }
 
     pub fn switch_to_external(&self, input_id: i32) -> bool {
         if !self.ensure_connected() {
+            diag_log!("ADB", "switch_to_external({}) failed: disconnected", input_id);
             return false;
         }
         let cmd = format!(
             "am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY -n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity --ei input {} -f 0x10000000",
             input_id
         );
-        let _ = self.shell(&cmd, 3500);
+        let (rc, _, err) = self.shell(&cmd, 3500);
+        if rc != 0 {
+            diag_log!("ADB", "switch_to_external({}) rc={} err={}", input_id, rc, err.trim());
+        } else {
+            diag_log!("ADB", "switch_to_external({}) ok", input_id);
+        }
         true
     }
 

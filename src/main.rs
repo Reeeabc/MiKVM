@@ -239,6 +239,7 @@ fn handle_source_click(src: SignalSource) {
             .unwrap_or_else(|_| (String::new(), true, 29, 23, 24));
 
         if !ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr) {
+            diag_log!("ERR", "switch {:?} aborted: cannot connect to {}", src, addr);
             let msg = Box::into_raw(Box::new(format!("无法连接到 {}", addr))) as LPARAM;
             unsafe {
                 PostMessageW(hwnd as HWND, WM_SHOW_BALLOON, 0, msg);
@@ -252,6 +253,7 @@ fn handle_source_click(src: SignalSource) {
                 let params = takeover.lock().ok().map(|to| to.start_control_params());
                 if let Some(p) = params {
                     if let Err(err_msg) = TakeoverSession::run_start_control_blocking(p) {
+                        diag_log!("ERR", "start control failed: {}", err_msg);
                         let msg = Box::into_raw(Box::new(err_msg)) as LPARAM;
                         unsafe {
                             PostMessageW(hwnd as HWND, WM_SHOW_BALLOON, 0, msg);
@@ -313,12 +315,15 @@ fn start_control_only() {
             let params = takeover.lock().ok().map(|to| to.start_control_params());
             if let Some(p) = params {
                 if let Err(e) = TakeoverSession::run_start_control_blocking(p) {
+                    diag_log!("ERR", "control-only start failed: {}", e);
                     let msg = Box::into_raw(Box::new(e)) as LPARAM;
                     unsafe {
                         PostMessageW(hwnd as HWND, WM_SHOW_BALLOON, 0, msg);
                     }
                 }
             }
+        } else {
+            diag_log!("ERR", "control-only aborted: cannot connect to {}", addr);
         }
         BUSY.store(false, Ordering::Release);
     });
@@ -796,14 +801,17 @@ fn main() {
     let loaded_cfg = AppConfig::load(cfg_path);
     let cli_debug = std::env::args().any(|a| a.eq_ignore_ascii_case("--debug-log"));
     diag::init(cfg_dir.join("mikvm.log"), loaded_cfg.debug_log || cli_debug);
+    diag::install_panic_hook();
     diag_log!(
         "APP",
-        "start addr={} edge={} res_pc={} res_tv={} auto_int={}",
+        "start ver={} addr={} edge={} res_pc={} res_tv={} auto_int={} debug={}",
+        env!("CARGO_PKG_VERSION"),
         loaded_cfg.tv_address,
         loaded_cfg.edge_switch,
         loaded_cfg.edge_resistance_pc,
         loaded_cfg.edge_resistance_tv,
-        loaded_cfg.auto_internal_on_tv
+        loaded_cfg.auto_internal_on_tv,
+        loaded_cfg.debug_log || cli_debug
     );
 
     let cfg = Arc::new(Mutex::new(loaded_cfg));

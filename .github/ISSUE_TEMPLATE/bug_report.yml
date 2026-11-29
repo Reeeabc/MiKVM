@@ -1,0 +1,58 @@
+name: 问题反馈 (Bug Report)
+description: 反馈 MiKVM 使用中遇到的异常、卡死、断连或多屏兼容问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！MiKVM 默认已在程序同目录记录诊断日志 `mikvm.log`（仅含局域网 IP，不含剪贴板文本与按键明文，满 512 KB 自动轮转）。
+        你可以在托盘浮窗点击 **「ADB 设置...」 → 「打开日志」** 快速找到日志文件。
+
+  - type: input
+    id: version
+    attributes:
+      label: MiKVM 版本
+      placeholder: 例如 v2.2.0 (full.zip / lite.zip / 源码编译)
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 设备与系统环境
+      description: 电脑系统版本、单屏/多屏排列方式、显示器型号、电视是否已 Root
+      placeholder: 例如 Windows 11 24H2，笔记本右侧扩展 Redmi G Pro 27U，电视免 Root
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      description: 请说明具体现象、大概发生时间（方便对照日志时间戳）及复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+        实际现象：...
+        预期现象：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 诊断日志（mikvm.log）
+      description: 请直接拖拽上传 mikvm.log（如有 mikvm.log.old 可一并附上），或粘贴问题发生时间点前后的关键日志片段；可自行隐去内网 IP 后段
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 相关配置（config.ini，可选）
+      description: 如涉及多屏/合盖/快捷键问题，可粘贴脱敏后的 config.ini 内容
+      render: ini
+    validations:
+      required: false

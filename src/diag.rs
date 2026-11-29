@@ -61,6 +61,21 @@ pub fn init(log_path: PathBuf, enabled: bool) {
     }
 }
 
+pub fn set_enabled(enabled: bool) {
+    let prev = ENABLED.swap(enabled, Ordering::AcqRel);
+    if prev != enabled {
+        if enabled {
+            log_line("INIT", "MiKVM diagnostic logging enabled");
+        } else {
+            log_error_always("INIT", "MiKVM diagnostic logging disabled by user");
+        }
+    }
+}
+
+pub fn log_path() -> Option<PathBuf> {
+    LOG_PATH.lock().ok().and_then(|g| g.clone())
+}
+
 #[inline]
 pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
@@ -96,12 +111,52 @@ pub fn log_line(tag: &str, msg: &str) {
     }
 }
 
+/// Writes critical diagnostics (such as fatal panics) even when `DebugLog=False`.
+pub fn log_error_always(tag: &str, msg: &str) {
+    if let Ok(g) = LOG_PATH.lock() {
+        if let Some(ref path) = *g {
+            append_line_to(path, tag, msg, MAX_LOG_BYTES);
+        }
+    }
+}
+
+/// Installs a panic hook that persists crash location and message to `mikvm.log`
+/// right before `panic = "abort"` terminates the process.
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let tname = thread.name().unwrap_or("unnamed");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        log_error_always(
+            "PANIC",
+            &format!("thread={} at={} msg={}", tname, loc, payload),
+        );
+    }));
+}
+
 #[macro_export]
 macro_rules! diag_log {
     ($tag:expr, $($arg:tt)*) => {
         if $crate::diag::is_enabled() {
             $crate::diag::log_line($tag, &format!($($arg)*));
         }
+    };
+}
+
+#[macro_export]
+macro_rules! diag_err {
+    ($tag:expr, $($arg:tt)*) => {
+        $crate::diag::log_error_always($tag, &format!($($arg)*));
     };
 }
 
@@ -161,5 +216,11 @@ mod tests {
         }
         log_line("TEST", "should never be written");
         assert!(!path.exists());
+
+        // Critical always-on error logging still persists even when DebugLog=False
+        log_error_always("PANIC", "fatal crash record");
+        let text = fs::read_to_string(&path).expect("read fatal record");
+        assert!(text.contains("[PANIC] fatal crash record"));
+        let _ = fs::remove_file(&path);
     }
 }

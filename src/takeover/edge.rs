@@ -83,14 +83,38 @@ impl TvEdgeSensor {
             "CLASSPATH=/data/local/tmp/MiTVEdge.jar /system/bin/app_process /data/local/tmp MiTVEdge {}",
             initial_side
         );
-        let started = Self::spawn_attempt(adb_path, addr, &rootless_cmd).or_else(|| {
-            // 2. Fallback to rooted uid 1000 system overlay
-            let rooted_cmd = format!(
-                "su 1000 -c 'CLASSPATH=/data/local/tmp/MiTVEdge.jar /system/bin/app_process /data/local/tmp MiTVEdge {}'",
-                initial_side
-            );
-            Self::spawn_attempt(adb_path, addr, &rooted_cmd)
-        });
+        let started = match Self::spawn_attempt(adb_path, addr, &rootless_cmd) {
+            Some(s) => {
+                diag_log!(
+                    "EDGE",
+                    "MiTVEdge started (rootless) side={} tv={}x{}",
+                    initial_side,
+                    TV_SCREEN_W.load(Ordering::Relaxed),
+                    TV_SCREEN_H.load(Ordering::Relaxed)
+                );
+                Some(s)
+            }
+            None => {
+                // 2. Fallback to rooted uid 1000 system overlay
+                let rooted_cmd = format!(
+                    "su 1000 -c 'CLASSPATH=/data/local/tmp/MiTVEdge.jar /system/bin/app_process /data/local/tmp MiTVEdge {}'",
+                    initial_side
+                );
+                let res = Self::spawn_attempt(adb_path, addr, &rooted_cmd);
+                if res.is_some() {
+                    diag_log!(
+                        "EDGE",
+                        "MiTVEdge started (uid 1000 fallback) side={} tv={}x{}",
+                        initial_side,
+                        TV_SCREEN_W.load(Ordering::Relaxed),
+                        TV_SCREEN_H.load(Ordering::Relaxed)
+                    );
+                } else {
+                    diag_log!("EDGE", "MiTVEdge failed to start (both rootless & uid 1000)");
+                }
+                res
+            }
+        };
 
         let (child, stdin, mut reader) = started?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -101,7 +125,12 @@ impl TvEdgeSensor {
             while !stop_r.load(Ordering::Relaxed) {
                 line.clear();
                 match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        if !stop_r.load(Ordering::Relaxed) {
+                            diag_log!("EDGE", "MiTVEdge sensor stream ended unexpectedly");
+                        }
+                        break;
+                    }
                     Ok(_) => {
                         let t = line.trim();
                         if t == "L" {
