@@ -754,16 +754,28 @@ pub fn parse_power_broadcast(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<PowerEv
 }
 
 /// Optional helper: temporarily switch Windows to "PC screen only" when entering TV mode,
-/// and restore the exact prior Extend display config when returning to DP.
+/// and restore the exact prior Extend display config when returning to DP (deferring until
+/// lid-open if the laptop lid is closed when returning to DP).
 #[derive(Default)]
 pub struct SavedDisplayConfig {
     paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
     switched_to_internal: bool,
+    pending_restore_on_lid_open: bool,
 }
 
 impl SavedDisplayConfig {
+    pub fn cancel_pending_restore(&mut self) {
+        self.pending_restore_on_lid_open = false;
+    }
+
+    pub fn has_pending_restore(&self) -> bool {
+        self.switched_to_internal && self.pending_restore_on_lid_open
+    }
+
     pub fn switch_to_internal_if_extended(&mut self, tv_hint: &str, lid_open: bool) -> bool {
+        // Re-entering a TV session cancels any deferred restore while keeping the saved snapshot intact.
+        self.pending_restore_on_lid_open = false;
         if self.switched_to_internal || !lid_open {
             return false;
         }
@@ -807,26 +819,69 @@ impl SavedDisplayConfig {
                 self.paths = paths;
                 self.modes = modes;
                 self.switched_to_internal = true;
+                self.pending_restore_on_lid_open = false;
+                diag_log!("DISP", "switched Extend -> Internal (saved {} paths)", self.paths.len());
                 return true;
             }
         }
         false
     }
 
+    /// Restores the saved Extend display topology immediately when `lid_open` is true.
+    /// If the laptop lid is currently closed, preserves the snapshot and marks restoration as
+    /// pending until the lid opens (returns `false` when deferred, `true` otherwise).
+    pub fn restore_or_defer(&mut self, lid_open: bool) -> bool {
+        if !self.switched_to_internal {
+            self.pending_restore_on_lid_open = false;
+            return true;
+        }
+        if !lid_open {
+            self.pending_restore_on_lid_open = true;
+            diag_log!(
+                "DISP",
+                "lid closed on DP return; deferring Extend restore until lid opens"
+            );
+            return false;
+        }
+        self.restore_if_needed();
+        true
+    }
+
+    /// Attempts to restore the saved Extend topology once; keeps the snapshot intact on failure
+    /// so a delayed retry can succeed if the internal panel is still waking up after lid-open.
+    pub fn try_restore_now(&mut self) -> bool {
+        if !self.switched_to_internal {
+            self.pending_restore_on_lid_open = false;
+            return true;
+        }
+        let ok = self.apply_saved_config();
+        if ok {
+            self.clear_saved_state();
+            diag_log!("DISP", "restored saved Extend display config");
+        } else {
+            diag_log!("DISP", "Extend display restore attempt failed (will retry if allowed)");
+        }
+        ok
+    }
+
     pub fn restore_if_needed(&mut self) {
         if !self.switched_to_internal {
+            self.pending_restore_on_lid_open = false;
             return;
         }
-        self.switched_to_internal = false;
-        let paths = std::mem::take(&mut self.paths);
-        let modes = std::mem::take(&mut self.modes);
+        let ok = self.apply_saved_config();
+        self.clear_saved_state();
+        diag_log!("DISP", "restore_if_needed done ok={}", ok);
+    }
+
+    fn apply_saved_config(&self) -> bool {
         unsafe {
-            let rc = if !paths.is_empty() && !modes.is_empty() {
+            let rc = if !self.paths.is_empty() && !self.modes.is_empty() {
                 SetDisplayConfig(
-                    paths.len() as u32,
-                    paths.as_ptr(),
-                    modes.len() as u32,
-                    modes.as_ptr(),
+                    self.paths.len() as u32,
+                    self.paths.as_ptr(),
+                    self.modes.len() as u32,
+                    self.modes.as_ptr(),
                     SDC_APPLY
                         | SDC_USE_SUPPLIED_DISPLAY_CONFIG
                         | SDC_ALLOW_CHANGES
@@ -835,16 +890,24 @@ impl SavedDisplayConfig {
             } else {
                 -1
             };
-            if rc != 0 {
-                let _ = SetDisplayConfig(
-                    0,
-                    ptr::null(),
-                    0,
-                    ptr::null(),
-                    SDC_APPLY | SDC_TOPOLOGY_EXTEND,
-                );
+            if rc == 0 {
+                return true;
             }
+            SetDisplayConfig(
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                SDC_APPLY | SDC_TOPOLOGY_EXTEND,
+            ) == 0
         }
+    }
+
+    fn clear_saved_state(&mut self) {
+        self.switched_to_internal = false;
+        self.pending_restore_on_lid_open = false;
+        self.paths.clear();
+        self.modes.clear();
     }
 }
 
@@ -959,5 +1022,41 @@ mod tests {
         let pt = topo.point_on_pc_edge(5000);
         assert_eq!(pt.x, 2545);
         assert_eq!(pt.y, 800);
+    }
+
+    #[test]
+    fn saved_display_defers_restore_when_lid_closed_and_cancels_on_reentry() {
+        let mut saved = SavedDisplayConfig::default();
+        assert!(!saved.has_pending_restore());
+        // Nothing saved yet -> restore_or_defer is a no-op even when lid is closed
+        assert!(saved.restore_or_defer(false));
+        assert!(!saved.has_pending_restore());
+
+        // Simulate having switched Extend -> Internal while lid was open
+        saved.switched_to_internal = true;
+        saved.paths.push(unsafe { std::mem::zeroed() });
+        saved.modes.push(unsafe { std::mem::zeroed() });
+
+        // Returning to DP while lid is closed must defer restore and preserve snapshot
+        assert!(!saved.restore_or_defer(false));
+        assert!(saved.has_pending_restore());
+        assert!(saved.switched_to_internal);
+        assert_eq!(saved.paths.len(), 1);
+        assert_eq!(saved.modes.len(), 1);
+
+        // Re-entering TV while still closed cancels pending restore without losing snapshot
+        assert!(!saved.switch_to_internal_if_extended("Mi Monitor", false));
+        assert!(!saved.has_pending_restore());
+        assert!(saved.switched_to_internal);
+        assert_eq!(saved.paths.len(), 1);
+
+        // Returning to DP while still closed defers again
+        assert!(!saved.restore_or_defer(false));
+        assert!(saved.has_pending_restore());
+
+        // Explicit cancel clears pending flag only
+        saved.cancel_pending_restore();
+        assert!(!saved.has_pending_restore());
+        assert!(saved.switched_to_internal);
     }
 }

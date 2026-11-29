@@ -38,6 +38,11 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+pub const TIMER_DEFERRED_DISPLAY_RESTORE: usize = 1;
+const LID_OPEN_RESTORE_INITIAL_MS: u32 = 650;
+const LID_OPEN_RESTORE_DEBOUNCE_MS: u32 = 250;
+const LID_OPEN_RESTORE_RETRY_MS: u32 = 1000;
+
 pub struct TakeoverSession {
     scrcpy_dir: PathBuf,
     adb_path: PathBuf,
@@ -56,6 +61,7 @@ pub struct TakeoverSession {
     lid_open: AtomicBool,
     topo: DisplayTopology,
     saved_display: SavedDisplayConfig,
+    display_restore_attempt: u8,
     sticky_keys: StickyKeysGuard,
     saved_pc_cursor: Option<POINT>,
     last_pc_hwnd: usize,
@@ -134,6 +140,7 @@ impl TakeoverSession {
             lid_open: AtomicBool::new(true),
             topo,
             saved_display: SavedDisplayConfig::default(),
+            display_restore_attempt: 0,
             sticky_keys: StickyKeysGuard::default(),
             saved_pc_cursor: None,
             last_pc_hwnd: 0,
@@ -247,6 +254,8 @@ impl TakeoverSession {
     pub fn on_control_ready_ui(&mut self, prefer_standby: bool) {
         self.recovering.store(false, Ordering::Release);
         self.suspended_was_active = false;
+        self.cancel_deferred_display_restore_timer();
+        self.saved_display.cancel_pending_restore();
         reset_dead_client_guard();
         self.sync_config();
         // Capture & persist the real Extend seam side BEFORE AutoInternalOnTv collapses to single-screen!
@@ -683,8 +692,26 @@ impl TakeoverSession {
 
     pub fn on_lid_state_changed(&mut self, is_open: bool) {
         let prev = self.lid_open.swap(is_open, Ordering::AcqRel);
-        if prev != is_open && self.mode().is_session_active() {
-            self.refresh_topology_and_reconcile();
+        if prev != is_open {
+            diag_log!(
+                "POWER",
+                "lid changed {} -> {} mode={:?} pending_restore={}",
+                prev,
+                is_open,
+                self.mode(),
+                self.saved_display.has_pending_restore()
+            );
+            if self.mode().is_session_active() {
+                self.refresh_topology_and_reconcile();
+            } else if is_open && self.saved_display.has_pending_restore() {
+                // Wait briefly for Windows CCD to finish waking the internal panel and applying
+                // its saved lid-open topology before restoring the user's prior Extend layout.
+                self.display_restore_attempt = 0;
+                self.schedule_deferred_display_restore(LID_OPEN_RESTORE_INITIAL_MS);
+            } else if !is_open {
+                // Keep pending_restore_on_lid_open intact for the next lid-open, just stop timer.
+                self.cancel_deferred_display_restore_timer();
+            }
         }
     }
 
@@ -693,7 +720,62 @@ impl TakeoverSession {
             self.refresh_topology_and_reconcile();
         } else {
             self.refresh_topology();
+            if self.is_lid_open()
+                && self.saved_display.has_pending_restore()
+                && self.display_restore_attempt == 0
+            {
+                // Windows CCD just finished switching topology after lid-open; debounce briefly
+                // then restore Extend right behind it.
+                self.schedule_deferred_display_restore(LID_OPEN_RESTORE_DEBOUNCE_MS);
+            }
         }
+    }
+
+    pub fn on_deferred_display_restore_ui(&mut self) {
+        self.kill_deferred_display_restore_timer();
+        if !self.is_lid_open()
+            || self.mode().is_session_active()
+            || !self.saved_display.has_pending_restore()
+        {
+            return;
+        }
+        if self.saved_display.try_restore_now() {
+            self.display_restore_attempt = 0;
+            self.refresh_topology();
+        } else if self.display_restore_attempt == 0 {
+            self.display_restore_attempt = 1;
+            self.schedule_deferred_display_restore(LID_OPEN_RESTORE_RETRY_MS);
+        } else {
+            self.display_restore_attempt = 0;
+            self.saved_display.restore_if_needed();
+            self.refresh_topology();
+        }
+    }
+
+    fn schedule_deferred_display_restore(&self, delay_ms: u32) {
+        if self.host_hwnd != 0 {
+            unsafe {
+                SetTimer(
+                    self.host_hwnd as HWND,
+                    TIMER_DEFERRED_DISPLAY_RESTORE,
+                    delay_ms,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn kill_deferred_display_restore_timer(&self) {
+        if self.host_hwnd != 0 {
+            unsafe {
+                KillTimer(self.host_hwnd as HWND, TIMER_DEFERRED_DISPLAY_RESTORE);
+            }
+        }
+    }
+
+    fn cancel_deferred_display_restore_timer(&mut self) {
+        self.display_restore_attempt = 0;
+        self.kill_deferred_display_restore_timer();
     }
 
     fn refresh_topology_and_reconcile(&mut self) {
@@ -961,6 +1043,16 @@ impl TakeoverSession {
         self.recovery_gen.fetch_add(1, Ordering::AcqRel);
         self.recovering.store(false, Ordering::Release);
         self.suspended_was_active = false;
+        self.cancel_deferred_display_restore_timer();
+        self.teardown_transport_keep_display();
+        self.saved_display.restore_or_defer(self.is_lid_open());
+    }
+
+    pub fn stop_for_exit(&mut self) {
+        self.recovery_gen.fetch_add(1, Ordering::AcqRel);
+        self.recovering.store(false, Ordering::Release);
+        self.suspended_was_active = false;
+        self.cancel_deferred_display_restore_timer();
         self.teardown_transport_keep_display();
         self.saved_display.restore_if_needed();
     }

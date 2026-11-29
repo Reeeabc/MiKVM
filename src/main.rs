@@ -33,8 +33,8 @@ use crate::gdi::{create_tray_icon, GdipGuard};
 use crate::lan_scan::{apply_rediscovered_address, rediscover_xiaomi_tv};
 use crate::settings_ui::show_settings_window;
 use crate::takeover::{
-    current_mode, handle_raw_input, TakeoverMode, TakeoverSession, WM_CONTROL_EXITED,
-    WM_CONTROL_READY, WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED,
+    current_mode, handle_raw_input, TakeoverMode, TakeoverSession, TIMER_DEFERRED_DISPLAY_RESTORE,
+    WM_CONTROL_EXITED, WM_CONTROL_READY, WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED,
     WM_TRIGGER_RETURN_DP, WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT,
     WM_TV_IP_UPDATED,
 };
@@ -417,7 +417,7 @@ fn exit_app() {
     });
     if let Some((hwnd, idle_icon, active_icon, lid_notify, takeover, dev)) = info {
         if let Ok(mut to) = takeover.lock() {
-            to.stop();
+            to.stop_for_exit();
         }
         dev.stop_daemon_now();
         unregister_lid_notification(lid_notify);
@@ -494,6 +494,19 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             update_tray_visual();
             0
+        }
+        WM_TIMER => {
+            if wp == TIMER_DEFERRED_DISPLAY_RESTORE {
+                let to_opt = with_host(|h| Arc::clone(&h.takeover));
+                if let Some(to) = to_opt {
+                    if let Ok(mut g) = to.lock() {
+                        g.on_deferred_display_restore_ui();
+                    }
+                }
+                update_tray_visual();
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_POWERBROADCAST => {
             if let Some(ev) = parse_power_broadcast(msg, wp, lp) {
@@ -825,7 +838,6 @@ fn main() {
         )
     };
 
-    let lid_notify = register_lid_notification(host_hwnd);
     let dark_tb = is_system_dark_mode();
     let idle_icon = create_tray_icon(false, dark_tb);
     let active_icon = create_tray_icon(true, dark_tb);
@@ -844,9 +856,14 @@ fn main() {
             takeover: Arc::clone(&takeover),
             idle_icon,
             active_icon,
-            lid_notify,
+            lid_notify: 0,
         });
     });
+
+    // Register after APP_HOST is populated so the initial synchronous/queued lid state
+    // notification is never dropped even if MiKVM starts while the laptop lid is closed.
+    let lid_notify = register_lid_notification(host_hwnd);
+    with_host(|h| h.lid_notify = lid_notify);
 
     let dev_for_flyout = Arc::clone(&dev);
     let takeover_for_flyout = Arc::clone(&takeover);
