@@ -64,19 +64,21 @@ MiKVM/
 │   └── screenshots/               # README showcase screenshots (flyout.jpg, settings.jpg, keymap.jpg)
 ├── extras/
 │   └── Fcitx5TvFix/               # Optional Xposed/Vector module source + signed Fcitx5TvFix-v1.0.0.apk (12.6 KB)
-├── .github/workflows/release.yml  # CI tests (34 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
+├── .github/
+│   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
+│   └── workflows/release.yml      # CI tests (35 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
 └── src/
-    ├── main.rs                    # Single-instance mutex, tray host, WM_INPUT/DISPLAY/POWER/SETTING hub
-    ├── diag.rs                    # Opt-in rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log)
+    ├── main.rs                    # Single-instance mutex, tray host, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
+    ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + panic hook
     ├── config.rs                  # config.ini loader/saver (UTF-8 BOM safe), theme query, PATH discovery, autostart
     ├── ddc.rs                     # Rootless DDC/CI VCP 0x10 brightness via dynamic dxva2.dll (MinGW & MSVC safe)
     ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + prop ranking
     ├── adb.rs                     # ADB runner, status query, force-reconnect, async persistent shell, DDC fallback, MiTVDaemon
     ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier), UHID mouse
-    ├── display.rs                 # QueryDisplayConfig topology, overlap seam_span, Xiaomi EDID 0xA961, lid/sleep/resume events
+    ├── display.rs                 # QueryDisplayConfig topology, overlap seam_span, Xiaomi EDID 0xA961, lid/sleep/resume & deferred Extend restore
     ├── clipboard.rs               # Win32 CF_UNICODETEXT sync with password-manager privacy format filtering
     ├── takeover/                  # Modular 4-state multi-screen KVM subsystem
-    │   ├── mod.rs                 # TakeoverSession state machine, lock-free StartControlParams, sleep/Wi-Fi/IP auto-recovery
+    │   ├── mod.rs                 # TakeoverSession state machine, lock-free StartControlParams, deferred lid-open Extend restore, auto-recovery
     │   ├── state.rs               # Shared lock-free atomics, TakeoverMode, HELD_MODS, SWALLOWED_VKS bitset
     │   ├── hooks.rs               # WH_KEYBOARD_LL, WH_MOUSE_LL (with dead-channel bailout), WM_INPUT, SendInput flush, StickyKeysGuard
     │   ├── edge.rs                # PC elastic edge trigger (with ghost overlap guard), TvEdgeSensor (MiTVEdge), 3.0x primed alignment
@@ -85,7 +87,7 @@ MiKVM/
     ├── keymap_ui.rs               # Native Win32 click-to-record shortcut editor (multi-monitor aware)
     ├── flyout.rs                  # Double-buffered GDI+ Win11 rounded flyout (Light/Dark theme auto-sync)
     ├── gdi.rs                     # GDI+ lifecycle guard, ThemePalette, custom vector icons, DWM dark titlebar
-    └── settings_ui.rs             # Native Win32 ADB, multi-screen edge resistance (0..300), and clipboard dialog
+    └── settings_ui.rs             # Native Win32 ADB, multi-screen edge resistance (0..300), clipboard, and diagnostic log toggle/viewer dialog
 ```
 
 ---
@@ -128,6 +130,7 @@ MiKVM/
    - Redmi G Pro 27U keeps DP HPD continuously active even when switched to Android TV. Use `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` + Xiaomi EDID `0xA961` / `"Mi Monitor"` matching to separate `visible_pc_monitors` from `tv_ghost_monitor`, deduplicating Clone/Duplicate mode by `source_key`.
    - `DisplayTopology::seam_span` computes the actual shared overlap interval between the TV ghost screen and all adjacent PC monitors on that seam (handling staggered dual-screen, top/bottom, and 3-screen layouts); both `compute_pc_entry_ratio_10k` and `DisplayTopology::point_on_pc_edge` map strictly against `seam_span`.
    - `persist_detected_edge_side()` auto-saves Extend-mode `TvEdgeSide` to `config.ini` whenever it changes (at startup, on `WM_DISPLAYCHANGE`, and BEFORE `AutoInternalOnTv` collapses to single-screen).
+   - **Deferred lid-open Extend restore**: When `AutoInternalOnTv=True` and the user returns to DP while the laptop lid is closed, `SavedDisplayConfig::restore_or_defer(false)` preserves the Extend snapshot instead of discarding it, and `TakeoverSession` restores Extend via a debounced `TIMER_DEFERRED_DISPLAY_RESTORE` (650ms initial / 250ms post-`WM_DISPLAYCHANGE` / 1000ms fallback retry) after `LidChanged(true)`. Register `register_lid_notification()` only after `APP_HOST` is populated so closed-lid startup receives initial lid state.
    - **Ghost trigger overlap guard**: `show_edge_trigger_window()` checks `rects_overlap()` and suppresses the invisible topmost ghost window (`LWA_ALPHA = 1`, non-click-through) if it ever intersects a visible PC monitor (prevents eating PC clicks during transient `SetDisplayConfig` races in `AutoInternalOnTv=True` mode).
    - Always position flyout / Settings / Keymap dialogs via `visible_work_area_for_cursor(...)` so UI never pops onto the invisible 27U primary ghost screen.
 
