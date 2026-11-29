@@ -11,7 +11,7 @@
 - **Tech Stack**: Pure **Rust** + native **Win32 / GDI+ / DWM / Raw Input / QueryDisplayConfig** with a single crate dependency (`windows-sys = "0.59"`). Direct TCP client to `scrcpy-server` (no `scrcpy.exe`, SDL3, or FFmpeg process!).
 - **Non-Negotiable Quality Targets**:
   - **Zero external runtime dependencies** (only built-in Windows system DLLs — never link MinGW runtime DLLs, VC++ redist, `.NET`, or WebView2).
-  - **Ultra-small binary**: ~550 KB stripped LTO release `.exe` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
+  - **Ultra-small binary**: ~560 KB stripped LTO release `.exe` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
   - **Ultra-low memory**: ~3–6 MB steady-state Private Working Set, **0% idle CPU**, **0 extra idle child processes** on both PC and TV.
 
 ---
@@ -63,23 +63,23 @@ MiKVM/
 │   ├── ARCHITECTURE.md            # Detailed human-facing architecture & macOS porting guide
 │   └── screenshots/               # README showcase screenshots (flyout.jpg, settings.jpg, keymap.jpg)
 ├── extras/
-│   └── Fcitx5TvFix/               # Optional Xposed/Vector module source fixing Fcitx5 on HyperOS TV
-├── .github/workflows/release.yml  # CI build + automatic dual-zip GitHub Release publisher
+│   └── Fcitx5TvFix/               # Optional Xposed/Vector module source + signed Fcitx5TvFix-v1.0.0.apk (12.6 KB)
+├── .github/workflows/release.yml  # CI tests (34 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
 └── src/
     ├── main.rs                    # Single-instance mutex, tray host, WM_INPUT/DISPLAY/POWER/SETTING hub
     ├── diag.rs                    # Opt-in rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log)
     ├── config.rs                  # config.ini loader/saver (UTF-8 BOM safe), theme query, PATH discovery, autostart
     ├── ddc.rs                     # Rootless DDC/CI VCP 0x10 brightness via dynamic dxva2.dll (MinGW & MSVC safe)
     ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + prop ranking
-    ├── adb.rs                     # ADB runner, status query, force-reconnect, DDC fallback, MiTVDaemon worker
-    ├── scrcpy_proto.rs            # Direct scrcpy-server 3.0+ TCP client, UHID mouse, primed burst, keys, clipboard
-    ├── display.rs                 # QueryDisplayConfig topology, Xiaomi EDID 0xA961, lid/sleep/resume power events
+    ├── adb.rs                     # ADB runner, status query, force-reconnect, async persistent shell, DDC fallback, MiTVDaemon
+    ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier), UHID mouse
+    ├── display.rs                 # QueryDisplayConfig topology, overlap seam_span, Xiaomi EDID 0xA961, lid/sleep/resume events
     ├── clipboard.rs               # Win32 CF_UNICODETEXT sync with password-manager privacy format filtering
     ├── takeover/                  # Modular 4-state multi-screen KVM subsystem
-    │   ├── mod.rs                 # TakeoverSession state machine, topology reconcile, sleep/Wi-Fi auto-recovery
+    │   ├── mod.rs                 # TakeoverSession state machine, lock-free StartControlParams, sleep/Wi-Fi/IP auto-recovery
     │   ├── state.rs               # Shared lock-free atomics, TakeoverMode, HELD_MODS, SWALLOWED_VKS bitset
-    │   ├── hooks.rs               # WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT Raw Input, SendInput flush, StickyKeysGuard
-    │   ├── edge.rs                # PC elastic edge trigger window, TvEdgeSensor (MiTVEdge), 3.0x primed alignment
+    │   ├── hooks.rs               # WH_KEYBOARD_LL, WH_MOUSE_LL (with dead-channel bailout), WM_INPUT, SendInput flush, StickyKeysGuard
+    │   ├── edge.rs                # PC elastic edge trigger (with ghost overlap guard), TvEdgeSensor (MiTVEdge), 3.0x primed alignment
     │   └── dp_watcher.rs          # Persistent-shell adb DP return watcher
     ├── keymap.rs                  # KeyChord, KeyAction (12 actions incl. ToggleFocus), parser/formatter, presets 1/2
     ├── keymap_ui.rs               # Native Win32 click-to-record shortcut editor (multi-monitor aware)
@@ -99,15 +99,19 @@ MiKVM/
 2. **Win32 Window Class Brush Lifetime**
    - Register each window class (`MiKVMSettingsWnd`, `MiKVMKeymapWnd`, `MiKVMEdgeTriggerWnd`, etc.) once via `std::sync::Once` with a permanent class `hbrBackground`. Never delete that class brush in `WM_DESTROY` (only delete per-instance `HFONT` / `WM_CTLCOLOR*` brushes), otherwise reopening a dialog renders with a freed brush.
 
-3. **Direct `scrcpy-server` Control Engine & Modifier Isolation (`HELD_MODS` + `SendInput` Flush)**
+3. **Direct `scrcpy-server` Control Engine, Zero-Block Async Writer & Modifier Isolation**
+   - **NEVER perform blocking TCP I/O, blocking subprocess waits, or long mutex locks on the UI thread or inside low-level hooks!** `ScrcpyControlClient` uses a bounded non-blocking `WriteQueue` (capacity 256, coalescing consecutive `MouseMove` deltas) drained by a dedicated writer thread over `Arc<TcpStream>` with a **`1200ms` write timeout** — this prevents `127.0.0.1` `adb forward` TCP Zero-Window Probing from stalling hooks and triggering Windows' 300ms `LowLevelHooksTimeout` eviction.
+   - **Exact-once `DisconnectNotifier`**: Both writer errors/timeouts and reader EOF MUST funnel through `DisconnectNotifier::notify_unexpected_disconnect()` + `socket.shutdown(Shutdown::Both)`. Never flip `alive = false` on a write error without invoking `on_disconnect()`, or the reader thread's `alive.swap(false)` will silently swallow `WM_CONTROL_EXITED`!
+   - **Lock-free connect & async teardown**: Extract `StartControlParams` under a brief lock and run `TakeoverSession::run_start_control_blocking` WITHOUT holding `takeover.lock()`. Keep `ScrcpyControlClient::close()` (2s bounded `adb forward --remove`), `stop_edge_sensor()`, and `start/stop_persistent_shell_async()` strictly off the UI thread.
    - Swallowing physical `Ctrl`/`Shift`/`Alt` keys in `WH_KEYBOARD_LL` prevents Windows from updating `GetAsyncKeyState`. Therefore `TvFocused`/`TvLocked` MUST track modifiers exclusively via lock-free `HELD_MODS` (`tv_held_mod_mask()` / `android_metastate_from_held()`), NEVER reading `GetAsyncKeyState` during TV capture!
    - Conversely, when switching PC → TV via a combo hotkey (e.g., `Ctrl+Alt+S` / `Ctrl+Shift+S`), call `release_pc_modifiers_and_swallow(true)` (`SendInput(KEYEVENTF_KEYUP)` + `0xFF` Alt/Win menu mask) *before* flipping `MODE_ATOMIC`, otherwise Windows gets stuck with `Ctrl`/`Shift` held down when the user releases the keys while in `TvFocused`!
    - Suppress Windows 5x-Shift StickyKeys popup via `StickyKeysGuard` (`SPI_SETSTICKYKEYS` without registry write) strictly while capturing TV, and restore on standby/exit.
    - Because there is no focus-stealing `scrcpy.exe` window, Windows IMEs are never disturbed (`src/ime.rs` is retired).
 
-4. **Unified `WH_KEYBOARD_LL` (Never Re-introduce `RegisterHotKey`)**
+4. **Unified `WH_KEYBOARD_LL` / `WH_MOUSE_LL` & Dead-Channel Bailout (Never Re-introduce `RegisterHotKey`)**
    - Windows reserves `VK_F12` for debuggers and blocks `RegisterHotKey` on it.
    - `TvStandby` keeps `WH_KEYBOARD_LL` active *only* for `KeyAction::is_standby_global()` (`ReturnDp` and `ToggleFocus`), passing all other keys straight to Windows; `Idle` uninstalls hooks completely.
+   - **Dead-channel bailout guard**: Before swallowing any PC keystroke or mouse event in `TvFocused`/`TvLocked`, hooks check `is_tv_channel_live_or_bail()` — if `GLOBAL_CLIENT` is missing or `!is_alive()`, they immediately post `WM_CONTROL_EXITED` (once) and pass the input straight through via `CallNextHookEx` so PC input can never be swallowed into a dead channel!
    - Use lock-free 256-bit `SWALLOWED_VKS` (`[AtomicU64; 4]`) and `try_lock()` inside hook callbacks; NEVER block inside a low-level hook.
 
 5. **Single-Frame Primed Burst PC → TV `y`-Alignment (`3.000x` VelocityControl)**
@@ -124,6 +128,7 @@ MiKVM/
    - Redmi G Pro 27U keeps DP HPD continuously active even when switched to Android TV. Use `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` + Xiaomi EDID `0xA961` / `"Mi Monitor"` matching to separate `visible_pc_monitors` from `tv_ghost_monitor`, deduplicating Clone/Duplicate mode by `source_key`.
    - `DisplayTopology::seam_span` computes the actual shared overlap interval between the TV ghost screen and all adjacent PC monitors on that seam (handling staggered dual-screen, top/bottom, and 3-screen layouts); both `compute_pc_entry_ratio_10k` and `DisplayTopology::point_on_pc_edge` map strictly against `seam_span`.
    - `persist_detected_edge_side()` auto-saves Extend-mode `TvEdgeSide` to `config.ini` whenever it changes (at startup, on `WM_DISPLAYCHANGE`, and BEFORE `AutoInternalOnTv` collapses to single-screen).
+   - **Ghost trigger overlap guard**: `show_edge_trigger_window()` checks `rects_overlap()` and suppresses the invisible topmost ghost window (`LWA_ALPHA = 1`, non-click-through) if it ever intersects a visible PC monitor (prevents eating PC clicks during transient `SetDisplayConfig` races in `AutoInternalOnTv=True` mode).
    - Always position flyout / Settings / Keymap dialogs via `visible_work_area_for_cursor(...)` so UI never pops onto the invisible 27U primary ghost screen.
 
 8. **Persistent-Shell Fast DP Auto-Return Watcher, IP Auto-Rediscovery & `MiTVDaemon.jar` Lifecycle**
@@ -138,7 +143,7 @@ MiKVM/
    - NEVER leave `MiKVM.exe` running from an automated shell command — it would hold `Local\MiKVM_SingleInstance` invisibly and prevent the user from launching their real tray icon!
 
 10. **Repository Security & Hygiene**
-    - NEVER commit: `AGENTS.local.md` (local toolchain paths), `config.ini` (personal LAN IP), `scrcpy/`, `*.exe`, `target/`, `Cargo.lock`, `*.jks`, `*.keystore`.
+    - NEVER commit: `AGENTS.local.md` (local toolchain paths), `config.ini` (personal LAN IP), `*.log` (`mikvm.log`), `scrcpy/`, `*.exe`, `target/`, `Cargo.lock`, `*.jks`, `*.keystore`.
 
 ---
 
