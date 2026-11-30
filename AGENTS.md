@@ -71,7 +71,7 @@ MiKVM/
     ├── main.rs                    # Single-instance mutex, tray host, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
     ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + panic hook
     ├── config.rs                  # config.ini loader/saver (UTF-8 BOM safe), theme query, PATH discovery, autostart
-    ├── ddc.rs                     # Rootless DDC/CI VCP 0x10 brightness via dynamic dxva2.dll (MinGW & MSVC safe)
+    ├── ddc.rs                     # Optional DDC/CI VCP 0x10 fallback via dynamic dxva2.dll (DDC-capable monitors only; 27U MT9655 lacks DDC/CI)
     ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + prop ranking
     ├── adb.rs                     # ADB runner, status query, force-reconnect, async persistent shell, DDC fallback, MiTVDaemon
     ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier), UHID mouse
@@ -139,7 +139,7 @@ MiKVM/
    - On `PBT_APMSUSPEND`, active TV hooks and sockets are torn down immediately so wake never freezes input; on `PBT_APMRESUMEAUTOMATIC`/`PBT_APMRESUMESUSPEND` (3s debounced) or unexpected `WM_CONTROL_EXITED` (Wi-Fi drop), bounded backoff recovery runs `DeviceController::reconnect_force()` (`adb disconnect` + `connect`) and, if all direct retries fail (e.g. router DHCP reassigned IP), falls back once to `lan_scan::rediscover_xiaomi_tv()` (strictly matching verified Xiaomi/Redmi devices), auto-updating `config.ini` and silently restoring into safe `TvStandby` (never stealing PC focus) or cleanly exiting via `WM_DP_RETURNED` if the TV already switched back to DP. Manual source clicks and explicit red-dot reconnect also invoke LAN rediscovery on failure.
    - `ActivityThread.systemMain()` spawns non-daemon binder threads inside `app_process`. Both `MiTVDaemon.java` and `MiTVEdge.java` MUST call `System.exit(0)` after `Q`/EOF!
    - `DeviceController` keeps `MiTVDaemon` warm ONLY while flyout is open or a TV session is active, and auto-shuts it down after 25s idle (`DAEMON_IDLE_SECS = 25`), plus explicit `stop_daemon_now()` on exit.
-   - Keep `dxva2.dll` (`src/ddc.rs`, rootless DDC/CI VCP `0x10` fallback) and `iphlpapi.dll` (`src/lan_scan.rs`, local IPv4 subnet enumeration) dynamically loaded via `LoadLibraryW` + `GetProcAddress` so MinGW GNU and MSVC builds stay 100% warning-free with zero extra static link libraries.
+   - Keep `dxva2.dll` (`src/ddc.rs`, optional DDC/CI VCP `0x10` fallback for DDC-capable monitors — note Redmi G Pro 27U MT9655 HyperOS firmware returns `ERROR_GEN_FAILURE` on DDC/CI) and `iphlpapi.dll` (`src/lan_scan.rs`, local IPv4 subnet enumeration) dynamically loaded via `LoadLibraryW` + `GetProcAddress` so MinGW GNU and MSVC builds stay 100% warning-free with zero extra static link libraries.
 
 9. **Agent Hidden-Desktop Constraint (Windows)**
    - Automated shell commands run on an isolated Windows desktop where `Shell_TrayWnd = 0`.

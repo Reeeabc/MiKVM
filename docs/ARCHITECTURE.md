@@ -12,7 +12,7 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | :--- | :--- | :---: |
 | `src/config.rs` | `config.ini` 读写（兼容 UTF-8 BOM）、`assets/` 与 `scrcpy/`（含系统 `PATH`）路径解析、系统浅色/深色主题查询、开机自启注册表 | 主体跨平台（仅自启/主题为 Win32） |
 | `src/diag.rs` | 默认开启的自动轮转诊断日志（`DebugLog=True` / `--debug-log`，写同目录 `mikvm.log`，512 KB 自动轮转），支持设置页动态开关与 `panic` 崩溃强制落盘 | 平台层（Windows 时间戳） |
-| `src/ddc.rs` | 动态加载内置 `dxva2.dll`（VCP `0x10`），免 Root 直调 DP/HDMI 显示器物理背光 | 平台层（Windows） |
+| `src/ddc.rs` | 动态加载内置 `dxva2.dll`（VCP `0x10`），对支持 DDC/CI 的外接显示器免 Root 直调 DP/HDMI 背光（注：Redmi G Pro 27U MT9655 澎湃OS 固件不支持 DDC/CI） | 平台层（Windows） |
 | `src/lan_scan.rs` | 动态调用 `iphlpapi.dll` 枚举私网 `/24` 网段、32 线程并发扫描 5555 端口并通过 `getprop` 优先识别小米/红米机型 | 平台层（Windows） |
 | `src/adb.rs` | ADB 命令执行、设备状态合并查询、自动校验并推送 `assets/*.jar`、异步常驻按键 shell 管道、`MiTVDaemon` 单队列合并与按需保活工作线程（未 Root 时背光自动走 `ddc.rs`、音量走 `cmd media_session`） | **跨平台**（仅隐藏窗口 flag 为 Win32） |
 | `src/scrcpy_proto.rs` | 纯 Rust 直连 `scrcpy-server` 异步非阻塞控制通道（独立写线程 + 鼠标增量合并队列 + `1.2s` TCP 写超时 + 单次精确 `DisconnectNotifier` + 异步清理）、UHID 67 字节虚拟相对鼠标、VelocityControl 预激发单帧突发、按键注入与双向剪贴板 | **100% 跨平台** |
@@ -53,7 +53,7 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
              └─ 空闲满 25 秒自动发送 "Q\n" -> MiTVDaemon 执行 System.exit(0) 退出（待机 0 额外内存）
 ```
 
-> **免 Root 降级路径**：若电视未 Root 导致 `MiTVDaemon` 启动失败，电脑 DP/HDMI 模式下的背光自动通过原生 **DDC/CI（`dxva2.dll` VCP `0x10`）** 免 Root 直调，音量调节自动回退至免 Root 命令 `cmd media_session volume --stream 3 --set <v>`（实测 ~68 ms）。
+> **免 Root 降级路径**：若电视未 Root 导致 `MiTVDaemon` 启动失败，音量调节自动回退至免 Root 命令 `cmd media_session volume --stream 3 --set <v>`（实测 ~68 ms，27U 可用）；电脑 DP/HDMI 模式下的背光会自动尝试原生 **DDC/CI（`dxva2.dll` VCP `0x10`）**，仅在硬件/固件支持 DDC/CI 的外接显示器上生效（经真机实测，Redmi G Pro 27U 搭载的 MT9655 澎湃OS 固件不响应 DDC/CI，返回 `ERROR_GEN_FAILURE`，因此 27U 直调真实硬件背光仍需 Root）。
 
 ### 2.2 `MiTVDaemon` 文本协议（stdin / stdout）
 
