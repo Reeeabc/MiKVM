@@ -1,11 +1,11 @@
 {
-    "version": "2.3.0",
+    "version": "2.3.1",
     "description": "Ultra-lightweight Rust Win11 tray switcher & multi-screen software KVM for Redmi G Pro 27U / Xiaomi Smart Monitors",
     "homepage": "https://github.com/Reeeabc/MiKVM",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Reeeabc/MiKVM/releases/download/v2.3.0/MiKVM-windows-x64-full.zip",
+            "url": "https://github.com/Reeeabc/MiKVM/releases/download/v2.3.1/MiKVM-windows-x64-full.zip",
             "hash": ""
         }
     },

@@ -67,7 +67,7 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # CI tests (41 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
+│   └── workflows/release.yml      # CI tests (43 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
 └── src/
     ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
     ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + panic hook
