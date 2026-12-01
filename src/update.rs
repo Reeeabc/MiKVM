@@ -2,10 +2,15 @@
 //! Never makes background network requests; only runs when the user explicitly clicks
 //! "检查更新" in the Settings dialog.
 
-use crate::config::to_wide;
+use crate::config::{exe_dir, is_dir_writable, to_wide};
 use std::ffi::c_void;
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::BOOL;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -16,6 +21,9 @@ const GITHUB_WEB_ATOM_PATH: &str = "/Reeeabc/MiKVM/releases.atom";
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_API_LATEST_PATH: &str = "/repos/Reeeabc/MiKVM/releases/latest";
 const FALLBACK_RELEASE_URL: &str = "https://github.com/Reeeabc/MiKVM/releases/latest";
+const LITE_ASSET_NAME: &str = "MiKVM-windows-x64-lite.zip";
+const SUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
 const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
@@ -27,6 +35,9 @@ const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 const WINHTTP_QUERY_LOCATION: u32 = 33;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const MAX_RESPONSE_BYTES: usize = 96 * 1024;
+const MAX_SUMS_BYTES: usize = 16 * 1024;
+const MAX_LITE_ZIP_BYTES: usize = 8 * 1024 * 1024;
+const MIN_STAGED_EXE_BYTES: u64 = 100 * 1024;
 const MAX_NOTES_CHARS: usize = 520;
 const MAX_NOTES_LINES: usize = 12;
 
@@ -224,7 +235,10 @@ pub fn extract_tag_from_redirect_url(location: &str) -> Option<(String, String)>
     Some((tag.to_string(), url))
 }
 
-unsafe fn open_winhttp_session(api: &'static WinHttpApi) -> Result<HttpHandle<'static>, String> {
+unsafe fn open_winhttp_session_with_timeout(
+    api: &'static WinHttpApi,
+    recv_timeout_ms: i32,
+) -> Result<HttpHandle<'static>, String> {
     let ua = to_wide(&format!("MiKVM/{}", CURRENT_VERSION));
     let mut raw_sess = (api.open)(
         ua.as_ptr(),
@@ -246,8 +260,12 @@ unsafe fn open_winhttp_session(api: &'static WinHttpApi) -> Result<HttpHandle<'s
         return Err("初始化网络会话失败".to_string());
     }
     let session = HttpHandle { api, raw: raw_sess };
-    let _ = (api.set_timeouts)(session.raw, 4000, 4000, 4000, 6000);
+    let _ = (api.set_timeouts)(session.raw, 4000, 5000, 5000, recv_timeout_ms);
     Ok(session)
+}
+
+unsafe fn open_winhttp_session(api: &'static WinHttpApi) -> Result<HttpHandle<'static>, String> {
+    open_winhttp_session_with_timeout(api, 6000)
 }
 
 /// Primary method: probe `https://github.com/Reeeabc/MiKVM/releases/latest` without following
@@ -459,10 +477,16 @@ pub fn clean_markdown_notes(md: &str) -> Option<String> {
     format_notes_summary(md)
 }
 
-fn fetch_https_get(host: &str, path: &str, accept: Option<&str>) -> Result<String, String> {
+fn fetch_https_bytes(
+    host: &str,
+    path: &str,
+    accept: Option<&str>,
+    max_bytes: usize,
+    recv_timeout_ms: i32,
+) -> Result<Vec<u8>, String> {
     let api = load_winhttp().ok_or_else(|| "无法加载系统 WinHTTP 组件".to_string())?;
     unsafe {
-        let session = open_winhttp_session(api)?;
+        let session = open_winhttp_session_with_timeout(api, recv_timeout_ms)?;
 
         let host_w = to_wide(host);
         let raw_conn = (api.connect)(session.raw, host_w.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
@@ -520,11 +544,11 @@ fn fetch_https_get(host: &str, path: &str, accept: Option<&str>) -> Result<Strin
             if (api.query_data_available)(req.raw, &mut avail) == 0 || avail == 0 {
                 break;
             }
-            let remaining = MAX_RESPONSE_BYTES.saturating_sub(body.len());
+            let remaining = max_bytes.saturating_sub(body.len());
             if remaining == 0 {
-                break;
+                return Err("下载文件体积超出预期上限".to_string());
             }
-            let to_read = (avail as usize).min(remaining).min(8192);
+            let to_read = (avail as usize).min(remaining).min(16384);
             let mut chunk = vec![0u8; to_read];
             let mut read: u32 = 0;
             if (api.read_data)(
@@ -539,8 +563,13 @@ fn fetch_https_get(host: &str, path: &str, accept: Option<&str>) -> Result<Strin
             }
             body.extend_from_slice(&chunk[..read as usize]);
         }
-        Ok(String::from_utf8_lossy(&body).into_owned())
+        Ok(body)
     }
+}
+
+fn fetch_https_get(host: &str, path: &str, accept: Option<&str>) -> Result<String, String> {
+    let bytes = fetch_https_bytes(host, path, accept, MAX_RESPONSE_BYTES, 6000)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn fetch_release_notes_via_atom(tag: &str) -> Option<String> {
@@ -603,6 +632,347 @@ pub fn check_latest_release() -> UpdateCheckResult {
         diag_log!("UPD", "up to date: current=v{} latest={}", CURRENT_VERSION, tag);
         UpdateCheckResult::UpToDate { latest: tag }
     }
+}
+
+/// Pure Rust FIPS 180-4 SHA-256 (zero external crates / DLLs) used to verify downloaded release zips.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{:08x}", word));
+    }
+    out
+}
+
+pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    for raw in sums_text.lines() {
+        let line = raw.trim().trim_start_matches('\u{FEFF}');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name.eq_ignore_ascii_case(asset_name)
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+pub fn is_safe_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 32
+        && parse_semver(tag).is_some()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+pub fn can_self_update() -> bool {
+    is_dir_writable(&exe_dir())
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedUpdate {
+    pub tag: String,
+    pub temp_root: PathBuf,
+    pub staging_dir: PathBuf,
+    pub install_dir: PathBuf,
+    pub target_exe: PathBuf,
+}
+
+impl PreparedUpdate {
+    pub fn cleanup(&self) {
+        let _ = fs::remove_dir_all(&self.temp_root);
+    }
+}
+
+fn extract_zip_to_dir(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
+    let _ = fs::create_dir_all(dst_dir);
+    // Fast path: Windows 10/11 built-in bsdtar (`tar.exe`)
+    if let Ok(st) = Command::new("tar.exe")
+        .arg("-xf")
+        .arg(zip_path)
+        .arg("-C")
+        .arg(dst_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+    {
+        if st.success() {
+            return Ok(());
+        }
+    }
+    // Fallback: built-in PowerShell Expand-Archive (paths passed via env vars to avoid escaping issues)
+    let st = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "Expand-Archive -LiteralPath $env:MIKVM_UPD_ZIP -DestinationPath $env:MIKVM_UPD_DST -Force",
+        ])
+        .env("MIKVM_UPD_ZIP", zip_path)
+        .env("MIKVM_UPD_DST", dst_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|_| "调用系统解压工具失败".to_string())?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err("解压更新包失败".to_string())
+    }
+}
+
+/// Downloads `MiKVM-windows-x64-lite.zip` + `SHA256SUMS.txt` for `tag`, verifies SHA-256 strictly,
+/// and extracts into an isolated temp staging directory while the current process is still intact.
+pub fn prepare_self_update(tag: &str) -> Result<PreparedUpdate, String> {
+    if !is_safe_release_tag(tag) {
+        return Err(format!("无效的版本号标签：{}", tag));
+    }
+    let install_dir = exe_dir();
+    if !is_dir_writable(&install_dir) {
+        return Err("当前程序目录无写入权限，请手动下载覆盖更新".to_string());
+    }
+    let target_exe = std::env::current_exe().unwrap_or_else(|_| install_dir.join("MiKVM.exe"));
+
+    let sums_path = format!("/Reeeabc/MiKVM/releases/download/{}/{}", tag, SUMS_ASSET_NAME);
+    let zip_path = format!("/Reeeabc/MiKVM/releases/download/{}/{}", tag, LITE_ASSET_NAME);
+
+    diag_log!("UPD", "downloading {} for {}", SUMS_ASSET_NAME, tag);
+    let sums_bytes = fetch_https_bytes(GITHUB_WEB_HOST, &sums_path, None, MAX_SUMS_BYTES, 15000)
+        .map_err(|e| format!("拉取校验清单失败：{}", e))?;
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let expected_sha = parse_sha256_for_asset(&sums_text, LITE_ASSET_NAME)
+        .ok_or_else(|| "校验清单中未找到精简版哈希值".to_string())?;
+
+    diag_log!("UPD", "downloading {} for {}", LITE_ASSET_NAME, tag);
+    let zip_bytes = fetch_https_bytes(GITHUB_WEB_HOST, &zip_path, None, MAX_LITE_ZIP_BYTES, 30000)
+        .map_err(|e| format!("下载更新包失败：{}", e))?;
+    let actual_sha = sha256_hex(&zip_bytes);
+    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+        diag_log!(
+            "UPD",
+            "SHA-256 mismatch for {}: expected={} actual={}",
+            tag,
+            expected_sha,
+            actual_sha
+        );
+        return Err("更新包 SHA256 校验未通过，已取消安装".to_string());
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let temp_root = std::env::temp_dir().join(format!("MiKVM_Update_{}_{}", std::process::id(), stamp));
+    let staging_dir = temp_root.join("staging");
+    let local_zip = temp_root.join(LITE_ASSET_NAME);
+
+    if let Err(e) = fs::create_dir_all(&staging_dir) {
+        return Err(format!("创建临时更新目录失败：{}", e));
+    }
+    if let Err(e) = fs::write(&local_zip, &zip_bytes) {
+        let _ = fs::remove_dir_all(&temp_root);
+        return Err(format!("写入临时更新包失败：{}", e));
+    }
+    if let Err(e) = extract_zip_to_dir(&local_zip, &staging_dir) {
+        let _ = fs::remove_dir_all(&temp_root);
+        return Err(e);
+    }
+
+    // Defensive check: verify staged executable exists and never overwrite user data or scrcpy/
+    let staged_exe = staging_dir.join("MiKVM.exe");
+    let exe_len = fs::metadata(&staged_exe).map(|m| m.len()).unwrap_or(0);
+    if exe_len < MIN_STAGED_EXE_BYTES {
+        let _ = fs::remove_dir_all(&temp_root);
+        return Err("解压后的 MiKVM.exe 不完整，已取消更新".to_string());
+    }
+    let _ = fs::remove_file(staging_dir.join("config.ini"));
+    let _ = fs::remove_file(staging_dir.join("mikvm.log"));
+    let _ = fs::remove_dir_all(staging_dir.join("scrcpy"));
+
+    diag_log!(
+        "UPD",
+        "staged update {} ok ({} bytes, sha256 verified) -> {}",
+        tag,
+        zip_bytes.len(),
+        staging_dir.display()
+    );
+    Ok(PreparedUpdate {
+        tag: tag.to_string(),
+        temp_root,
+        staging_dir,
+        install_dir,
+        target_exe,
+    })
+}
+
+/// Spawns a detached hidden PowerShell helper that waits for this process to exit cleanly,
+/// atomically copies staged files over `install_dir` (with lock-release retries), relaunches
+/// `MiKVM.exe`, and removes the temp directory.
+pub fn spawn_updater_helper(prep: &PreparedUpdate) -> Result<(), String> {
+    const SCRIPT_BODY: &str = "\u{FEFF}param(\r\n\
+        [int]$OldPid,\r\n\
+        [string]$StagingDir,\r\n\
+        [string]$InstallDir,\r\n\
+        [string]$TargetExe,\r\n\
+        [string]$TempRoot\r\n\
+    )\r\n\
+    $ErrorActionPreference = 'Stop'\r\n\
+    try {\r\n\
+        $proc = Get-Process -Id $OldPid -ErrorAction SilentlyContinue\r\n\
+        if ($proc) {\r\n\
+            $proc.WaitForExit(15000) | Out-Null\r\n\
+        }\r\n\
+    } catch {}\r\n\
+    Start-Sleep -Milliseconds 250\r\n\
+    $targetName = [System.IO.Path]::GetFileName($TargetExe)\r\n\
+    for ($i = 0; $i -lt 24; $i++) {\r\n\
+        try {\r\n\
+            Get-ChildItem -LiteralPath $StagingDir -Force | ForEach-Object {\r\n\
+                $dest = if (-not $_.PSIsContainer -and $_.Name -ieq 'MiKVM.exe' -and $targetName) {\r\n\
+                    Join-Path $InstallDir $targetName\r\n\
+                } else {\r\n\
+                    Join-Path $InstallDir $_.Name\r\n\
+                }\r\n\
+                if ($_.PSIsContainer) {\r\n\
+                    if (-not (Test-Path -LiteralPath $dest)) {\r\n\
+                        New-Item -ItemType Directory -Path $dest -Force | Out-Null\r\n\
+                    }\r\n\
+                    Copy-Item -Path (Join-Path $_.FullName '*') -Destination $dest -Recurse -Force\r\n\
+                } else {\r\n\
+                    Copy-Item -LiteralPath $_.FullName -Destination $dest -Force\r\n\
+                }\r\n\
+            }\r\n\
+            break\r\n\
+        } catch {\r\n\
+            Start-Sleep -Milliseconds 250\r\n\
+        }\r\n\
+    }\r\n\
+    if (Test-Path -LiteralPath $TargetExe) {\r\n\
+        Start-Process -FilePath $TargetExe -WorkingDirectory $InstallDir\r\n\
+    }\r\n\
+    Start-Sleep -Seconds 2\r\n\
+    try {\r\n\
+        Remove-Item -LiteralPath $TempRoot -Recurse -Force -ErrorAction SilentlyContinue\r\n\
+    } catch {}\r\n";
+
+    let script_path = prep.temp_root.join("apply_update.ps1");
+    fs::write(&script_path, SCRIPT_BODY.as_bytes())
+        .map_err(|e| format!("生成更新脚本失败：{}", e))?;
+
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&script_path)
+        .arg("-OldPid")
+        .arg(std::process::id().to_string())
+        .arg("-StagingDir")
+        .arg(&prep.staging_dir)
+        .arg("-InstallDir")
+        .arg(&prep.install_dir)
+        .arg("-TargetExe")
+        .arg(&prep.target_exe)
+        .arg("-TempRoot")
+        .arg(&prep.temp_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("启动更新助手失败：{}", e))?;
+
+    diag_log!("UPD", "spawned apply_update.ps1 for {} (pid={})", prep.tag, std::process::id());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -672,5 +1042,40 @@ mod tests {
             Some("https://github.com/Reeeabc/MiKVM/releases/tag/v2.3.0")
         );
         assert_eq!(extract_json_string(sample, "missing"), None);
+    }
+
+    #[test]
+    fn sha256_matches_fips_180_4_test_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn sha256sums_parser_and_tag_validator() {
+        let sums = "\u{FEFF}AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA  MiKVM-windows-x64-full.zip\r\n\
+                    0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF  *MiKVM-windows-x64-lite.zip\r\n\
+                    short  MiKVM-bad.zip\r\n";
+        assert_eq!(
+            parse_sha256_for_asset(sums, LITE_ASSET_NAME).as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(parse_sha256_for_asset(sums, "MiKVM-bad.zip"), None);
+        assert_eq!(parse_sha256_for_asset(sums, "missing.zip"), None);
+
+        assert!(is_safe_release_tag("v2.3.2"));
+        assert!(is_safe_release_tag("v2.4.0-rc.1"));
+        assert!(!is_safe_release_tag("../v2.3.2"));
+        assert!(!is_safe_release_tag("v2.3.2?foo=1"));
+        assert!(!is_safe_release_tag("not-a-tag"));
     }
 }

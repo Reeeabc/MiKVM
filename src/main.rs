@@ -429,12 +429,17 @@ fn open_settings() {
     }) else {
         return;
     };
-    show_settings_window(cfg, dev, move || {
-        if let Ok(mut to) = takeover.lock() {
-            to.sync_config();
-        }
-        update_tray_visual();
-    });
+    show_settings_window(
+        cfg,
+        dev,
+        move || {
+            if let Ok(mut to) = takeover.lock() {
+                to.sync_config();
+            }
+            update_tray_visual();
+        },
+        exit_app,
+    );
 }
 
 fn exit_app() {

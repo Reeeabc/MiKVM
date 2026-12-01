@@ -276,7 +276,7 @@ pub fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn is_dir_writable(dir: &Path) -> bool {
+pub fn is_dir_writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }

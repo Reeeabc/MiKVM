@@ -8,7 +8,10 @@ use crate::gdi::{
 use crate::keymap_ui::show_keymap_window;
 use crate::lan_scan::{scan_lan_adb_devices, DiscoveredDevice};
 use crate::takeover::current_mode;
-use crate::update::{check_latest_release, UpdateCheckResult, CURRENT_VERSION};
+use crate::update::{
+    can_self_update, check_latest_release, prepare_self_update, spawn_updater_helper,
+    PreparedUpdate, UpdateCheckResult, CURRENT_VERSION,
+};
 use std::cell::RefCell;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +55,7 @@ const ID_EDIT_RES_TV: i32 = 241;
 const WM_TEST_DONE: u32 = WM_APP + 50;
 const WM_SCAN_DONE: u32 = WM_APP + 51;
 const WM_UPDATE_DONE: u32 = WM_APP + 52;
+const WM_APPLY_UPDATE_DONE: u32 = WM_APP + 53;
 
 static SCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -73,15 +77,22 @@ struct SettingsState {
     cfg: Arc<Mutex<AppConfig>>,
     dev: Arc<DeviceController>,
     on_saved: Option<Box<dyn Fn()>>,
+    on_exit_for_update: Option<Box<dyn Fn()>>,
 }
 
 thread_local! {
     static SETTINGS_STATE: RefCell<Option<SettingsState>> = const { RefCell::new(None) };
 }
 
-pub fn show_settings_window<F>(cfg: Arc<Mutex<AppConfig>>, dev: Arc<DeviceController>, on_saved: F)
+pub fn show_settings_window<F, E>(
+    cfg: Arc<Mutex<AppConfig>>,
+    dev: Arc<DeviceController>,
+    on_saved: F,
+    on_exit_for_update: E,
+)
 where
     F: Fn() + 'static,
+    E: Fn() + 'static,
 {
     let existing = SETTINGS_STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd));
     if let Some(h) = existing {
@@ -265,11 +276,25 @@ where
                 cfg,
                 dev,
                 on_saved: Some(Box::new(on_saved)),
+                on_exit_for_update: Some(Box::new(on_exit_for_update)),
             });
         });
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
     }
+}
+
+unsafe fn open_release_url(hwnd: HWND, url: &str) {
+    let op_w = to_wide("open");
+    let url_w = to_wide(url);
+    ShellExecuteW(
+        hwnd,
+        op_w.as_ptr(),
+        url_w.as_ptr(),
+        ptr::null(),
+        ptr::null(),
+        SW_SHOWNORMAL,
+    );
 }
 
 unsafe fn get_edit_text(hwnd: HWND, id: i32) -> String {
@@ -607,39 +632,152 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         if !lbl.is_null() {
                             SetWindowTextW(lbl, to_wide(&status).as_ptr());
                         }
-                        let prompt = match notes {
-                            Some(summary) => format!(
-                                "发现新版本 {}（当前 v{}）\r\n\r\n更新说明：\r\n{}\r\n\r\n是否打开 GitHub 发布页下载？",
-                                latest, CURRENT_VERSION, summary
-                            ),
-                            None => format!(
-                                "发现新版本 {}（当前 v{}）。\r\n是否打开 GitHub 发布页下载？",
-                                latest, CURRENT_VERSION
-                            ),
+                        let notes_block = match notes {
+                            Some(summary) => format!("\r\n\r\n更新说明：\r\n{}\r\n\r\n", summary),
+                            None => "\r\n\r\n".to_string(),
                         };
-                        let ans = MessageBoxW(
-                            hwnd,
-                            to_wide(&prompt).as_ptr(),
-                            to_wide("MiKVM 检查更新").as_ptr(),
-                            MB_YESNO | MB_ICONINFORMATION,
-                        );
-                        if ans == IDYES {
-                            let op_w = to_wide("open");
-                            let url_w = to_wide(&url);
-                            ShellExecuteW(
-                                hwnd,
-                                op_w.as_ptr(),
-                                url_w.as_ptr(),
-                                ptr::null(),
-                                ptr::null(),
-                                SW_SHOWNORMAL,
+                        if can_self_update() {
+                            let prompt = format!(
+                                "发现新版本 {}（当前 v{}）{}点击「是」立即自动下载并重启更新（自动校验 SHA256 并保留 config.ini）；\r\n点击「否」打开 GitHub 发布页手动下载。",
+                                latest, CURRENT_VERSION, notes_block
                             );
+                            let ans = MessageBoxW(
+                                hwnd,
+                                to_wide(&prompt).as_ptr(),
+                                to_wide("MiKVM 检查更新").as_ptr(),
+                                MB_YESNOCANCEL | MB_ICONINFORMATION,
+                            );
+                            if ans == IDYES {
+                                if IsWindow(hwnd) != 0 && !UPDATE_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+                                    if !btn.is_null() {
+                                        EnableWindow(btn, 0);
+                                    }
+                                    if !lbl.is_null() {
+                                        let dl_msg = format!("正在下载 {} 并校验 SHA256...", latest);
+                                        SetWindowTextW(lbl, to_wide(&dl_msg).as_ptr());
+                                    }
+                                    let hwnd_raw = hwnd as usize;
+                                    let tag_dl = latest.clone();
+                                    let url_fb = url.clone();
+                                    std::thread::spawn(move || {
+                                        let prep = prepare_self_update(&tag_dl);
+                                        let boxed = Box::into_raw(Box::new((prep, url_fb))) as LPARAM;
+                                        let posted = PostMessageW(
+                                            hwnd_raw as HWND,
+                                            WM_APPLY_UPDATE_DONE,
+                                            0,
+                                            boxed,
+                                        );
+                                        if posted == 0 {
+                                            let (res, _) = *Box::from_raw(
+                                                boxed as *mut (Result<PreparedUpdate, String>, String),
+                                            );
+                                            if let Ok(p) = res {
+                                                p.cleanup();
+                                            }
+                                            UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+                                        }
+                                    });
+                                }
+                            } else if ans == IDNO {
+                                open_release_url(hwnd, &url);
+                            }
+                        } else {
+                            let prompt = format!(
+                                "发现新版本 {}（当前 v{}）{}当前安装目录为只读，无法自动覆盖更新。\r\n是否打开 GitHub 发布页手动下载？",
+                                latest, CURRENT_VERSION, notes_block
+                            );
+                            let ans = MessageBoxW(
+                                hwnd,
+                                to_wide(&prompt).as_ptr(),
+                                to_wide("MiKVM 检查更新").as_ptr(),
+                                MB_YESNO | MB_ICONINFORMATION,
+                            );
+                            if ans == IDYES {
+                                open_release_url(hwnd, &url);
+                            }
                         }
                     }
                     UpdateCheckResult::Error(err) => {
                         let msg = format!("检查更新失败：{}", err);
                         if !lbl.is_null() {
                             SetWindowTextW(lbl, to_wide(&msg).as_ptr());
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_APPLY_UPDATE_DONE => {
+            UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+            let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
+            if !btn.is_null() {
+                EnableWindow(btn, 1);
+            }
+            let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
+            if lp != 0 {
+                let (res, fallback_url) =
+                    *Box::from_raw(lp as *mut (Result<PreparedUpdate, String>, String));
+                match res {
+                    Ok(prep) => {
+                        if !lbl.is_null() {
+                            SetWindowTextW(lbl, to_wide("校验通过，正在重启并应用更新...").as_ptr());
+                        }
+                        match spawn_updater_helper(&prep) {
+                            Ok(()) => {
+                                let exit_cb = SETTINGS_STATE.with(|c| {
+                                    c.borrow_mut()
+                                        .as_mut()
+                                        .and_then(|s| s.on_exit_for_update.take())
+                                });
+                                DestroyWindow(hwnd);
+                                if let Some(f) = exit_cb {
+                                    f();
+                                }
+                            }
+                            Err(err) => {
+                                prep.cleanup();
+                                if !lbl.is_null() {
+                                    SetWindowTextW(
+                                        lbl,
+                                        to_wide(&format!("启动更新失败：{}", err)).as_ptr(),
+                                    );
+                                }
+                                let prompt = format!(
+                                    "自动更新失败：{}\r\n\r\n是否打开 GitHub 发布页手动下载？",
+                                    err
+                                );
+                                let ans = MessageBoxW(
+                                    hwnd,
+                                    to_wide(&prompt).as_ptr(),
+                                    to_wide("MiKVM 自动更新").as_ptr(),
+                                    MB_YESNO | MB_ICONWARNING,
+                                );
+                                if ans == IDYES {
+                                    open_release_url(hwnd, &fallback_url);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !lbl.is_null() {
+                            SetWindowTextW(
+                                lbl,
+                                to_wide(&format!("自动更新失败：{}", err)).as_ptr(),
+                            );
+                        }
+                        let prompt = format!(
+                            "自动更新失败：{}\r\n\r\n是否打开 GitHub 发布页手动下载？",
+                            err
+                        );
+                        let ans = MessageBoxW(
+                            hwnd,
+                            to_wide(&prompt).as_ptr(),
+                            to_wide("MiKVM 自动更新").as_ptr(),
+                            MB_YESNO | MB_ICONWARNING,
+                        );
+                        if ans == IDYES {
+                            open_release_url(hwnd, &fallback_url);
                         }
                     }
                 }

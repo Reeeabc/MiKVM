@@ -67,7 +67,7 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # CI tests (46 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
+│   └── workflows/release.yml      # CI tests (48 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
 └── src/
     ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
     ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + panic hook
@@ -76,7 +76,7 @@ MiKVM/
     ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + prop ranking
     ├── adb_proto.rs               # Direct TCP client for local ADB server (127.0.0.1:5037: get-state, connect, disconnect, shell,v2)
     ├── adb.rs                     # ADB runner (5037 direct first + adb.exe fallback), status query, MiTVDaemon, MIN_BACKLIGHT=1 guard
-    ├── update.rs                  # On-demand manual update checker via dynamic winhttp.dll (302 Location + releases.atom notes + API fallback)
+    ├── update.rs                  # On-demand update checker & self-updater via dynamic winhttp.dll (302 + releases.atom + SHA-256 verified lite.zip)
     ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier), UHID mouse
     ├── display.rs                 # QueryDisplayConfig topology, overlap seam_span, Xiaomi EDID 0xA961, lid/sleep/resume & deferred Extend restore
     ├── clipboard.rs               # Win32 CF_UNICODETEXT sync with password-manager privacy format filtering
