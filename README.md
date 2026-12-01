@@ -8,7 +8,11 @@
 
 无需遥控器、无需硬件 USB 切换器、不挑电脑键鼠——在电脑右下角即可一键切换 **电视系统 / 电脑 DP / HDMI 1 / HDMI 2**、**6–10 ms 毫秒级调节真实硬件背光与音量**，并通过纯 Rust **直连 `scrcpy-server` 控制通道**实现多屏无缝跨系统 KVM：显示器切到电视系统观影时，笔记本或副屏仍可自由办公，**鼠标滑过屏幕边缘或按快捷键即可在 Windows 与 Android TV 之间无缝穿梭**，对电脑端中文输入法零打扰。
 
-## 界面预览
+## 界面与跨屏演示
+
+<p align="center">
+  <img src="docs/screenshots/demo.gif" alt="MiKVM 多屏无缝跨系统软件 KVM 功能示意" width="760" />
+</p>
 
 <table>
   <tr>
@@ -18,7 +22,7 @@
     </td>
     <td align="center" width="33%">
       <img src="docs/screenshots/settings.jpg" alt="ADB 与多屏键鼠设置" /><br />
-      <sub><b>ADB 与多屏键鼠设置（含双向推力）</b></sub>
+      <sub><b>ADB 与多屏键鼠设置（含日志与检查更新）</b></sub>
     </td>
     <td align="center" width="33%">
       <img src="docs/screenshots/keymap.jpg" alt="自定义遥控快捷键" /><br />
