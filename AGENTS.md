@@ -11,7 +11,7 @@
 - **Tech Stack**: Pure **Rust** + native **Win32 / GDI+ / DWM / Raw Input / QueryDisplayConfig** with a single crate dependency (`windows-sys = "0.59"`). Direct TCP client to `scrcpy-server` (no `scrcpy.exe`, SDL3, or FFmpeg process!).
 - **Non-Negotiable Quality Targets**:
   - **Zero external runtime dependencies** (only built-in Windows system DLLs — never link MinGW runtime DLLs, VC++ redist, `.NET`, or WebView2).
-  - **Ultra-small binary**: ~560 KB stripped LTO release `.exe` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
+  - **Ultra-small binary**: ~600 KB stripped LTO release `.exe` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
   - **Ultra-low memory**: ~3–6 MB steady-state Private Working Set, **0% idle CPU**, **0 extra idle child processes** on both PC and TV.
 
 ---
@@ -61,7 +61,7 @@ MiKVM/
 │   └── VolDirectTool.jar          # Fallback AudioManager volume tool (MIT, redmi-g-pro-27u-monitorswitch)
 ├── docs/
 │   ├── ARCHITECTURE.md            # Detailed human-facing architecture & macOS porting guide
-│   └── screenshots/               # README showcase screenshots (flyout.jpg, settings.jpg, keymap.jpg)
+│   └── screenshots/               # README showcase media (demo.gif, flyout.jpg, settings-v2.3.jpg, keymap.jpg)
 ├── extras/
 │   ├── Fcitx5TvFix/               # Optional Xposed/Vector module source + signed Fcitx5TvFix-v1.0.0.apk (12.6 KB)
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
@@ -76,7 +76,7 @@ MiKVM/
     ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + prop ranking
     ├── adb_proto.rs               # Direct TCP client for local ADB server (127.0.0.1:5037: get-state, connect, disconnect, shell,v2)
     ├── adb.rs                     # ADB runner (5037 direct first + adb.exe fallback), status query, MiTVDaemon, MIN_BACKLIGHT=1 guard
-    ├── update.rs                  # On-demand manual update checker via dynamic winhttp.dll (web 302 Location primary + API fallback)
+    ├── update.rs                  # On-demand manual update checker via dynamic winhttp.dll (302 Location + releases.atom notes + API fallback)
     ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier), UHID mouse
     ├── display.rs                 # QueryDisplayConfig topology, overlap seam_span, Xiaomi EDID 0xA961, lid/sleep/resume & deferred Extend restore
     ├── clipboard.rs               # Win32 CF_UNICODETEXT sync with password-manager privacy format filtering

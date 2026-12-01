@@ -121,7 +121,7 @@
 
 如遇到连接失败、多屏跨边异常、休眠/合盖恢复异常等 Bug，欢迎提交 [GitHub Issue](https://github.com/Reeeabc/MiKVM/issues/new?template=bug_report.yml)：
 
-1. 左键托盘浮窗 → **「ADB 设置...」** → 点击底部 **「打开日志」**，即可直接定位同目录的 `mikvm.log`（满 512 KB 自动轮转为 `mikvm.log.old`；日志不含按键明文与剪贴板内容，可按需隐去内网 IP 后段）。
+1. 左键托盘浮窗 → **「ADB 设置...」** → 点击底部 **「打开日志」**，即可直接打开诊断日志 `mikvm.log`（满 512 KB 自动轮转为 `mikvm.log.old`；日志不含按键明文与剪贴板内容，可按需隐去内网 IP 后段）。
 2. 在 Issue 模板中附上 `mikvm.log`、问题发生的大概时间点、复现步骤以及系统/多屏/是否 Root 等环境信息即可快速定位。
 
 ---
@@ -142,7 +142,7 @@ copy target\release\MiKVM.exe .\MiKVM.exe
 
 ## macOS 支持计划
 
-目前正式发布版为经过真机充分验证的 **Windows 10 / 11 原生版**。项目已在 `Cargo.toml` 中隔离 Windows 依赖，且核心控制通道 `src/scrcpy_proto.rs` 与 `adb.rs` / `config.rs` / `keymap.rs` 完全跨平台，欢迎拥有 macOS 与 Redmi G Pro 27U 的开发者通过 PR 贡献 macOS 适配层。急用的 macOS 用户现阶段也可参考同生态的 [redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)。
+目前正式发布版为经过真机充分验证的 **Windows 10 / 11 原生版**。项目已在 `Cargo.toml` 中隔离 Windows 依赖，且核心控制通道 `src/scrcpy_proto.rs`、`adb_proto.rs` 与 `adb.rs` / `config.rs` / `keymap.rs` 完全跨平台，欢迎拥有 macOS 与 Redmi G Pro 27U 的开发者通过 PR 贡献 macOS 适配层。急用的 macOS 用户现阶段也可参考同生态的 [redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)。
 
 ---
 

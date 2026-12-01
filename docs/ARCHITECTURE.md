@@ -62,7 +62,7 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | 请求（stdin 一行） | 响应（stdout 一行） | 说明 |
 | :--- | :--- | :--- |
 | *(启动完成)* | `READY` | `TVNative` 与 `AudioManager` 反射初始化就绪 |
-| `B <0..100>` | `OK B <v>` / `ERR ...` | 调用 `TVNative.setConfigValue_native(0, "g_disp__disp_back_light", v, 3)` |
+| `B <0..100>` | `OK B <v>` / `ERR ...` | 调用 `TVNative.setConfigValue_native(0, "g_disp__disp_back_light", v, 3)`（客户端限幅 `1..=100` 防 0% 黑屏） |
 | `V <0..100>` | `OK V <v>` / `ERR ...` | 调用 `AudioManager.setStreamVolume(3, v, 0)` |
 | `G` | `G <bl> <vol>` | 一次读取当前硬件背光与媒体音量（失败项为 `-1`） |
 | `Q` | *(进程立即退出)* | 调用 `System.exit(0)` 立即终止 Binder 线程与进程 |
@@ -107,7 +107,7 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
 
 ## 3. 配置项参考（`config.ini`）
 
-位于可执行文件同级目录（首次运行自动生成，Git 忽略以防泄露个人 IP；完整示例见 [config.example.ini](../config.example.ini)）：
+优先位于可执行文件同级目录（只读安装目录如 `Program Files` 下自动回退至 `%LOCALAPPDATA%\MiKVM\`；首次运行自动生成，Git 忽略以防泄露个人 IP；完整示例见 [config.example.ini](../config.example.ini)）：
 
 ```ini
 TvAddress=192.168.1.200:5555
@@ -158,5 +158,5 @@ Key.Power=Ctrl+Alt+P
 
 1. 本地 `cargo test`（当前 43 项单测）全部通过，`cargo build --release` 保证 **0 error、0 warning**，并通过 `objdump -p` 确认仅依赖 Windows 系统内置 DLL。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
-3. 更新版本号（`Cargo.toml`、`assets/app.manifest`），提交并推送 `main`。
+3. 更新版本号（`Cargo.toml`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
 4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.0.apk` 与 `SHA256SUMS.txt`。
