@@ -37,7 +37,7 @@ Compile with Java 8 bytecode (`javac --release 8 -d target\dex_tmp\out assets\<N
 - Pushing any `v*` tag (create with `git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`) triggers `.github/workflows/release.yml` on `windows-latest` (MSVC).
 - **Release Title & Notes Style Convention**:
   - Keep the GitHub Release title strictly as pure **`vX.Y.Z`** (enforced automatically by `name: ${{ github.ref_name }}`); any tag summary line is automatically placed as `## <summary>` at the top of Release Notes.
-  - Keep Release Notes **clean, concise, and user-facing** (crisp highlights + download guide; avoid verbose low-level implementation details).
+  - Keep Release Notes **clean, concise, and user-facing** (crisp highlights + download guide; avoid verbose low-level implementation details — they are also fetched directly into the in-app update dialog via `releases.atom`, which truncates at 12 lines / 520 chars).
 - Automatically produces and attaches to GitHub Releases:
   - `MiKVM-windows-x64-full.zip` (bundles official `adb` + `scrcpy-server` under `scrcpy/`)
   - `MiKVM-windows-x64-lite.zip` (~200 KB binary + `assets/*.jar` + docs)
@@ -67,7 +67,7 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # CI tests (43 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
+│   └── workflows/release.yml      # CI tests (46 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
 └── src/
     ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
     ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + panic hook

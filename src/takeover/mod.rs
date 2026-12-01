@@ -5,17 +5,18 @@ mod state;
 
 pub use hooks::handle_raw_input;
 pub use state::{
-    current_mode, TakeoverMode, WM_CONTROL_EXITED, WM_CONTROL_READY, WM_DP_RETURNED,
-    WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED, WM_TRIGGER_RETURN_DP, WM_TRIGGER_TOGGLE_FOCUS,
-    WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
+    current_mode, set_block_edge_on_fullscreen, TakeoverMode, WM_CONTROL_EXITED, WM_CONTROL_READY,
+    WM_DIAG_SNAPSHOT, WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED, WM_TRIGGER_RETURN_DP,
+    WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
 };
 
 use crate::adb::DeviceController;
 use crate::clipboard::{clipboard_sequence, read_pc_clipboard_text, write_pc_clipboard_text};
 use crate::config::AppConfig;
 use crate::display::{
-    pick_visible_pc_window, query_display_topology, rect_contains, window_on_rect,
-    DisplayTopology, EdgeSide, SavedDisplayConfig,
+    is_valid_focusable_pc_window, is_window_cloaked, pick_visible_pc_window,
+    query_display_topology, rect_contains, window_class_name, DisplayTopology, EdgeSide,
+    SavedDisplayConfig,
 };
 use crate::keymap::KeyMap;
 use crate::scrcpy_proto::ScrcpyControlClient;
@@ -96,25 +97,27 @@ impl TakeoverSession {
         if let Ok(mut g) = GLOBAL_DEV.lock() {
             *g = Some(Arc::clone(&dev));
         }
-        let (tv_hint, fallback_side, edge_on, res_pc, res_tv, keymap) = cfg
+        let (tv_hint, fallback_side, edge_on, block_fs, res_pc, res_tv, keymap) = cfg
             .lock()
             .map(|c| {
                 (
                     c.tv_monitor_hint.clone(),
                     c.tv_edge_side,
                     c.edge_switch,
+                    c.block_edge_on_fullscreen,
                     c.edge_resistance_pc,
                     c.edge_resistance_tv,
                     c.keymap.clone(),
                 )
             })
             .unwrap_or_else(|_| {
-                ("Mi Monitor".to_string(), EdgeSide::Left, true, 120, 180, KeyMap::default())
+                ("Mi Monitor".to_string(), EdgeSide::Left, true, false, 120, 180, KeyMap::default())
             });
         if let Ok(mut km) = ACTIVE_KEYMAP.lock() {
             *km = Some(keymap);
         }
         EDGE_SWITCH_ATOMIC.store(edge_on, Ordering::Relaxed);
+        BLOCK_EDGE_ON_FULLSCREEN.store(block_fs, Ordering::Relaxed);
         EDGE_RES_PC.store(res_pc.clamp(0, 300), Ordering::Relaxed);
         EDGE_RES_TV.store(res_tv.clamp(0, 300), Ordering::Relaxed);
 
@@ -173,15 +176,24 @@ impl TakeoverSession {
     }
 
     pub fn sync_config(&mut self) {
-        let (edge_on, res_pc, res_tv, keymap) = self
+        let (edge_on, block_fs, res_pc, res_tv, keymap) = self
             .cfg
             .lock()
-            .map(|c| (c.edge_switch, c.edge_resistance_pc, c.edge_resistance_tv, c.keymap.clone()))
-            .unwrap_or_else(|_| (true, 120, 180, KeyMap::default()));
+            .map(|c| {
+                (
+                    c.edge_switch,
+                    c.block_edge_on_fullscreen,
+                    c.edge_resistance_pc,
+                    c.edge_resistance_tv,
+                    c.keymap.clone(),
+                )
+            })
+            .unwrap_or_else(|_| (true, false, 120, 180, KeyMap::default()));
         if let Ok(mut km) = ACTIVE_KEYMAP.lock() {
             *km = Some(keymap);
         }
         EDGE_SWITCH_ATOMIC.store(edge_on, Ordering::Relaxed);
+        BLOCK_EDGE_ON_FULLSCREEN.store(block_fs, Ordering::Relaxed);
         EDGE_RES_PC.store(res_pc.clamp(0, 300), Ordering::Relaxed);
         EDGE_RES_TV.store(res_tv.clamp(0, 300), Ordering::Relaxed);
         if self.mode().is_session_active() {
@@ -938,18 +950,13 @@ impl TakeoverSession {
     }
 
     fn capture_last_pc_window(&mut self) {
+        let ghost = self.topo.tv_ghost_monitor.as_ref().map(|m| m.rect);
         unsafe {
             let fg = GetForegroundWindow();
             if fg.is_null() || fg == self.host_hwnd as HWND || fg == self.edge_hwnd as HWND {
                 return;
             }
-            let on_ghost = self
-                .topo
-                .tv_ghost_monitor
-                .as_ref()
-                .map(|m| window_on_rect(fg, &m.rect))
-                .unwrap_or(false);
-            if !on_ghost {
+            if is_valid_focusable_pc_window(fg, ghost) {
                 self.last_pc_hwnd = fg as usize;
             }
         }
@@ -958,16 +965,39 @@ impl TakeoverSession {
     fn restore_visible_pc_focus(&self) {
         let ghost = self.topo.tv_ghost_monitor.as_ref().map(|m| m.rect);
         unsafe {
+            // If Windows already has a valid visible non-cloaked PC window focused (not stranded
+            // on the invisible ghost TV monitor), leave focus untouched so we never steal it into
+            // a stale or hidden system window!
+            let cur_fg = GetForegroundWindow();
+            if !cur_fg.is_null()
+                && cur_fg != self.host_hwnd as HWND
+                && cur_fg != self.edge_hwnd as HWND
+                && is_valid_focusable_pc_window(cur_fg, ghost)
+            {
+                return;
+            }
             let mut target: HWND = self.last_pc_hwnd as HWND;
             let valid = !target.is_null()
                 && IsWindow(target) != 0
-                && IsWindowVisible(target) != 0
-                && !ghost.map(|g| window_on_rect(target, &g)).unwrap_or(false);
+                && is_valid_focusable_pc_window(target, ghost);
             if !valid {
                 target = pick_visible_pc_window(self.edge_hwnd as HWND, ghost)
                     .unwrap_or(ptr::null_mut());
             }
             if !target.is_null() {
+                let cls = window_class_name(target);
+                let mut r: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+                let _ = GetWindowRect(target, &mut r);
+                diag_log!(
+                    "FOCUS",
+                    "restore_visible_pc_focus -> cls={} rect=({},{},{},{}) fallback={}",
+                    cls,
+                    r.left,
+                    r.top,
+                    r.right,
+                    r.bottom,
+                    !valid
+                );
                 SetForegroundWindow(target);
             }
         }
@@ -1064,6 +1094,53 @@ impl TakeoverSession {
         if set_raw_input_device(self.host_hwnd as HWND, enable) {
             self.raw_input_active = enable;
         }
+    }
+}
+
+pub fn log_diag_snapshot_ui(payload: WPARAM) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    let hook_mode = TakeoverMode::from_u8((payload & 0xFF) as u8);
+    let hook_mods = ((payload >> 8) & 0xFF) as u8;
+    let hook_held = ((payload >> 16) & 0xFFFF) as u16;
+    let cur_mode = current_mode();
+    let block_fs = BLOCK_EDGE_ON_FULLSCREEN.load(Ordering::Relaxed);
+    unsafe {
+        let fg = GetForegroundWindow();
+        let cls = window_class_name(fg);
+        let cloaked = is_window_cloaked(fg);
+        let style = if fg.is_null() {
+            0
+        } else {
+            GetWindowLongW(fg, GWL_STYLE) as u32
+        };
+        let mut wr: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+        if !fg.is_null() {
+            let _ = GetWindowRect(fg, &mut wr);
+        }
+        let down = |vk: u16| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+        diag_log!(
+            "DIAG",
+            "ctrl+shift+esc hook_mode={:?} cur_mode={:?} block_fs={} hook_mods=0x{:02x} held=0x{:04x} async(ctrl={} alt={} shift={} win={} lbtn={}) fg_cls={} cloaked={} style=0x{:08x} wr=({},{},{},{})",
+            hook_mode,
+            cur_mode,
+            block_fs,
+            hook_mods,
+            hook_held,
+            down(VK_CONTROL),
+            down(VK_MENU),
+            down(VK_SHIFT),
+            down(VK_LWIN) || down(VK_RWIN),
+            down(VK_LBUTTON),
+            cls,
+            cloaked,
+            style,
+            wr.left,
+            wr.top,
+            wr.right,
+            wr.bottom
+        );
     }
 }
 

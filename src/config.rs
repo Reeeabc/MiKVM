@@ -89,6 +89,7 @@ pub struct AppConfig {
     pub tv_address: String,
     pub auto_takeover_on_tv: bool,
     pub edge_switch: bool,
+    pub block_edge_on_fullscreen: bool,
     pub edge_resistance_pc: i32,
     pub edge_resistance_tv: i32,
     pub clipboard_sync: bool,
@@ -109,6 +110,7 @@ impl AppConfig {
             tv_address: "192.168.1.200:5555".to_string(),
             auto_takeover_on_tv: true,
             edge_switch: true,
+            block_edge_on_fullscreen: false,
             edge_resistance_pc: 120,
             edge_resistance_tv: 180,
             clipboard_sync: true,
@@ -145,6 +147,10 @@ impl AppConfig {
                     } else if k.eq_ignore_ascii_case("EdgeSwitch") {
                         if let Ok(b) = v.to_ascii_lowercase().parse::<bool>() {
                             cfg.edge_switch = b;
+                        }
+                    } else if k.eq_ignore_ascii_case("BlockEdgeOnFullscreen") {
+                        if let Ok(b) = v.to_ascii_lowercase().parse::<bool>() {
+                            cfg.block_edge_on_fullscreen = b;
                         }
                     } else if k.eq_ignore_ascii_case("EdgeResistancePc") {
                         if let Ok(n) = v.parse::<i32>() {
@@ -207,6 +213,7 @@ impl AppConfig {
              TvAddress={}\r\n\
              AutoTakeoverOnTv={}\r\n\
              EdgeSwitch={}\r\n\
+             BlockEdgeOnFullscreen={}\r\n\
              EdgeResistancePc={}\r\n\
              EdgeResistanceTv={}\r\n\
              ClipboardSync={}\r\n\
@@ -221,6 +228,7 @@ impl AppConfig {
             self.tv_address,
             if self.auto_takeover_on_tv { "True" } else { "False" },
             if self.edge_switch { "True" } else { "False" },
+            if self.block_edge_on_fullscreen { "True" } else { "False" },
             self.edge_resistance_pc.clamp(0, 300),
             self.edge_resistance_tv.clamp(0, 300),
             if self.clipboard_sync { "True" } else { "False" },
@@ -460,6 +468,7 @@ mod tests {
         assert_eq!(cfg.tv_address, "10.0.0.8:5555");
         assert!(!cfg.auto_takeover_on_tv);
         assert!(cfg.edge_switch);
+        assert!(!cfg.block_edge_on_fullscreen);
         assert_eq!(cfg.edge_resistance_pc, 300);
         assert_eq!(cfg.edge_resistance_tv, 0);
         assert!(!cfg.clipboard_sync);
@@ -474,9 +483,12 @@ mod tests {
             Some("Ctrl+Shift+S")
         );
 
+        let mut cfg = cfg;
+        cfg.block_edge_on_fullscreen = true;
         cfg.save();
         let reloaded = AppConfig::load(path.clone());
         assert_eq!(reloaded.tv_address, cfg.tv_address);
+        assert!(reloaded.block_edge_on_fullscreen);
         assert_eq!(reloaded.edge_resistance_pc, 300);
         assert_eq!(reloaded.edge_resistance_tv, 0);
         assert_eq!(reloaded.tv_edge_side, EdgeSide::Right);

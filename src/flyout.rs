@@ -36,6 +36,7 @@ pub enum FlyoutAction {
     SwitchSource(SignalSource),
     SetBacklight(i32, bool),
     SetVolume(i32),
+    ToggleBlockEdgeFullscreen(bool),
     OpenSettings,
     Refresh,
     VisibilityChanged(bool),
@@ -50,6 +51,7 @@ enum HitPart {
     SliderBacklight,
     SliderVolume,
     BtnSettings,
+    BtnFullscreenBlock,
     BtnExit,
 }
 
@@ -78,6 +80,7 @@ struct FlyoutLayout {
     vol_slider: RectF4,
     footer_y: f32,
     btn_settings: RectF4,
+    btn_fs_block: RectF4,
     btn_exit: RectF4,
 }
 
@@ -130,7 +133,8 @@ impl FlyoutLayout {
             bl_slider: RectF4 { x: slider_x, y: 280.0 * s, w: slider_w, h: 26.0 * s },
             vol_slider: RectF4 { x: slider_x, y: 334.0 * s, w: slider_w, h: 26.0 * s },
             footer_y,
-            btn_settings: RectF4 { x: pad, y: btn_y, w: 96.0 * s, h: btn_h },
+            btn_settings: RectF4 { x: pad, y: btn_y, w: 94.0 * s, h: btn_h },
+            btn_fs_block: RectF4 { x: pad + 104.0 * s, y: btn_y, w: 156.0 * s, h: btn_h },
             btn_exit: RectF4 { x: wf - pad - 66.0 * s, y: btn_y, w: 66.0 * s, h: btn_h },
         }
     }
@@ -152,6 +156,9 @@ impl FlyoutLayout {
         }
         if self.btn_settings.contains(px, py) {
             return HitPart::BtnSettings;
+        }
+        if self.btn_fs_block.contains(px, py) {
+            return HitPart::BtnFullscreenBlock;
         }
         if self.btn_exit.contains(px, py) {
             return HitPart::BtnExit;
@@ -177,6 +184,7 @@ struct FlyoutState {
     active_source: SignalSource,
     backlight: Option<i32>,
     volume: Option<i32>,
+    block_edge_on_fullscreen: bool,
     hover: HitPart,
     pressed: HitPart,
     dragging_bl: bool,
@@ -211,7 +219,7 @@ fn current_dpi_scale() -> f32 {
     }
 }
 
-pub fn create_flyout<F>(on_action: F) -> HWND
+pub fn create_flyout<F>(initial_block_edge_fs: bool, on_action: F) -> HWND
 where
     F: Fn(FlyoutAction) + 'static,
 {
@@ -269,6 +277,7 @@ where
                 active_source: SignalSource::Unknown,
                 backlight: None,
                 volume: None,
+                block_edge_on_fullscreen: initial_block_edge_fs,
                 hover: HitPart::None,
                 pressed: HitPart::None,
                 dragging_bl: false,
@@ -633,8 +642,18 @@ unsafe fn paint_flyout(st: &FlyoutState, hdc: windows_sys::Win32::Graphics::Gdi:
         StringAlignmentCenter,
     );
 
-    // Footer buttons (minimalist: Settings + Exit; click red status row to reconnect)
+    // Footer buttons: Settings + Fullscreen edge-block toggle + Exit
     paint_btn(g, &l.btn_settings, "ADB 设置...", st.hover == HitPart::BtnSettings, st.pressed == HitPart::BtnSettings, p, s);
+    paint_toggle_btn(
+        g,
+        &l.btn_fs_block,
+        "全屏防跨屏",
+        st.block_edge_on_fullscreen,
+        st.hover == HitPart::BtnFullscreenBlock,
+        st.pressed == HitPart::BtnFullscreenBlock,
+        p,
+        s,
+    );
     paint_btn(g, &l.btn_exit, "退出", st.hover == HitPart::BtnExit, st.pressed == HitPart::BtnExit, p, s);
 
     GdipDeleteGraphics(g);
@@ -692,6 +711,51 @@ unsafe fn paint_btn(
     fill_round_rect(g, r.x, r.y, r.w, r.h, 5.0 * s, fill);
     draw_round_rect(g, r.x, r.y, r.w, r.h, 5.0 * s, p.btn_border, 1.0);
     draw_text(g, text, r.x, r.y, r.w, r.h, 12.0 * s, false, p.text_primary, StringAlignmentCenter, StringAlignmentCenter);
+}
+
+unsafe fn paint_toggle_btn(
+    g: *mut windows_sys::Win32::Graphics::GdiPlus::GpGraphics,
+    r: &RectF4,
+    text: &str,
+    checked: bool,
+    hovered: bool,
+    pressed: bool,
+    p: &ThemePalette,
+    s: f32,
+) {
+    let fill = if pressed {
+        p.btn_pressed
+    } else if hovered {
+        p.btn_hover
+    } else {
+        p.btn_bg
+    };
+    let border = if checked { p.accent } else { p.btn_border };
+    fill_round_rect(g, r.x, r.y, r.w, r.h, 5.0 * s, fill);
+    draw_round_rect(g, r.x, r.y, r.w, r.h, 5.0 * s, border, 1.0);
+
+    // Compact Win11 pill toggle switch + label
+    let pill_w = 24.0 * s;
+    let pill_h = 13.0 * s;
+    let pill_x = r.x + 28.0 * s;
+    let pill_y = r.y + (r.h - pill_h) / 2.0;
+    let pill_bg = if checked { p.accent } else { p.track_bg };
+    fill_round_rect(g, pill_x, pill_y, pill_w, pill_h, pill_h / 2.0, pill_bg);
+
+    let knob_pad = 2.0 * s;
+    let knob_d = pill_h - knob_pad * 2.0;
+    let knob_x = if checked {
+        pill_x + pill_w - knob_pad - knob_d
+    } else {
+        pill_x + knob_pad
+    };
+    let knob_col = if checked { p.active_icon } else { p.thumb_outer };
+    fill_ellipse(g, knob_x, pill_y + knob_pad, knob_d, knob_d, knob_col);
+
+    let text_x = pill_x + pill_w + 7.0 * s;
+    let text_w = (r.x + r.w - text_x - 8.0 * s).max(1.0);
+    let text_col = if checked { p.accent_text } else { p.text_primary };
+    draw_text(g, text, text_x, r.y, text_w, r.h, 11.8 * s, checked, text_col, StringAlignmentNear, StringAlignmentCenter);
 }
 
 unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -880,6 +944,12 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                                 HitPart::BtnSettings => {
                                     should_hide = true;
                                     Some(FlyoutAction::OpenSettings)
+                                }
+                                HitPart::BtnFullscreenBlock => {
+                                    st.block_edge_on_fullscreen = !st.block_edge_on_fullscreen;
+                                    Some(FlyoutAction::ToggleBlockEdgeFullscreen(
+                                        st.block_edge_on_fullscreen,
+                                    ))
                                 }
                                 HitPart::BtnExit => {
                                     should_hide = true;

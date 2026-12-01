@@ -26,6 +26,7 @@ pub const WM_TV_CLIPBOARD: u32 = WM_APP + 17;
 pub const WM_TV_EDGE_EXIT: u32 = WM_APP + 18;
 pub const WM_RECOVERY_FAILED: u32 = WM_APP + 19;
 pub const WM_TV_IP_UPDATED: u32 = WM_APP + 20;
+pub const WM_DIAG_SNAPSHOT: u32 = WM_APP + 21;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -57,6 +58,7 @@ impl TakeoverMode {
 
 pub(super) static MODE_ATOMIC: AtomicU8 = AtomicU8::new(TakeoverMode::Idle as u8);
 pub(super) static EDGE_SWITCH_ATOMIC: AtomicBool = AtomicBool::new(true);
+pub(super) static BLOCK_EDGE_ON_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 pub(super) static EDGE_RES_PC: AtomicI32 = AtomicI32::new(120);
 pub(super) static EDGE_RES_TV: AtomicI32 = AtomicI32::new(180);
 pub(super) static LAST_WHEEL_MS: AtomicU32 = AtomicU32::new(0);
@@ -125,6 +127,10 @@ static SWALLOWED_VKS: [AtomicU64; 4] = [
 
 pub fn current_mode() -> TakeoverMode {
     TakeoverMode::from_u8(MODE_ATOMIC.load(Ordering::Acquire))
+}
+
+pub fn set_block_edge_on_fullscreen(enabled: bool) {
+    BLOCK_EDGE_ON_FULLSCREEN.store(enabled, Ordering::Relaxed);
 }
 
 pub(super) fn tv_strip_for_pc_edge(pc_side: EdgeSide) -> (u8, &'static str) {

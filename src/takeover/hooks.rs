@@ -472,6 +472,14 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) 
                 // Only intercept standby-global hotkeys (ReturnDp & ToggleFocus); pass all other keys to PC!
                 if is_down {
                     let mods = standby_mod_mask();
+                    if vk == VK_ESCAPE && (mods & (MOD_CTRL | MOD_SHIFT)) == (MOD_CTRL | MOD_SHIFT) {
+                        let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
+                        if host != 0 {
+                            let held = HELD_MODS.load(Ordering::Relaxed) as usize;
+                            let payload = (mode as usize) | ((mods as usize) << 8) | (held << 16);
+                            PostMessageW(host as HWND, WM_DIAG_SNAPSHOT, payload, 0);
+                        }
+                    }
                     let matched = ACTIVE_KEYMAP
                         .try_lock()
                         .ok()
@@ -484,6 +492,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) 
                         }
                         return 1;
                     }
+                    // Invariant: if we let a KEYDOWN pass through to Windows, clear any stale
+                    // SWALLOWED_VKS bit for this VK so its matching KEYUP is NEVER swallowed
+                    // (prevents stuck Ctrl/Alt/Shift in Windows if a prior KEYUP was missed).
+                    swallowed_clear(vk);
                 } else if is_up && swallowed_clear(vk) {
                     return 1;
                 }
@@ -510,6 +522,14 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) 
                         HELD_MODS.fetch_or(hmod_bit, Ordering::Relaxed);
                     }
                     let mods = tv_held_mod_mask();
+                    if vk == VK_ESCAPE && (mods & (MOD_CTRL | MOD_SHIFT)) == (MOD_CTRL | MOD_SHIFT) {
+                        let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
+                        if host != 0 {
+                            let held = HELD_MODS.load(Ordering::Relaxed) as usize;
+                            let payload = (mode as usize) | ((mods as usize) << 8) | (held << 16);
+                            PostMessageW(host as HWND, WM_DIAG_SNAPSHOT, payload, 0);
+                        }
+                    }
                     let matched = ACTIVE_KEYMAP
                         .try_lock()
                         .ok()

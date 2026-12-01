@@ -1,14 +1,14 @@
 use super::state::*;
 use crate::adb::DeviceController;
 use crate::config::to_wide;
-use crate::display::{is_foreground_fullscreen_on_pc, DisplayTopology, EdgeSide};
+use crate::display::{foreground_fullscreen_reason, DisplayTopology, EdgeSide};
 use crate::scrcpy_proto::ScrcpyControlClient;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -502,17 +502,58 @@ pub(super) fn hide_edge_trigger_window(hwnd: HWND) {
     }
 }
 
+fn should_suppress_with_flags(
+    lbutton_down: bool,
+    block_fullscreen: bool,
+    foreground_fullscreen: bool,
+) -> bool {
+    lbutton_down || (block_fullscreen && foreground_fullscreen)
+}
+
+static LAST_SUPPRESS_LOG_MS: AtomicU32 = AtomicU32::new(0);
+
 fn should_suppress_edge_crossing(tv_ghost_rect: Option<RECT>) -> bool {
     unsafe {
         // Don't hijack while user is dragging a window or selecting text with left mouse button
-        if (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 {
-            return true;
+        let lbutton_down = (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0;
+        let block_fs = BLOCK_EDGE_ON_FULLSCREEN.load(Ordering::Relaxed);
+        let fs_reason = if !lbutton_down && block_fs {
+            foreground_fullscreen_reason(tv_ghost_rect)
+        } else {
+            None
+        };
+        let suppressed = should_suppress_with_flags(lbutton_down, block_fs, fs_reason.is_some());
+        if suppressed {
+            let now = get_tick_count();
+            let prev = LAST_SUPPRESS_LOG_MS.load(Ordering::Relaxed);
+            if now.wrapping_sub(prev) >= 3000
+                && LAST_SUPPRESS_LOG_MS
+                    .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                if let Some(ref reason) = fs_reason {
+                    diag_log!("EDGE", "suppressed crossing: fullscreen ({})", reason);
+                } else if lbutton_down {
+                    diag_log!("EDGE", "suppressed crossing: lbutton_down");
+                }
+            }
         }
-        if is_foreground_fullscreen_on_pc(tv_ghost_rect) {
-            return true;
-        }
+        suppressed
     }
-    false
+}
+
+pub(super) fn clamp_seam_bounce_point(
+    side: EdgeSide,
+    seam: i32,
+    seam_span: (i32, i32),
+    pt: POINT,
+) -> POINT {
+    let lo = seam_span.0;
+    let hi = (seam_span.1 - 1).max(lo);
+    match side {
+        EdgeSide::Left | EdgeSide::Right => POINT { x: seam, y: pt.y.clamp(lo, hi) },
+        EdgeSide::Top | EdgeSide::Bottom => POINT { x: pt.x.clamp(lo, hi), y: seam },
+    }
 }
 
 pub(super) fn compute_pc_entry_ratio_10k(
@@ -559,6 +600,19 @@ unsafe extern "system" fn edge_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 return 0;
             };
             if should_suppress_edge_crossing(cfg.tv_ghost_rect) {
+                PC_EDGE_PUSH_ACCUM.store(0, Ordering::Relaxed);
+                if EDGE_DWELL_ACTIVE.swap(false, Ordering::AcqRel) {
+                    KillTimer(hwnd, TIMER_EDGE_DWELL);
+                }
+                if cfg.is_ghost {
+                    // Keep cursor bounced back onto the visible PC seam so it never leaks into
+                    // the invisible ghost TV monitor when edge crossing is suppressed!
+                    let mut pt: POINT = std::mem::zeroed();
+                    if GetCursorPos(&mut pt) != 0 {
+                        let b = clamp_seam_bounce_point(cfg.side, cfg.seam, cfg.seam_span, pt);
+                        SetCursorPos(b.x, b.y);
+                    }
+                }
                 return 0;
             }
             let mut tme = TRACKMOUSEEVENT {
@@ -594,12 +648,8 @@ unsafe extern "system" fn edge_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
                 // Elastic pressure barrier: bounce cursor right back onto the visible PC screen border
                 // until cumulative push exceeds `res_pc` (cursor never vanishes into ghost screen!)
-                match cfg.side {
-                    EdgeSide::Left => SetCursorPos(cfg.seam, pt.y),
-                    EdgeSide::Right => SetCursorPos(cfg.seam, pt.y),
-                    EdgeSide::Top => SetCursorPos(pt.x, cfg.seam),
-                    EdgeSide::Bottom => SetCursorPos(pt.x, cfg.seam),
-                };
+                let b = clamp_seam_bounce_point(cfg.side, cfg.seam, cfg.seam_span, pt);
+                SetCursorPos(b.x, b.y);
             } else if !EDGE_DWELL_ACTIVE.swap(true, Ordering::AcqRel) {
                 let dwell_ms = (40 + res_pc).clamp(40, 340) as u32;
                 SetTimer(hwnd, TIMER_EDGE_DWELL, dwell_ms, None);
@@ -702,5 +752,34 @@ mod tests {
         assert!(!rects_overlap(&tv, &adjacent_pc));
         // Sharing interior desktop space (e.g. during AutoInternalOnTv transition) IS an overlap
         assert!(rects_overlap(&tv, &single_screen_pc));
+    }
+
+    #[test]
+    fn suppress_policy_respects_fullscreen_toggle_and_lbutton() {
+        // Default: fullscreen windows do NOT block edge crossing
+        assert!(!should_suppress_with_flags(false, false, true));
+        assert!(!should_suppress_with_flags(false, false, false));
+        // When explicit fullscreen-block toggle is enabled: fullscreen blocks, non-fullscreen allows
+        assert!(should_suppress_with_flags(false, true, true));
+        assert!(!should_suppress_with_flags(false, true, false));
+        // Left-button drag always suppresses edge crossing
+        assert!(should_suppress_with_flags(true, false, false));
+        assert!(should_suppress_with_flags(true, true, true));
+    }
+
+    #[test]
+    fn seam_bounce_clamps_to_visible_overlap_span() {
+        // Vertical seam on left (tv left, staggered pc right with span [560, 2160))
+        let b1 = clamp_seam_bounce_point(EdgeSide::Left, 3840, (560, 2160), POINT { x: 3820, y: 1200 });
+        assert_eq!((b1.x, b1.y), (3840, 1200));
+        // Cursor above staggered overlap clamps onto visible seam top instead of off-screen void
+        let b2 = clamp_seam_bounce_point(EdgeSide::Left, 3840, (560, 2160), POINT { x: 3820, y: 100 });
+        assert_eq!((b2.x, b2.y), (3840, 560));
+        // Cursor below overlap clamps to seam_span.1 - 1
+        let b3 = clamp_seam_bounce_point(EdgeSide::Right, 2559, (560, 2160), POINT { x: 2600, y: 2500 });
+        assert_eq!((b3.x, b3.y), (2559, 2159));
+        // Horizontal seam clamps X
+        let b4 = clamp_seam_bounce_point(EdgeSide::Top, 0, (200, 1800), POINT { x: 50, y: -20 });
+        assert_eq!((b4.x, b4.y), (200, 0));
     }
 }

@@ -10,6 +10,7 @@ use windows_sys::Win32::Devices::Display::{
     SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::Graphics::Gdi::{
     GetDC, GetDeviceCaps, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC,
     HMONITOR, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -21,8 +22,9 @@ use windows_sys::Win32::System::Power::{
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible,
-    SystemParametersInfoW, DEVICE_NOTIFY_WINDOW_HANDLE, GWL_EXSTYLE, PBT_POWERSETTINGCHANGE,
-    SPI_GETWORKAREA, WM_POWERBROADCAST, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SystemParametersInfoW, DEVICE_NOTIFY_WINDOW_HANDLE, GWL_EXSTYLE, GWL_STYLE,
+    PBT_POWERSETTINGCHANGE, SPI_GETWORKAREA, WM_POWERBROADCAST, WS_CAPTION, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 // GUID_LIDSWITCH_STATE_CHANGE: {BA3E0F4D-B817-4094-A2D1-D56379E6A0F3}
@@ -595,7 +597,90 @@ pub fn visible_work_area_for_cursor(
     }
 }
 
-/// Picks the topmost visible normal PC window that is NOT stranded on the invisible TV ghost monitor.
+pub fn is_window_cloaked(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    unsafe {
+        let hr = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        hr == 0 && cloaked != 0
+    }
+}
+
+pub fn window_class_name(hwnd: HWND) -> String {
+    if hwnd.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut cls = [0u16; 64];
+        let n = windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(
+            hwnd,
+            cls.as_mut_ptr(),
+            cls.len() as i32,
+        );
+        if n > 0 {
+            from_wide(&cls[..n as usize])
+        } else {
+            String::new()
+        }
+    }
+}
+
+pub fn is_shell_or_internal_class(name: &str) -> bool {
+    matches!(
+        name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "MiKVMFluentFlyout"
+            | "MiKVMEdgeTriggerWnd"
+            | "MiKVMTrayHost"
+    )
+}
+
+pub fn is_valid_focusable_pc_window(hwnd: HWND, tv_ghost: Option<RECT>) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+        if is_window_cloaked(hwnd) {
+            return false;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 {
+            return false;
+        }
+        let cls = window_class_name(hwnd);
+        if is_shell_or_internal_class(&cls) {
+            return false;
+        }
+        let mut r: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut r) == 0 || (r.right - r.left) < 40 || (r.bottom - r.top) < 30 {
+            return false;
+        }
+        if let Some(tv) = tv_ghost {
+            let cx = r.left + (r.right - r.left) / 2;
+            let cy = r.top + (r.bottom - r.top) / 2;
+            if rect_contains(&tv, cx, cy) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Picks the topmost visible normal PC window that is NOT cloaked, shell/internal, or stranded on the invisible TV ghost monitor.
 pub fn pick_visible_pc_window(
     exclude_hwnd: HWND,
     tv_ghost: Option<RECT>,
@@ -607,23 +692,8 @@ pub fn pick_visible_pc_window(
     }
     unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let s = &mut *(lp as *mut Search);
-        if hwnd == s.exclude || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        if hwnd == s.exclude || !is_valid_focusable_pc_window(hwnd, s.tv_ghost) {
             return 1;
-        }
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 {
-            return 1;
-        }
-        let mut r: RECT = std::mem::zeroed();
-        if GetWindowRect(hwnd, &mut r) == 0 || (r.right - r.left) < 40 || (r.bottom - r.top) < 30 {
-            return 1;
-        }
-        if let Some(tv) = s.tv_ghost {
-            let cx = r.left + (r.right - r.left) / 2;
-            let cy = r.top + (r.bottom - r.top) / 2;
-            if rect_contains(&tv, cx, cy) {
-                return 1;
-            }
         }
         s.found = hwnd;
         0
@@ -643,59 +713,84 @@ pub fn pick_visible_pc_window(
     }
 }
 
-pub fn window_on_rect(hwnd: HWND, r: &RECT) -> bool {
-    if hwnd.is_null() {
-        return false;
-    }
-    unsafe {
-        let mut wr: RECT = std::mem::zeroed();
-        if GetWindowRect(hwnd, &mut wr) == 0 {
-            return false;
-        }
-        let cx = wr.left + (wr.right - wr.left) / 2;
-        let cy = wr.top + (wr.bottom - wr.top) / 2;
-        rect_contains(r, cx, cy)
-    }
+const QUNS_RUNNING_D3D_FULL_SCREEN: i32 = 3;
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
 }
 
-/// Checks whether the foreground window is running fullscreen on a visible PC monitor (e.g. a game).
-pub fn is_foreground_fullscreen_on_pc(tv_ghost: Option<RECT>) -> bool {
+fn is_d3d_fullscreen() -> bool {
+    let mut state: i32 = 0;
+    unsafe { SHQueryUserNotificationState(&mut state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN }
+}
+
+/// Pure fullscreen classifier distinguishing true fullscreen (F11 / borderless game / D3D exclusive)
+/// from ordinary maximized desktop windows (including when Windows auto-hide taskbar makes a
+/// maximized window's outer DWM rect cover `rcMonitor`).
+pub fn is_window_true_fullscreen(wr: RECT, mr: RECT, style: u32, d3d_fullscreen: bool) -> bool {
+    if d3d_fullscreen {
+        return true;
+    }
+    let is_maximized = (style & WS_MAXIMIZE) != 0;
+    // Note: WS_CAPTION == (WS_BORDER | WS_DLGFRAME); require both bits so WS_POPUP|WS_BORDER
+    // borderless games are not mistaken for captioned desktop windows.
+    let has_caption = (style & WS_CAPTION) == WS_CAPTION;
+    let has_thickframe = (style & WS_THICKFRAME) != 0;
+    if is_maximized && (has_caption || has_thickframe) {
+        return false;
+    }
+    // Allow +/-1px tolerance for non-integer DPI scaling (e.g. 150% on 2560x1600) in Chromium/Electron F11.
+    wr.left <= mr.left + 1
+        && wr.top <= mr.top + 1
+        && wr.right >= mr.right - 1
+        && wr.bottom >= mr.bottom - 1
+}
+
+/// Returns a brief diagnostic string when the foreground window is classified as true fullscreen
+/// on a visible PC monitor, or `None` otherwise (excludes cloaked, hidden, shell/desktop, and
+/// ordinary maximized windows).
+pub fn foreground_fullscreen_reason(tv_ghost: Option<RECT>) -> Option<String> {
     unsafe {
         let fg = windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-        if fg.is_null() {
-            return false;
+        if fg.is_null() || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 || is_window_cloaked(fg) {
+            return None;
+        }
+        let cls = window_class_name(fg);
+        if is_shell_or_internal_class(&cls) {
+            return None;
         }
         let mut wr: RECT = std::mem::zeroed();
         if GetWindowRect(fg, &mut wr) == 0 {
-            return false;
+            return None;
         }
         if let Some(tv) = tv_ghost {
             let cx = wr.left + (wr.right - wr.left) / 2;
             let cy = wr.top + (wr.bottom - wr.top) / 2;
             if rect_contains(&tv, cx, cy) {
-                return false;
+                return None;
             }
         }
         let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         if hmon.is_null() {
-            return false;
+            return None;
         }
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         if GetMonitorInfoW(hmon, &mut mi) == 0 {
-            return false;
+            return None;
         }
         let mr = mi.rcMonitor;
-        // Ignore Windows desktop / shell windows
-        let mut cls = [0u16; 64];
-        let n = windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(fg, cls.as_mut_ptr(), 64);
-        if n > 0 {
-            let name = from_wide(&cls[..n as usize]);
-            if name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
-                return false;
-            }
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        let d3d = is_d3d_fullscreen();
+        if is_window_true_fullscreen(wr, mr, style, d3d) {
+            Some(format!(
+                "cls={} style=0x{:08x} d3d={} wr=({},{},{},{}) mr=({},{},{},{})",
+                cls, style, d3d, wr.left, wr.top, wr.right, wr.bottom, mr.left, mr.top, mr.right, mr.bottom
+            ))
+        } else {
+            None
         }
-        wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
     }
 }
 
@@ -1058,5 +1153,63 @@ mod tests {
         saved.cancel_pending_restore();
         assert!(!saved.has_pending_restore());
         assert!(saved.switched_to_internal);
+    }
+
+    #[test]
+    fn true_fullscreen_distinguishes_maximized_from_real_fullscreen() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WS_BORDER, WS_POPUP};
+
+        let mr = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
+        let maxed_auto_hide_wr = RECT { left: -8, top: -8, right: 2568, bottom: 1608 };
+        let maxed_normal_wr = RECT { left: -8, top: -8, right: 2568, bottom: 1528 };
+
+        // Maximized Win32 / Chrome / Electron window under auto-hide taskbar must NOT count as fullscreen
+        assert!(!is_window_true_fullscreen(
+            maxed_auto_hide_wr,
+            mr,
+            WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME,
+            false
+        ));
+        assert!(!is_window_true_fullscreen(
+            maxed_auto_hide_wr,
+            mr,
+            WS_MAXIMIZE | WS_THICKFRAME,
+            false
+        ));
+        assert!(!is_window_true_fullscreen(
+            maxed_normal_wr,
+            mr,
+            WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME,
+            false
+        ));
+
+        // True F11 fullscreen (no caption/thickframe, even with 1px DPI rounding at 150% scale)
+        assert!(is_window_true_fullscreen(
+            RECT { left: 0, top: 0, right: 2559, bottom: 1599 },
+            mr,
+            WS_POPUP,
+            false
+        ));
+        // Borderless fullscreen game with WS_POPUP | WS_BORDER (and even WS_MAXIMIZE) still counts
+        assert!(is_window_true_fullscreen(
+            mr,
+            mr,
+            WS_POPUP | WS_BORDER | WS_MAXIMIZE,
+            false
+        ));
+        // D3D exclusive fullscreen always counts
+        assert!(is_window_true_fullscreen(
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            mr,
+            WS_POPUP,
+            true
+        ));
+        // Regular floating window never counts
+        assert!(!is_window_true_fullscreen(
+            RECT { left: 100, top: 100, right: 2000, bottom: 1200 },
+            mr,
+            WS_CAPTION | WS_THICKFRAME,
+            false
+        ));
     }
 }

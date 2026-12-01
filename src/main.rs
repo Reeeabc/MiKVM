@@ -35,10 +35,10 @@ use crate::gdi::{create_tray_icon, GdipGuard};
 use crate::lan_scan::{apply_rediscovered_address, rediscover_xiaomi_tv};
 use crate::settings_ui::show_settings_window;
 use crate::takeover::{
-    current_mode, handle_raw_input, TakeoverMode, TakeoverSession, TIMER_DEFERRED_DISPLAY_RESTORE,
-    WM_CONTROL_EXITED, WM_CONTROL_READY, WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED,
-    WM_TRIGGER_RETURN_DP, WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT,
-    WM_TV_IP_UPDATED,
+    current_mode, handle_raw_input, log_diag_snapshot_ui, TakeoverMode, TakeoverSession,
+    TIMER_DEFERRED_DISPLAY_RESTORE, WM_CONTROL_EXITED, WM_CONTROL_READY, WM_DIAG_SNAPSHOT,
+    WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED, WM_TRIGGER_RETURN_DP,
+    WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
 };
 use std::cell::RefCell;
 use std::ptr;
@@ -809,6 +809,10 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             0
         }
+        WM_DIAG_SNAPSHOT => {
+            log_diag_snapshot_ui(wp);
+            0
+        }
         WM_SHOW_BALLOON => {
             if lp != 0 {
                 let text = Box::from_raw(lp as *mut String);
@@ -855,17 +859,19 @@ fn main() {
     diag::install_panic_hook();
     diag_log!(
         "APP",
-        "start ver={} data_dir={} addr={} edge={} res_pc={} res_tv={} auto_int={} debug={}",
+        "start ver={} data_dir={} addr={} edge={} block_fs={} res_pc={} res_tv={} auto_int={} debug={}",
         env!("CARGO_PKG_VERSION"),
         data_dir.display(),
         loaded_cfg.tv_address,
         loaded_cfg.edge_switch,
+        loaded_cfg.block_edge_on_fullscreen,
         loaded_cfg.edge_resistance_pc,
         loaded_cfg.edge_resistance_tv,
         loaded_cfg.auto_internal_on_tv,
         loaded_cfg.debug_log || cli_debug
     );
 
+    let initial_block_edge_fs = loaded_cfg.block_edge_on_fullscreen;
     let cfg = Arc::new(Mutex::new(loaded_cfg));
     let scrcpy_dir = resolve_scrcpy_dir(&base);
     let assets_dir = resolve_asset_dir(&base);
@@ -925,12 +931,21 @@ fn main() {
     let lid_notify = register_lid_notification(host_hwnd);
     with_host(|h| h.lid_notify = lid_notify);
 
+    let cfg_for_flyout = Arc::clone(&cfg);
     let dev_for_flyout = Arc::clone(&dev);
     let takeover_for_flyout = Arc::clone(&takeover);
-    let _flyout_hwnd = create_flyout(move |act| match act {
+    let _flyout_hwnd = create_flyout(initial_block_edge_fs, move |act| match act {
         FlyoutAction::SwitchSource(src) => handle_source_click(src),
         FlyoutAction::SetBacklight(v, commit) => dev_for_flyout.queue_backlight(v, commit),
         FlyoutAction::SetVolume(v) => dev_for_flyout.queue_volume(v),
+        FlyoutAction::ToggleBlockEdgeFullscreen(enabled) => {
+            if let Ok(mut c) = cfg_for_flyout.lock() {
+                c.block_edge_on_fullscreen = enabled;
+                c.save();
+            }
+            crate::takeover::set_block_edge_on_fullscreen(enabled);
+            diag_log!("EDGE", "block_edge_on_fullscreen toggled -> {}", enabled);
+        }
         FlyoutAction::VisibilityChanged(vis) => {
             if vis {
                 dev_for_flyout.set_keep_warm(true);
