@@ -22,7 +22,7 @@
     </td>
     <td align="center" width="33%">
       <img src="docs/screenshots/settings-v2.3.jpg" alt="ADB 与多屏键鼠设置" /><br />
-      <sub><b>ADB 与多屏键鼠设置（含日志与检查更新）</b></sub>
+      <sub><b>ADB 与多屏键鼠设置</b></sub>
     </td>
     <td align="center" width="33%">
       <img src="docs/screenshots/keymap.jpg" alt="自定义遥控快捷键" /><br />
