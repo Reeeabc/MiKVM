@@ -602,15 +602,21 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                             SetWindowTextW(lbl, to_wide(&msg).as_ptr());
                         }
                     }
-                    UpdateCheckResult::UpdateAvailable { latest, url } => {
+                    UpdateCheckResult::UpdateAvailable { latest, url, notes } => {
                         let status = format!("发现新版本 {}（当前 v{}）", latest, CURRENT_VERSION);
                         if !lbl.is_null() {
                             SetWindowTextW(lbl, to_wide(&status).as_ptr());
                         }
-                        let prompt = format!(
-                            "发现新版本 {}（当前 v{}）。\r\n是否打开 GitHub 发布页下载？",
-                            latest, CURRENT_VERSION
-                        );
+                        let prompt = match notes {
+                            Some(summary) => format!(
+                                "发现新版本 {}（当前 v{}）\r\n\r\n更新说明：\r\n{}\r\n\r\n是否打开 GitHub 发布页下载？",
+                                latest, CURRENT_VERSION, summary
+                            ),
+                            None => format!(
+                                "发现新版本 {}（当前 v{}）。\r\n是否打开 GitHub 发布页下载？",
+                                latest, CURRENT_VERSION
+                            ),
+                        };
                         let ans = MessageBoxW(
                             hwnd,
                             to_wide(&prompt).as_ptr(),

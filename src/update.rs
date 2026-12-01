@@ -12,6 +12,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_WEB_HOST: &str = "github.com";
 const GITHUB_WEB_LATEST_PATH: &str = "/Reeeabc/MiKVM/releases/latest";
+const GITHUB_WEB_ATOM_PATH: &str = "/Reeeabc/MiKVM/releases.atom";
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_API_LATEST_PATH: &str = "/repos/Reeeabc/MiKVM/releases/latest";
 const FALLBACK_RELEASE_URL: &str = "https://github.com/Reeeabc/MiKVM/releases/latest";
@@ -25,7 +26,9 @@ const WINHTTP_DISABLE_REDIRECTS: u32 = 0x0000_0002;
 const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 const WINHTTP_QUERY_LOCATION: u32 = 33;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_BYTES: usize = 96 * 1024;
+const MAX_NOTES_CHARS: usize = 520;
+const MAX_NOTES_LINES: usize = 12;
 
 type HInternet = *mut c_void;
 
@@ -125,8 +128,14 @@ impl Drop for HttpHandle<'_> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheckResult {
-    UpToDate { latest: String },
-    UpdateAvailable { latest: String, url: String },
+    UpToDate {
+        latest: String,
+    },
+    UpdateAvailable {
+        latest: String,
+        url: String,
+        notes: Option<String>,
+    },
     Error(String),
 }
 
@@ -324,24 +333,150 @@ fn fetch_latest_via_web_redirect() -> Result<(String, String), String> {
     }
 }
 
-fn fetch_latest_release_json() -> Result<String, String> {
+fn decode_xml_entities(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+}
+
+fn format_notes_summary(raw_lines: &str) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    let mut truncated = false;
+
+    for raw in raw_lines.lines() {
+        let mut line = raw.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        // Stop before boilerplate download/changelog footer so the dialog stays crisp
+        if line.contains("下载与升级说明") || line.starts_with("完整变更记录") || line.starts_with("**完整变更记录**") {
+            break;
+        }
+        // Strip lightweight markdown markers for clean Win32 MessageBox display
+        if let Some(rest) = line.strip_prefix("### ") {
+            line = format!("【{}】", rest.trim());
+        } else if let Some(rest) = line.strip_prefix("## ") {
+            line = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("- ") {
+            line = format!("• {}", rest.trim());
+        } else if let Some(rest) = line.strip_prefix("* ") {
+            line = format!("• {}", rest.trim());
+        }
+        line = line.replace("**", "").replace('`', "");
+        let line = line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+
+        let len = line.chars().count();
+        if lines.len() >= MAX_NOTES_LINES || (total_chars + len > MAX_NOTES_CHARS && !lines.is_empty()) {
+            truncated = true;
+            break;
+        }
+        total_chars += len + 1;
+        lines.push(line);
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    if truncated {
+        lines.push("……（完整说明请查看 GitHub 发布页）".to_string());
+    }
+    Some(lines.join("\r\n"))
+}
+
+fn html_to_plain_lines(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut chars = html.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::new();
+            for tc in chars.by_ref() {
+                if tc == '>' {
+                    break;
+                }
+                tag.push(tc);
+            }
+            let lower = tag.trim().to_ascii_lowercase();
+            let name = lower.split_whitespace().next().unwrap_or("");
+            match name {
+                "li" => out.push_str("\n• "),
+                "h2" | "h3" | "p" | "br" | "br/" | "/p" | "/h2" | "/h3" | "/li" | "/ul" => {
+                    out.push('\n');
+                }
+                _ => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    decode_xml_entities(&out)
+}
+
+/// Extracts concise plain-text release notes for `target_tag` from GitHub's `releases.atom` feed
+/// (served from `github.com` frontend, unaffected by `api.github.com` anonymous rate limits).
+pub fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Option<String> {
+    let needle_tag = format!("/releases/tag/{}", target_tag);
+    let mut matched_entry: Option<&str> = None;
+    let mut first_entry: Option<&str> = None;
+
+    let mut rest = atom_xml;
+    while let Some(start) = rest.find("<entry>") {
+        let after_start = &rest[start + "<entry>".len()..];
+        let Some(end) = after_start.find("</entry>") else {
+            break;
+        };
+        let entry = &after_start[..end];
+        if first_entry.is_none() {
+            first_entry = Some(entry);
+        }
+        if entry.contains(&needle_tag) || entry.contains(&format!(">{}</title>", target_tag)) {
+            matched_entry = Some(entry);
+            break;
+        }
+        rest = &after_start[end + "</entry>".len()..];
+    }
+
+    let entry = matched_entry.or(first_entry)?;
+    let c_start = entry.find("<content")?;
+    let after_open = &entry[c_start..];
+    let gt = after_open.find('>')?;
+    let body_start = &after_open[gt + 1..];
+    let c_end = body_start.find("</content>")?;
+    let escaped_html = &body_start[..c_end];
+    let html = decode_xml_entities(escaped_html);
+    let plain = html_to_plain_lines(&html);
+    format_notes_summary(&plain)
+}
+
+pub fn clean_markdown_notes(md: &str) -> Option<String> {
+    format_notes_summary(md)
+}
+
+fn fetch_https_get(host: &str, path: &str, accept: Option<&str>) -> Result<String, String> {
     let api = load_winhttp().ok_or_else(|| "无法加载系统 WinHTTP 组件".to_string())?;
     unsafe {
         let session = open_winhttp_session(api)?;
 
-        let host = to_wide(GITHUB_API_HOST);
-        let raw_conn = (api.connect)(session.raw, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+        let host_w = to_wide(host);
+        let raw_conn = (api.connect)(session.raw, host_w.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
         if raw_conn.is_null() {
             return Err("连接 GitHub 失败".to_string());
         }
         let conn = HttpHandle { api, raw: raw_conn };
 
         let verb = to_wide("GET");
-        let path = to_wide(GITHUB_API_LATEST_PATH);
+        let path_w = to_wide(path);
         let raw_req = (api.open_request)(
             conn.raw,
             verb.as_ptr(),
-            path.as_ptr(),
+            path_w.as_ptr(),
             ptr::null(),
             ptr::null(),
             ptr::null(),
@@ -352,17 +487,12 @@ fn fetch_latest_release_json() -> Result<String, String> {
         }
         let req = HttpHandle { api, raw: raw_req };
 
-        let hdrs = to_wide("Accept: application/vnd.github+json\r\n");
-        if (api.send_request)(
-            req.raw,
-            hdrs.as_ptr(),
-            (hdrs.len() - 1) as u32,
-            ptr::null_mut(),
-            0,
-            0,
-            0,
-        ) == 0
-        {
+        let hdrs_w = accept.map(|a| to_wide(&format!("Accept: {}\r\n", a)));
+        let (hdr_ptr, hdr_len) = match hdrs_w.as_ref() {
+            Some(v) => (v.as_ptr(), (v.len() - 1) as u32),
+            None => (ptr::null(), 0),
+        };
+        if (api.send_request)(req.raw, hdr_ptr, hdr_len, ptr::null_mut(), 0, 0, 0) == 0 {
             return Err("无法访问 GitHub（请检查网络或代理）".to_string());
         }
         if (api.receive_response)(req.raw, ptr::null_mut()) == 0 {
@@ -413,17 +543,36 @@ fn fetch_latest_release_json() -> Result<String, String> {
     }
 }
 
+fn fetch_release_notes_via_atom(tag: &str) -> Option<String> {
+    match fetch_https_get(GITHUB_WEB_HOST, GITHUB_WEB_ATOM_PATH, Some("application/atom+xml")) {
+        Ok(xml) => extract_notes_from_atom(&xml, tag),
+        Err(e) => {
+            diag_log!("UPD", "atom notes fetch skipped: {}", e);
+            None
+        }
+    }
+}
+
 pub fn check_latest_release() -> UpdateCheckResult {
+    let mut preloaded_notes: Option<String> = None;
     let resolved = match fetch_latest_via_web_redirect() {
         Ok(pair) => Ok(pair),
         Err(web_err) => {
             diag_log!("UPD", "web redirect probe failed ({}), trying API fallback", web_err);
-            fetch_latest_release_json().and_then(|body| {
+            fetch_https_get(
+                GITHUB_API_HOST,
+                GITHUB_API_LATEST_PATH,
+                Some("application/vnd.github+json"),
+            )
+            .and_then(|body| {
                 let tag = extract_json_string(&body, "tag_name")
                     .ok_or_else(|| "解析版本信息失败".to_string())?;
                 let url = extract_json_string(&body, "html_url")
                     .filter(|u| u.starts_with("https://github.com/"))
                     .unwrap_or_else(|| FALLBACK_RELEASE_URL.to_string());
+                if let Some(md) = extract_json_string(&body, "body") {
+                    preloaded_notes = clean_markdown_notes(&md);
+                }
                 Ok((tag, url))
             })
         }
@@ -437,8 +586,19 @@ pub fn check_latest_release() -> UpdateCheckResult {
         }
     };
     if is_newer_version(CURRENT_VERSION, &tag) {
-        diag_log!("UPD", "update available: current=v{} latest={}", CURRENT_VERSION, tag);
-        UpdateCheckResult::UpdateAvailable { latest: tag, url }
+        let notes = preloaded_notes.or_else(|| fetch_release_notes_via_atom(&tag));
+        diag_log!(
+            "UPD",
+            "update available: current=v{} latest={} has_notes={}",
+            CURRENT_VERSION,
+            tag,
+            notes.is_some()
+        );
+        UpdateCheckResult::UpdateAvailable {
+            latest: tag,
+            url,
+            notes,
+        }
     } else {
         diag_log!("UPD", "up to date: current=v{} latest={}", CURRENT_VERSION, tag);
         UpdateCheckResult::UpToDate { latest: tag }
@@ -482,6 +642,25 @@ mod tests {
             extract_tag_from_redirect_url("https://github.com/Reeeabc/MiKVM/releases"),
             None
         );
+    }
+
+    #[test]
+    fn atom_feed_extracts_clean_notes_and_strips_download_footer() {
+        let atom = r#"<feed><entry><link href="https://github.com/Reeeabc/MiKVM/releases/tag/v2.4.0"/><title>v2.4.0</title><content type="html">&lt;h2&gt;亮点更新&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;&lt;strong&gt;托盘自愈&lt;/strong&gt;：自动找回图标&lt;/li&gt;&lt;li&gt;直连 ADB 5037&lt;/li&gt;&lt;/ul&gt;&lt;h3&gt;下载与升级说明&lt;/h3&gt;&lt;p&gt;忽略此处&lt;/p&gt;</content></entry></feed>"#;
+        let notes = extract_notes_from_atom(atom, "v2.4.0").expect("notes");
+        assert!(notes.contains("亮点更新"));
+        assert!(notes.contains("• 托盘自愈：自动找回图标"));
+        assert!(notes.contains("• 直连 ADB 5037"));
+        assert!(!notes.contains("忽略此处"));
+    }
+
+    #[test]
+    fn markdown_notes_cleaner_formats_headings_and_bullets() {
+        let md = "### 修复项\n- **托盘恢复**：支持 `TaskbarCreated`\n### 下载与升级说明\n- skip";
+        let notes = clean_markdown_notes(md).expect("cleaned");
+        assert!(notes.contains("【修复项】"));
+        assert!(notes.contains("• 托盘恢复：支持 TaskbarCreated"));
+        assert!(!notes.contains("skip"));
     }
 
     #[test]
