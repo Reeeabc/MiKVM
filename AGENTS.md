@@ -63,17 +63,20 @@ MiKVM/
 │   ├── ARCHITECTURE.md            # Detailed human-facing architecture & macOS porting guide
 │   └── screenshots/               # README showcase screenshots (flyout.jpg, settings.jpg, keymap.jpg)
 ├── extras/
-│   └── Fcitx5TvFix/               # Optional Xposed/Vector module source + signed Fcitx5TvFix-v1.0.0.apk (12.6 KB)
+│   ├── Fcitx5TvFix/               # Optional Xposed/Vector module source + signed Fcitx5TvFix-v1.0.0.apk (12.6 KB)
+│   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # CI tests (35 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
+│   └── workflows/release.yml      # CI tests (41 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
 └── src/
-    ├── main.rs                    # Single-instance mutex, tray host, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
+    ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
     ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + panic hook
-    ├── config.rs                  # config.ini loader/saver (UTF-8 BOM safe), theme query, PATH discovery, autostart
+    ├── config.rs                  # config.ini loader/saver, portable or %LOCALAPPDATA%\MiKVM read-only fallback, theme query, autostart
     ├── ddc.rs                     # Optional DDC/CI VCP 0x10 fallback via dynamic dxva2.dll (DDC-capable monitors only; 27U MT9655 lacks DDC/CI)
     ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + prop ranking
-    ├── adb.rs                     # ADB runner, status query, force-reconnect, async persistent shell, DDC fallback, MiTVDaemon
+    ├── adb_proto.rs               # Direct TCP client for local ADB server (127.0.0.1:5037: get-state, connect, disconnect, shell,v2)
+    ├── adb.rs                     # ADB runner (5037 direct first + adb.exe fallback), status query, MiTVDaemon, MIN_BACKLIGHT=1 guard
+    ├── update.rs                  # On-demand manual update checker via dynamic winhttp.dll (web 302 Location primary + API fallback)
     ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier), UHID mouse
     ├── display.rs                 # QueryDisplayConfig topology, overlap seam_span, Xiaomi EDID 0xA961, lid/sleep/resume & deferred Extend restore
     ├── clipboard.rs               # Win32 CF_UNICODETEXT sync with password-manager privacy format filtering
@@ -84,10 +87,10 @@ MiKVM/
     │   ├── edge.rs                # PC elastic edge trigger (with ghost overlap guard), TvEdgeSensor (MiTVEdge), 3.0x primed alignment
     │   └── dp_watcher.rs          # Persistent-shell adb DP return watcher
     ├── keymap.rs                  # KeyChord, KeyAction (12 actions incl. ToggleFocus), parser/formatter, presets 1/2
-    ├── keymap_ui.rs               # Native Win32 click-to-record shortcut editor (multi-monitor aware)
-    ├── flyout.rs                  # Double-buffered GDI+ Win11 rounded flyout (Light/Dark theme auto-sync)
-    ├── gdi.rs                     # GDI+ lifecycle guard, ThemePalette, custom vector icons, DWM dark titlebar
-    └── settings_ui.rs             # Native Win32 ADB, multi-screen edge resistance (0..300), clipboard, and diagnostic log toggle/viewer dialog
+    ├── keymap_ui.rs               # Native Win32 click-to-record shortcut editor (multi-monitor & WM_DPICHANGED aware)
+    ├── flyout.rs                  # Double-buffered GDI+ Win11 rounded flyout (Light/Dark theme auto-sync, MIN_BACKLIGHT=1 floor)
+    ├── gdi.rs                     # GDI+ lifecycle guard, ThemePalette, custom vector icons, DWM dark titlebar, WM_DPICHANGED relayout helper
+    └── settings_ui.rs             # Native Win32 ADB, edge resistance, log toggle/viewer, version/update check & WM_DPICHANGED dialog
 ```
 
 ---
@@ -139,7 +142,7 @@ MiKVM/
    - On `PBT_APMSUSPEND`, active TV hooks and sockets are torn down immediately so wake never freezes input; on `PBT_APMRESUMEAUTOMATIC`/`PBT_APMRESUMESUSPEND` (3s debounced) or unexpected `WM_CONTROL_EXITED` (Wi-Fi drop), bounded backoff recovery runs `DeviceController::reconnect_force()` (`adb disconnect` + `connect`) and, if all direct retries fail (e.g. router DHCP reassigned IP), falls back once to `lan_scan::rediscover_xiaomi_tv()` (strictly matching verified Xiaomi/Redmi devices), auto-updating `config.ini` and silently restoring into safe `TvStandby` (never stealing PC focus) or cleanly exiting via `WM_DP_RETURNED` if the TV already switched back to DP. Manual source clicks and explicit red-dot reconnect also invoke LAN rediscovery on failure.
    - `ActivityThread.systemMain()` spawns non-daemon binder threads inside `app_process`. Both `MiTVDaemon.java` and `MiTVEdge.java` MUST call `System.exit(0)` after `Q`/EOF!
    - `DeviceController` keeps `MiTVDaemon` warm ONLY while flyout is open or a TV session is active, and auto-shuts it down after 25s idle (`DAEMON_IDLE_SECS = 25`), plus explicit `stop_daemon_now()` on exit.
-   - Keep `dxva2.dll` (`src/ddc.rs`, optional DDC/CI VCP `0x10` fallback for DDC-capable monitors — note Redmi G Pro 27U MT9655 HyperOS firmware returns `ERROR_GEN_FAILURE` on DDC/CI) and `iphlpapi.dll` (`src/lan_scan.rs`, local IPv4 subnet enumeration) dynamically loaded via `LoadLibraryW` + `GetProcAddress` so MinGW GNU and MSVC builds stay 100% warning-free with zero extra static link libraries.
+   - Keep `dxva2.dll` (`src/ddc.rs`), `iphlpapi.dll` (`src/lan_scan.rs`), and `winhttp.dll` (`src/update.rs`) dynamically loaded via `LoadLibraryW` + `GetProcAddress` so MinGW GNU and MSVC builds stay 100% warning-free with zero extra static link libraries. Note Redmi G Pro 27U MT9655 HyperOS firmware returns `ERROR_GEN_FAILURE` on DDC/CI, and hardware backlight control enforces `MIN_BACKLIGHT = 1` so the panel never blacks out at 0%.
 
 9. **Agent Hidden-Desktop Constraint (Windows)**
    - Automated shell commands run on an isolated Windows desktop where `Shell_TrayWnd = 0`.

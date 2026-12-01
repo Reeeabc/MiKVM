@@ -10,19 +10,21 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 
 | 模块 | 职责 | 平台相关性 |
 | :--- | :--- | :---: |
-| `src/config.rs` | `config.ini` 读写（兼容 UTF-8 BOM）、`assets/` 与 `scrcpy/`（含系统 `PATH`）路径解析、系统浅色/深色主题查询、开机自启注册表 | 主体跨平台（仅自启/主题为 Win32） |
-| `src/diag.rs` | 默认开启的自动轮转诊断日志（`DebugLog=True` / `--debug-log`，写同目录 `mikvm.log`，512 KB 自动轮转），支持设置页动态开关与 `panic` 崩溃强制落盘 | 平台层（Windows 时间戳） |
+| `src/config.rs` | `config.ini` 读写（兼容 UTF-8 BOM）、可写便携目录优先 / 只读目录自动回退 `%LOCALAPPDATA%\MiKVM\`、`assets/` 与 `scrcpy/`（含系统 `PATH`）路径解析、系统浅色/深色主题查询、开机自启注册表 | 主体跨平台（仅自启/主题为 Win32） |
+| `src/diag.rs` | 默认开启的自动轮转诊断日志（`DebugLog=True` / `--debug-log`，写数据目录 `mikvm.log`，512 KB 自动轮转），支持设置页动态开关与 `panic` 崩溃强制落盘 | 平台层（Windows 时间戳） |
 | `src/ddc.rs` | 动态加载内置 `dxva2.dll`（VCP `0x10`），对支持 DDC/CI 的外接显示器免 Root 直调 DP/HDMI 背光（注：Redmi G Pro 27U MT9655 澎湃OS 固件不支持 DDC/CI） | 平台层（Windows） |
 | `src/lan_scan.rs` | 动态调用 `iphlpapi.dll` 枚举私网 `/24` 网段、32 线程并发扫描 5555 端口并通过 `getprop` 优先识别小米/红米机型 | 平台层（Windows） |
-| `src/adb.rs` | ADB 命令执行、设备状态合并查询、自动校验并推送 `assets/*.jar`、异步常驻按键 shell 管道、`MiTVDaemon` 单队列合并与按需保活工作线程（未 Root 时背光自动走 `ddc.rs`、音量走 `cmd media_session`） | **跨平台**（仅隐藏窗口 flag 为 Win32） |
+| `src/adb_proto.rs` | 纯 Rust 直连本地 ADB Server（`127.0.0.1:5037`）TCP 协议客户端（`get-state` / `connect` / `disconnect` / `shell,v2`），免频繁拉起 `adb.exe` 子进程 | **100% 跨平台** |
+| `src/adb.rs` | ADB 命令执行（优先走 `adb_proto.rs` 5037 直连，守护未起时自动回退 `adb.exe`）、设备状态合并查询、自动校验并推送 `assets/*.jar`、异步常驻按键 shell 管道、`MiTVDaemon` 单队列合并与按需保活工作线程（背光内置最低下限 `1` 防黑屏） | **跨平台**（仅隐藏窗口 flag 为 Win32） |
+| `src/update.rs` | 按需手动检查更新模块：动态加载系统 `winhttp.dll`，优先通过 `github.com/.../releases/latest` 的 `302 Location` 重定向提取最新版本（免受 `api.github.com` 匿名限流），失败回退 API | 平台层（Windows） |
 | `src/scrcpy_proto.rs` | 纯 Rust 直连 `scrcpy-server` 异步非阻塞控制通道（独立写线程 + 鼠标增量合并队列 + `1.2s` TCP 写超时 + 单次精确 `DisconnectNotifier` + 异步清理）、UHID 67 字节虚拟相对鼠标、VelocityControl 预激发单帧突发、按键注入与双向剪贴板 | **100% 跨平台** |
 | `src/display.rs` | `QueryDisplayConfig` 多屏拓扑与实际重叠接缝区间（`seam_span`）检测、小米/红米 EDID（`0xA961`）识别、合盖与系统休眠/唤醒事件（`WM_POWERBROADCAST`）、多屏防幽灵弹窗定位、可选临时切「仅电脑屏幕」与合盖延迟开盖自动还原 | 平台层（Windows） |
 | `src/clipboard.rs` | Win32 `CF_UNICODETEXT` 读写与密码管理器隐私剪贴板格式过滤（`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`） | 平台层（Windows） |
 | `src/keymap.rs` | 12 个可映射动作模型（含 `ToggleFocus` 焦点切换）、`KeyChord` 解析与格式化、预设 1/2、冲突与防误录校验 | **跨平台**（键码表抽象即可移植） |
 | `src/takeover/` | 模块化 4 态多屏 KVM 子系统：`mod.rs`（状态机总控、无锁 `StartControlParams` 连接、合盖开盖防抖还原扩展屏与休眠/断网/换 IP 自愈）、`state.rs`（共享原子态与修饰键/吞键位图）、`hooks.rs`（`WH_KEYBOARD_LL`/`WH_MOUSE_LL` 含死通道放行守卫、`WM_INPUT`、粘滞键抑制）、`edge.rs`（电脑阻力墙含幽灵屏防重叠保护 + `MiTVEdge` + `3.0x` 预激发对齐）、`dp_watcher.rs`（常驻 shell DP 监听） | 平台层（Windows） |
 | `src/gdi.rs` / `src/flyout.rs` | 双缓冲 GDI+ Win11 圆角浮窗（自动跟随系统浅色/深色主题与任务栏配色）、矢量图标绘制、35ms 实时节流滑块、红点点击重连 | 平台层（Windows） |
-| `src/settings_ui.rs` / `src/keymap_ui.rs` | 原生 Win32 ComCtl32 v6 多屏设置窗口（含深色标题栏、诊断日志动态开关与一键「打开日志」按钮）与临时低级钩子按键录制窗口 | 平台层（Windows） |
-| `src/main.rs` | 单实例互斥锁、系统托盘消息循环（`WM_INPUT` / `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST` / `WM_SETTINGCHANGE`）与各子系统调度中枢 | 平台层（Windows） |
+| `src/settings_ui.rs` / `src/keymap_ui.rs` | 原生 Win32 ComCtl32 v6 多屏设置窗口（含深色标题栏、版本号、手动检查更新、诊断日志动态开关与「打开日志」按钮）与快捷键录制窗口，均支持 `WM_DPICHANGED` 动态缩放重排 | 平台层（Windows） |
+| `src/main.rs` | 单实例互斥锁与二次启动唤起、系统托盘消息循环（`TaskbarCreated` 图标自愈 / `WM_INPUT` / `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST` / `WM_SETTINGCHANGE`）与各子系统调度中枢 | 平台层（Windows） |
 | `assets/MiTVDaemon.java` | 电视端 3 KB 极轻常驻桥接进程，消除 `app_process` ART 虚拟机反复冷启动开销 | Android / MT9655 电视端 |
 | `assets/MiTVEdge.java` | 电视端 8.5 KB 完全自包含免 Root 3px 透明边沿悬浮传感器（内置 `SafeContentResolver` / `ShellContext`，零 `scrcpy-server` 类依赖），实现电视 → 电脑双向滑边与精确 `y` 坐标回传 | Android TV（免 Root） |
 | `extras/Fcitx5TvFix/` | 可选 Xposed / Vector 模块源码及预编译签名 `Fcitx5TvFix-v1.0.0.apk`（12.6 KB，CI 自动附带至每个 Release），修复 Fcitx5 在 HyperOS TV 非输入框界面的焦点与方向键拦截 | Android TV（仅 Root + Fcitx5） |
@@ -154,7 +156,7 @@ Key.Power=Ctrl+Alt+P
 
 ## 5. 发布检查清单
 
-1. 本地 `cargo test`（当前 35 项单测）全部通过，`cargo build --release` 保证 **0 error、0 warning**，并通过 `objdump -p` 确认仅依赖 Windows 系统内置 DLL。
+1. 本地 `cargo test`（当前 41 项单测）全部通过，`cargo build --release` 保证 **0 error、0 warning**，并通过 `objdump -p` 确认仅依赖 Windows 系统内置 DLL。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`assets/app.manifest`），提交并推送 `main`。
 4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.0.apk` 与 `SHA256SUMS.txt`。
