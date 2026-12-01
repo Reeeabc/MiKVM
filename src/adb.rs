@@ -1,3 +1,4 @@
+use crate::adb_proto::{self, AdbProtoErr};
 use crate::config::{AppConfig, DeviceStatus, SignalSource};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
@@ -9,6 +10,8 @@ use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DAEMON_IDLE_SECS: u64 = 25;
+/// Minimum backlight floor (1%) so dragging the slider or stepping down never blacks out the panel.
+pub const MIN_BACKLIGHT: i32 = 1;
 
 struct PersistentShell {
     child: Child,
@@ -142,7 +145,7 @@ impl DeviceController {
     }
 
     pub fn queue_backlight(self: &Arc<Self>, val: i32, commit_sync: bool) {
-        let v = val.clamp(0, 100);
+        let v = val.clamp(MIN_BACKLIGHT, 100);
         self.cached_bl.store(v, Ordering::Relaxed);
         self.ensure_worker();
         if let Ok(mut q) = self.queue.lock() {
@@ -253,18 +256,69 @@ impl DeviceController {
 
     pub fn shell(&self, cmd: &str, timeout_ms: u64) -> (i32, String, String) {
         let addr = self.tv_address();
+        if !addr.is_empty() {
+            match adb_proto::shell_v2(&addr, cmd, timeout_ms) {
+                Ok(res) => return res,
+                Err(AdbProtoErr::Fail(msg)) => {
+                    let lower = msg.to_ascii_lowercase();
+                    if lower.contains("not found") || lower.contains("offline") || lower.contains("closed") {
+                        return (-1, String::new(), msg);
+                    }
+                    // Older adb server without shell,v2 support -> fall back to adb.exe
+                }
+                Err(AdbProtoErr::Timeout) => {
+                    diag_log!("ADB", "5037 shell timed out ({}ms)", timeout_ms);
+                    return (-1, String::new(), "timeout".to_string());
+                }
+                Err(AdbProtoErr::ServerUnavailable) | Err(AdbProtoErr::Io(_)) => {
+                    // ADB daemon not started yet or transient error -> fall back to adb.exe
+                }
+            }
+        }
         self.run_adb(&["-s", &addr, "shell", cmd], timeout_ms)
     }
 
+    fn query_device_state(&self, addr: &str, timeout_ms: u64) -> String {
+        match adb_proto::get_state(addr, timeout_ms) {
+            Ok(st) => st,
+            Err(AdbProtoErr::Fail(_)) => String::new(),
+            Err(_) => self.run_adb(&["-s", addr, "get-state"], timeout_ms).1,
+        }
+    }
+
+    fn adb_connect_raw(&self, addr: &str, timeout_ms: u64) -> (String, String) {
+        match adb_proto::connect(addr, timeout_ms) {
+            Ok(out) => (out, String::new()),
+            Err(AdbProtoErr::Fail(msg)) => (String::new(), msg),
+            Err(AdbProtoErr::Timeout) => {
+                diag_log!("ADB", "5037 connect {} timed out ({}ms)", addr, timeout_ms);
+                (String::new(), "timeout".to_string())
+            }
+            Err(_) => {
+                let (_, out, err) = self.run_adb(&["connect", addr], timeout_ms);
+                (out, err)
+            }
+        }
+    }
+
+    fn adb_disconnect_raw(&self, addr: &str, timeout_ms: u64) {
+        if matches!(
+            adb_proto::disconnect(addr, timeout_ms),
+            Err(AdbProtoErr::ServerUnavailable) | Err(AdbProtoErr::Io(_))
+        ) {
+            let _ = self.run_adb(&["disconnect", addr], timeout_ms);
+        }
+    }
+
     pub fn test_connect(&self, addr: &str) -> bool {
-        let (_, st, _) = self.run_adb(&["-s", addr, "get-state"], 1500);
+        let st = self.query_device_state(addr, 1500);
         if st.trim() == "device" {
             return true;
         }
-        let (_, out, err) = self.run_adb(&["connect", addr], 3500);
+        let (out, err) = self.adb_connect_raw(addr, 3500);
         let combined = format!("{} {}", out, err).to_ascii_lowercase();
         if combined.contains("connected to") || combined.contains("already connected") {
-            let (_, st2, _) = self.run_adb(&["-s", addr, "get-state"], 2500);
+            let st2 = self.query_device_state(addr, 2500);
             if st2.trim() == "device" {
                 return true;
             }
@@ -300,20 +354,27 @@ impl DeviceController {
         if addr.is_empty() {
             return false;
         }
-        let (_, st, _) = self.run_adb(&["-s", &addr, "get-state"], 1500);
+        let st = self.query_device_state(&addr, 1500);
         if st.trim() == "device" {
-            let (rc, echo_out, _) = self.run_adb(&["-s", &addr, "shell", "echo ok"], 2000);
+            let (rc, echo_out, _) = self.shell("echo ok", 2000);
             if rc == 0 && echo_out.trim() == "ok" {
                 return true;
             }
         }
-        let _ = self.run_adb(&["disconnect", &addr], 1500);
-        let (_, out, err) = self.run_adb(&["connect", &addr], 3500);
+        self.adb_disconnect_raw(&addr, 1500);
+        let (out, err) = self.adb_connect_raw(&addr, 3500);
         let combined = format!("{} {}", out, err).to_ascii_lowercase();
         if combined.contains("connected to") || combined.contains("already connected") {
-            let (_, st2, _) = self.run_adb(&["-s", &addr, "get-state"], 2000);
+            let st2 = self.query_device_state(&addr, 2000);
             return st2.trim() == "device";
         }
+        diag_log!(
+            "ADB",
+            "reconnect_force {} failed: {} {}",
+            addr,
+            out.trim(),
+            err.trim()
+        );
         false
     }
 
@@ -555,7 +616,7 @@ impl DeviceController {
                 if !(0..=100).contains(&cur) {
                     cur = 50;
                 }
-                let next = (cur + task.step_bl_delta).clamp(0, 100);
+                let next = (cur + task.step_bl_delta).clamp(MIN_BACKLIGHT, 100);
                 self.cached_bl.store(next, Ordering::Relaxed);
                 last_bl_used_mtk = self.write_backlight_fast(next);
                 if last_bl_used_mtk {
@@ -604,9 +665,10 @@ impl DeviceController {
         }
     }
 
-    /// Writes hardware backlight (0..=100). Returns `true` if written via TV-side MTK register
+    /// Writes hardware backlight (1..=100). Returns `true` if written via TV-side MTK register
     /// (requiring delayed system PQ settings sync), `false` if handled rootlessly via DDC/CI or failed.
     fn write_backlight_fast(&self, v: i32) -> bool {
+        let v = v.clamp(MIN_BACKLIGHT, 100);
         if let Some(resp) = self.daemon_cmd(&format!("B {}", v)) {
             if resp.starts_with("OK") {
                 return true;

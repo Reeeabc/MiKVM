@@ -1,10 +1,16 @@
 use crate::config::to_wide;
 use std::ffi::c_void;
 use std::ptr;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontW, DeleteObject, InvalidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS,
+};
 use windows_sys::Win32::Graphics::GdiPlus::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MoveWindow, SendMessageW, SetWindowPos, HICON, SWP_NOACTIVATE, SWP_NOZORDER, WM_SETFONT,
+};
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_BORDER_COLOR_ATTR: u32 = 34;
@@ -425,5 +431,68 @@ pub fn create_tray_icon(takeover_active: bool, dark_taskbar: bool) -> HICON {
         GdipDeleteGraphics(g);
         GdipDisposeImage(bmp as *mut GpImage);
         hicon
+    }
+}
+
+pub const WM_DPICHANGED_MSG: u32 = 0x02E0;
+
+#[derive(Clone, Copy)]
+pub struct DpiControl {
+    pub hwnd: HWND,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+pub unsafe fn create_ui_font(size_dip: f32, scale: f32) -> HFONT {
+    CreateFontW(
+        -(size_dip * scale).round() as i32,
+        0,
+        0,
+        0,
+        FW_NORMAL as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        (DEFAULT_PITCH | FF_DONTCARE) as u32,
+        to_wide("Microsoft YaHei UI").as_ptr(),
+    )
+}
+
+/// Applies PerMonitorV2 `WM_DPICHANGED` relayout to a Win32 dialog without holding any `RefCell`
+/// borrows across Win32 calls. Caller must have already swapped `old_font` out of window state.
+pub unsafe fn apply_dpi_relayout(
+    hwnd: HWND,
+    suggested_rect: *const RECT,
+    new_scale: f32,
+    new_font: HFONT,
+    old_font: HFONT,
+    controls: &[DpiControl],
+) {
+    if !suggested_rect.is_null() {
+        let sr = &*suggested_rect;
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            sr.left,
+            sr.top,
+            sr.right - sr.left,
+            sr.bottom - sr.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    let sc = |v: f32| (v * new_scale).round() as i32;
+    for ctrl in controls {
+        SendMessageW(ctrl.hwnd, WM_SETFONT, new_font as WPARAM, 0);
+        MoveWindow(ctrl.hwnd, sc(ctrl.x), sc(ctrl.y), sc(ctrl.w), sc(ctrl.h), 0);
+    }
+    InvalidateRect(hwnd, ptr::null(), 1);
+    if !old_font.is_null() {
+        DeleteObject(old_font as _);
     }
 }

@@ -3,6 +3,7 @@
 #[macro_use]
 mod diag;
 mod adb;
+mod adb_proto;
 mod clipboard;
 mod config;
 mod ddc;
@@ -15,11 +16,12 @@ mod lan_scan;
 mod scrcpy_proto;
 mod settings_ui;
 mod takeover;
+mod update;
 
 use crate::adb::DeviceController;
 use crate::config::{
-    exe_dir, from_wide, is_system_dark_mode, resolve_asset_dir, resolve_scrcpy_dir, to_wide,
-    AppConfig, DeviceStatus, SignalSource,
+    exe_dir, from_wide, is_system_dark_mode, resolve_asset_dir, resolve_data_dir,
+    resolve_scrcpy_dir, to_wide, AppConfig, DeviceStatus, SignalSource,
 };
 use crate::display::{
     parse_power_broadcast, register_lid_notification, unregister_lid_notification, PowerEvent,
@@ -40,7 +42,7 @@ use crate::takeover::{
 };
 use std::cell::RefCell;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -72,6 +74,12 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_STATUS_UPDATED: u32 = WM_APP + 2;
 const WM_SOURCE_OPTIMISTIC: u32 = WM_APP + 3;
 const WM_SHOW_BALLOON: u32 = WM_APP + 4;
+const TIMER_TRAY_RETRY: usize = 2;
+const MAX_TRAY_RETRIES: u32 = 10;
+
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static ACTIVATE_EXISTING_MSG: AtomicU32 = AtomicU32::new(0);
+static TRAY_RETRY_COUNT: AtomicU32 = AtomicU32::new(0);
 
 const IDM_OPEN: usize = 1001;
 const IDM_TV: usize = 1002;
@@ -111,7 +119,7 @@ fn copy_wide_fixed(src: &str, dst: &mut [u16]) {
     }
 }
 
-unsafe fn set_tray_icon_state(hwnd: HWND, icon: HICON, tip: &str, add: bool) {
+unsafe fn set_tray_icon_state(hwnd: HWND, icon: HICON, tip: &str, add: bool) -> bool {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -120,7 +128,18 @@ unsafe fn set_tray_icon_state(hwnd: HWND, icon: HICON, tip: &str, add: bool) {
     nid.uCallbackMessage = WM_TRAY_ICON;
     nid.hIcon = icon;
     copy_wide_fixed(tip, &mut nid.szTip);
-    Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
+    if add {
+        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+            return true;
+        }
+        return Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
+    }
+    if Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
+        return true;
+    }
+    let ok = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+    diag_log!("TRAY", "NIM_MODIFY failed; fallback NIM_ADD ok={}", ok);
+    ok
 }
 
 unsafe fn show_tray_balloon(hwnd: HWND, title: &str, msg: &str) {
@@ -330,6 +349,14 @@ fn start_control_only() {
 }
 
 fn update_tray_visual() {
+    sync_tray_visual(false);
+}
+
+fn ensure_tray_icon_added() -> bool {
+    sync_tray_visual(true)
+}
+
+fn sync_tray_visual(force_add: bool) -> bool {
     let mode = current_mode();
     let info = with_host(|h| {
         let (dp_key, focus_key) = h
@@ -367,9 +394,10 @@ fn update_tray_visual() {
             }
         };
         unsafe {
-            set_tray_icon_state(hwnd, icon, &tip, false);
+            return set_tray_icon_state(hwnd, icon, &tip, force_add);
         }
     }
+    false
 }
 
 fn toggle_flyout_panel() {
@@ -485,6 +513,25 @@ fn source_from_wparam(wp: WPARAM) -> SignalSource {
 }
 
 unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if tb_msg != 0 && msg == tb_msg {
+        let ok = ensure_tray_icon_added();
+        diag_log!("TRAY", "TaskbarCreated received; re-added tray icon ok={}", ok);
+        if !ok {
+            TRAY_RETRY_COUNT.store(0, Ordering::Relaxed);
+            SetTimer(hwnd, TIMER_TRAY_RETRY, 1500, None);
+        }
+        return 0;
+    }
+    let act_msg = ACTIVATE_EXISTING_MSG.load(Ordering::Relaxed);
+    if act_msg != 0 && msg == act_msg {
+        diag_log!("APP", "second instance activation received; ensuring tray & showing flyout");
+        let _ = ensure_tray_icon_added();
+        if !is_flyout_visible() {
+            toggle_flyout_panel();
+        }
+        return 0;
+    }
     match msg {
         WM_INPUT => {
             handle_raw_input(lp);
@@ -509,6 +556,15 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     }
                 }
                 update_tray_visual();
+                return 0;
+            }
+            if wp == TIMER_TRAY_RETRY {
+                let ok = ensure_tray_icon_added();
+                let tries = TRAY_RETRY_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                if ok || tries >= MAX_TRAY_RETRIES {
+                    KillTimer(hwnd, TIMER_TRAY_RETRY);
+                    diag_log!("TRAY", "tray retry finished ok={} tries={}", ok, tries);
+                }
                 return 0;
             }
             DefWindowProcW(hwnd, msg, wp, lp)
@@ -766,12 +822,21 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 
 fn main() {
     unsafe {
+        let act_msg = RegisterWindowMessageW(to_wide("MiKVM_ActivateExisting").as_ptr());
+        ACTIVATE_EXISTING_MSG.store(act_msg, Ordering::Relaxed);
+        let tb_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+        TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Relaxed);
+
         let mutex = CreateMutexW(
             ptr::null(),
             1,
             to_wide("Local\\MiKVM_SingleInstance").as_ptr(),
         );
         if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+            let existing = FindWindowW(to_wide(HOST_CLASS).as_ptr(), ptr::null());
+            if !existing.is_null() && act_msg != 0 {
+                PostMessageW(existing, act_msg, 0, 0);
+            }
             return;
         }
 
@@ -782,30 +847,17 @@ fn main() {
     let _gdip = GdipGuard::start();
 
     let base = exe_dir();
-    let cfg_path = if base.join("config.ini").exists() {
-        base.join("config.ini")
-    } else if let Some(p2) = base.parent().and_then(|p| p.parent()) {
-        if p2.join("config.ini").exists() {
-            p2.join("config.ini")
-        } else {
-            base.join("config.ini")
-        }
-    } else {
-        base.join("config.ini")
-    };
-
-    let cfg_dir = cfg_path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| base.clone());
+    let data_dir = resolve_data_dir(&base);
+    let cfg_path = data_dir.join("config.ini");
     let loaded_cfg = AppConfig::load(cfg_path);
     let cli_debug = std::env::args().any(|a| a.eq_ignore_ascii_case("--debug-log"));
-    diag::init(cfg_dir.join("mikvm.log"), loaded_cfg.debug_log || cli_debug);
+    diag::init(data_dir.join("mikvm.log"), loaded_cfg.debug_log || cli_debug);
     diag::install_panic_hook();
     diag_log!(
         "APP",
-        "start ver={} addr={} edge={} res_pc={} res_tv={} auto_int={} debug={}",
+        "start ver={} data_dir={} addr={} edge={} res_pc={} res_tv={} auto_int={} debug={}",
         env!("CARGO_PKG_VERSION"),
+        data_dir.display(),
         loaded_cfg.tv_address,
         loaded_cfg.edge_switch,
         loaded_cfg.edge_resistance_pc,
@@ -898,12 +950,16 @@ fn main() {
     });
 
     unsafe {
-        set_tray_icon_state(
+        if !set_tray_icon_state(
             host_hwnd,
             idle_icon,
             "MiKVM — 信号源 / 背光 / 多屏键鼠控制",
             true,
-        );
+        ) {
+            diag_log!("TRAY", "initial NIM_ADD failed; scheduling retry timer");
+            TRAY_RETRY_COUNT.store(0, Ordering::Relaxed);
+            SetTimer(host_hwnd, TIMER_TRAY_RETRY, 1500, None);
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {

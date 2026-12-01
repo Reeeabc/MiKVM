@@ -1,6 +1,9 @@
 use crate::config::{to_wide, AppConfig};
 use crate::display::visible_work_area_for_cursor;
-use crate::gdi::{apply_dark_control_theme, apply_dwm_dark_titlebar, ThemePalette};
+use crate::gdi::{
+    apply_dark_control_theme, apply_dpi_relayout, apply_dwm_dark_titlebar, create_ui_font,
+    DpiControl, ThemePalette, WM_DPICHANGED_MSG,
+};
 use crate::keymap::{
     is_modifier_vk, validate_chord, KeyAction, KeyChord, KeyMap, ACTION_COUNT, ALL_ACTIONS,
     MOD_ALT, MOD_CTRL, MOD_SHIFT,
@@ -12,9 +15,7 @@ use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, FillRect, SetBkColor, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL,
-    HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
+    CreateSolidBrush, DeleteObject, FillRect, SetBkColor, SetTextColor, HBRUSH, HFONT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -23,6 +24,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const KEYMAP_CLASS: &str = "MiKVMKeymapWnd";
+const KEYMAP_FONT_DIP: f32 = 14.0;
 const ID_BTN_PRESET_75: i32 = 301;
 const ID_BTN_PRESET_60: i32 = 302;
 const ID_BTN_RESET: i32 = 303;
@@ -44,6 +46,7 @@ struct KeymapUiState {
     font: HFONT,
     palette: ThemePalette,
     bg_brush: HBRUSH,
+    controls: Vec<DpiControl>,
     cfg: Arc<Mutex<AppConfig>>,
     draft: KeyMap,
     recording: Option<usize>,
@@ -148,8 +151,10 @@ where
         let (wa, s) = visible_work_area_for_cursor(current_mode().is_session_active(), &tv_hint, true);
         let sc = |v: f32| (v * s).round() as i32;
 
-        let cw = sc(486.0);
-        let ch = sc(580.0);
+        let cw_dip = 486.0f32;
+        let ch_dip = 580.0f32;
+        let cw = sc(cw_dip);
+        let ch = sc(ch_dip);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         let mut wr = RECT { left: 0, top: 0, right: cw, bottom: ch };
         AdjustWindowRectEx(&mut wr, style, 0, 0);
@@ -174,38 +179,24 @@ where
         );
         apply_dwm_dark_titlebar(hwnd, pal.dark);
 
-        let font = CreateFontW(
-            -sc(14.0),
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            (DEFAULT_PITCH | FF_DONTCARE) as u32,
-            to_wide("Microsoft YaHei UI").as_ptr(),
-        );
+        let font = create_ui_font(KEYMAP_FONT_DIP, s);
 
         let draft = cfg
             .lock()
             .map(|c| c.keymap.clone())
             .unwrap_or_default();
 
-        let make_ctrl = |cls: &str, text: &str, ex: u32, st: u32, x: i32, y: i32, w: i32, h: i32, id: i32| -> HWND {
+        let mut controls: Vec<DpiControl> = Vec::with_capacity(48);
+        let mut make_ctrl = |cls: &str, text: &str, ex: u32, st: u32, x: f32, y: f32, w: f32, h: f32, id: i32| -> HWND {
             let hw = CreateWindowExW(
                 ex,
                 to_wide(cls).as_ptr(),
                 to_wide(text).as_ptr(),
                 WS_CHILD | WS_VISIBLE | st,
-                x,
-                y,
-                w,
-                h,
+                sc(x),
+                sc(y),
+                sc(w),
+                sc(h),
                 hwnd,
                 id as isize as HMENU,
                 hinst,
@@ -215,16 +206,17 @@ where
             if cls == "BUTTON" {
                 apply_dark_control_theme(hw, pal.dark);
             }
+            controls.push(DpiControl { hwnd: hw, x, y, w, h });
             hw
         };
 
-        let pad = sc(18.0);
-        let inner = cw - pad * 2;
+        let pad = 18.0f32;
+        let inner = cw_dip - pad * 2.0;
 
         // Top presets row
-        make_ctrl("BUTTON", "预设 1", 0, WS_TABSTOP, pad, sc(14.0), sc(92.0), sc(28.0), ID_BTN_PRESET_75);
-        make_ctrl("BUTTON", "预设 2", 0, WS_TABSTOP, pad + sc(100.0), sc(14.0), sc(92.0), sc(28.0), ID_BTN_PRESET_60);
-        make_ctrl("BUTTON", "恢复默认", 0, WS_TABSTOP, cw - pad - sc(86.0), sc(14.0), sc(86.0), sc(28.0), ID_BTN_RESET);
+        make_ctrl("BUTTON", "预设 1", 0, WS_TABSTOP, pad, 14.0, 92.0, 28.0, ID_BTN_PRESET_75);
+        make_ctrl("BUTTON", "预设 2", 0, WS_TABSTOP, pad + 100.0, 14.0, 92.0, 28.0, ID_BTN_PRESET_60);
+        make_ctrl("BUTTON", "恢复默认", 0, WS_TABSTOP, cw_dip - pad - 86.0, 14.0, 86.0, 28.0, ID_BTN_RESET);
 
         make_ctrl(
             "STATIC",
@@ -232,21 +224,21 @@ where
             0,
             0,
             pad,
-            sc(50.0),
+            50.0,
             inner,
-            sc(20.0),
+            20.0,
             0,
         );
 
-        let label_w = sc(172.0);
-        let clear_w = sc(56.0);
-        let key_w = inner - label_w - clear_w - sc(16.0);
-        let key_x = pad + label_w + sc(8.0);
-        let clear_x = key_x + key_w + sc(8.0);
+        let label_w = 172.0f32;
+        let clear_w = 56.0f32;
+        let key_w = inner - label_w - clear_w - 16.0;
+        let key_x = pad + label_w + 8.0;
+        let clear_x = key_x + key_w + 8.0;
 
         for (i, act) in ALL_ACTIONS.iter().enumerate() {
-            let y = sc(78.0 + (i as f32) * 33.0);
-            make_ctrl("STATIC", act.label(), 0, 0, pad, y + sc(4.0), label_w, sc(22.0), 0);
+            let y = 78.0 + (i as f32) * 33.0;
+            make_ctrl("STATIC", act.label(), 0, 0, pad, y + 4.0, label_w, 22.0, 0);
             make_ctrl(
                 "BUTTON",
                 &draft.format_action(*act),
@@ -255,7 +247,7 @@ where
                 key_x,
                 y,
                 key_w,
-                sc(27.0),
+                27.0,
                 ID_BTN_KEY_BASE + i as i32,
             );
             let clr = make_ctrl(
@@ -266,7 +258,7 @@ where
                 clear_x,
                 y,
                 clear_w,
-                sc(27.0),
+                27.0,
                 ID_BTN_CLEAR_BASE + i as i32,
             );
             if act.is_required() {
@@ -280,14 +272,14 @@ where
             0,
             0,
             pad,
-            sc(482.0),
+            482.0,
             inner,
-            sc(36.0),
+            36.0,
             ID_LBL_MSG,
         );
 
-        make_ctrl("BUTTON", "保存", 0, BS_DEFPUSHBUTTON | WS_TABSTOP, cw - pad - sc(168.0), ch - sc(46.0), sc(78.0), sc(32.0), ID_BTN_SAVE);
-        make_ctrl("BUTTON", "取消", 0, WS_TABSTOP, cw - pad - sc(82.0), ch - sc(46.0), sc(82.0), sc(32.0), ID_BTN_CANCEL);
+        make_ctrl("BUTTON", "保存", 0, BS_DEFPUSHBUTTON | WS_TABSTOP, cw_dip - pad - 168.0, ch_dip - 46.0, 78.0, 32.0, ID_BTN_SAVE);
+        make_ctrl("BUTTON", "取消", 0, WS_TABSTOP, cw_dip - pad - 82.0, ch_dip - 46.0, 82.0, 32.0, ID_BTN_CANCEL);
 
         KEYMAP_STATE.with(|c| {
             *c.borrow_mut() = Some(KeymapUiState {
@@ -295,6 +287,7 @@ where
                 font,
                 palette: pal,
                 bg_brush,
+                controls,
                 cfg,
                 draft,
                 recording: None,
@@ -330,6 +323,23 @@ unsafe fn set_msg(hwnd: HWND, text: &str) {
 
 unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_DPICHANGED_MSG => {
+            let new_dpi = (wp & 0xFFFF) as u32;
+            let new_scale = (new_dpi as f32 / 96.0).max(1.0);
+            let new_font = create_ui_font(KEYMAP_FONT_DIP, new_scale);
+            let info = KEYMAP_STATE.with(|c| {
+                let mut b = c.borrow_mut();
+                let st = b.as_mut()?;
+                let old_font = std::mem::replace(&mut st.font, new_font);
+                Some((old_font, st.controls.clone()))
+            });
+            if let Some((old_font, controls)) = info {
+                apply_dpi_relayout(hwnd, lp as *const RECT, new_scale, new_font, old_font, &controls);
+            } else if !new_font.is_null() {
+                DeleteObject(new_font as _);
+            }
+            0
+        }
         WM_ERASEBKGND => {
             let hdc = wp as windows_sys::Win32::Graphics::Gdi::HDC;
             let br = KEYMAP_STATE

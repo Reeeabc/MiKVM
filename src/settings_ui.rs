@@ -1,19 +1,21 @@
 use crate::adb::DeviceController;
 use crate::config::{from_wide, is_autostart_enabled, set_autostart, to_wide, AppConfig};
 use crate::display::visible_work_area_for_cursor;
-use crate::gdi::{apply_dark_control_theme, apply_dwm_dark_titlebar, ThemePalette};
+use crate::gdi::{
+    apply_dark_control_theme, apply_dpi_relayout, apply_dwm_dark_titlebar, create_ui_font,
+    DpiControl, ThemePalette, WM_DPICHANGED_MSG,
+};
 use crate::keymap_ui::show_keymap_window;
 use crate::lan_scan::{scan_lan_adb_devices, DiscoveredDevice};
 use crate::takeover::current_mode;
+use crate::update::{check_latest_release, UpdateCheckResult, CURRENT_VERSION};
 use std::cell::RefCell;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, FillRect, SetBkColor, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL,
-    HBRUSH, HFONT, OUT_DEFAULT_PRECIS,
+    CreateSolidBrush, DeleteObject, FillRect, SetBkColor, SetTextColor, HBRUSH, HFONT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
@@ -22,6 +24,7 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const SETTINGS_CLASS: &str = "MiKVMSettingsWnd";
+const SETTINGS_FONT_DIP: f32 = 14.5;
 const ID_EDIT_ADDR: i32 = 201;
 const ID_BTN_TEST: i32 = 202;
 const ID_LBL_STATUS: i32 = 203;
@@ -33,6 +36,7 @@ const ID_BTN_CANCEL: i32 = 208;
 const ID_BTN_KEYMAP: i32 = 209;
 const ID_LBL_GUIDE: i32 = 210;
 const ID_BTN_OPEN_LOG: i32 = 211;
+const ID_BTN_UPDATE: i32 = 212;
 const ID_LBL_CHK_TAKEOVER: i32 = 214;
 const ID_LBL_CHK_AUTOSTART: i32 = 216;
 const ID_CHK_EDGE: i32 = 220;
@@ -47,8 +51,10 @@ const ID_EDIT_RES_PC: i32 = 240;
 const ID_EDIT_RES_TV: i32 = 241;
 const WM_TEST_DONE: u32 = WM_APP + 50;
 const WM_SCAN_DONE: u32 = WM_APP + 51;
+const WM_UPDATE_DONE: u32 = WM_APP + 52;
 
 static SCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
@@ -63,6 +69,7 @@ struct SettingsState {
     palette: ThemePalette,
     bg_brush: HBRUSH,
     edit_brush: HBRUSH,
+    controls: Vec<DpiControl>,
     cfg: Arc<Mutex<AppConfig>>,
     dev: Arc<DeviceController>,
     on_saved: Option<Box<dyn Fn()>>,
@@ -114,8 +121,10 @@ where
         let (wa, s) = visible_work_area_for_cursor(current_mode().is_session_active(), &tv_hint, true);
         let sc = |v: f32| (v * s).round() as i32;
 
-        let cw = sc(468.0);
-        let ch = sc(540.0);
+        let cw_dip = 468.0f32;
+        let ch_dip = 540.0f32;
+        let cw = sc(cw_dip);
+        let ch = sc(ch_dip);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         let mut wr = RECT { left: 0, top: 0, right: cw, bottom: ch };
         AdjustWindowRectEx(&mut wr, style, 0, 0);
@@ -124,10 +133,11 @@ where
         let wx = wa.left + ((wa.right - wa.left) - ww) / 2;
         let wy = wa.top + ((wa.bottom - wa.top) - wh) / 2;
 
+        let title = format!("ADB 与多屏键鼠设置 — MiKVM v{}", CURRENT_VERSION);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
             cls_w.as_ptr(),
-            to_wide("ADB 与多屏键鼠设置 — MiKVM").as_ptr(),
+            to_wide(&title).as_ptr(),
             style,
             wx,
             wy,
@@ -140,25 +150,10 @@ where
         );
         apply_dwm_dark_titlebar(hwnd, pal.dark);
 
-        let font = CreateFontW(
-            -sc(14.5),
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            (DEFAULT_PITCH | FF_DONTCARE) as u32,
-            to_wide("Microsoft YaHei UI").as_ptr(),
-        );
+        let font = create_ui_font(SETTINGS_FONT_DIP, s);
 
-        let pad = sc(20.0);
-        let inner = cw - pad * 2;
+        let pad_dip = 20.0f32;
+        let inner_dip = cw_dip - pad_dip * 2.0;
         let (addr, auto_to, edge_sw, res_pc, res_tv, clip_sync, auto_int, debug_log, guide) = cfg
             .lock()
             .map(|c| {
@@ -188,16 +183,17 @@ where
                 )
             });
 
-        let make_ctrl = |cls: &str, text: &str, ex: u32, st: u32, x: i32, y: i32, w: i32, h: i32, id: i32| -> HWND {
+        let mut controls: Vec<DpiControl> = Vec::with_capacity(32);
+        let mut make_ctrl = |cls: &str, text: &str, ex: u32, st: u32, x: f32, y: f32, w: f32, h: f32, id: i32| -> HWND {
             let hw = CreateWindowExW(
                 ex,
                 to_wide(cls).as_ptr(),
                 to_wide(text).as_ptr(),
                 WS_CHILD | WS_VISIBLE | st,
-                x,
-                y,
-                w,
-                h,
+                sc(x),
+                sc(y),
+                sc(w),
+                sc(h),
                 hwnd,
                 id as isize as HMENU,
                 hinst,
@@ -207,36 +203,40 @@ where
             if cls == "BUTTON" || cls == "EDIT" {
                 apply_dark_control_theme(hw, pal.dark);
             }
+            controls.push(DpiControl { hwnd: hw, x, y, w, h });
             hw
         };
 
-        let make_checkbox = |label: &str, y: i32, chk_id: i32, lbl_id: i32| -> HWND {
-            let box_w = sc(20.0);
-            let chk = make_ctrl("BUTTON", "", 0, BS_AUTOCHECKBOX | WS_TABSTOP, pad, y, box_w, sc(24.0), chk_id);
-            make_ctrl("STATIC", label, 0, SS_NOTIFY, pad + box_w + sc(4.0), y + sc(2.0), inner - box_w - sc(4.0), sc(22.0), lbl_id);
-            chk
+        make_ctrl("STATIC", "电视无线 ADB 地址 (IP:端口)：", 0, 0, pad_dip, 16.0, inner_dip, 20.0, 0);
+        make_ctrl("EDIT", &addr, WS_EX_CLIENTEDGE, ES_AUTOHSCROLL | WS_TABSTOP, pad_dip, 42.0, inner_dip - 174.0, 28.0, ID_EDIT_ADDR);
+        make_ctrl("BUTTON", "扫描设备", 0, WS_TABSTOP, cw_dip - pad_dip - 166.0, 41.0, 78.0, 30.0, ID_BTN_SCAN);
+        make_ctrl("BUTTON", "测试连接", 0, WS_TABSTOP, cw_dip - pad_dip - 82.0, 41.0, 82.0, 30.0, ID_BTN_TEST);
+        make_ctrl("STATIC", "", 0, 0, pad_dip, 74.0, inner_dip, 18.0, ID_LBL_STATUS);
+
+        let (chk_to, chk_edge, chk_clip, chk_int, chk_as, chk_dbg) = {
+            let mut make_checkbox = |label: &str, y: f32, chk_id: i32, lbl_id: i32| -> HWND {
+                let box_w = 20.0f32;
+                let chk = make_ctrl("BUTTON", "", 0, BS_AUTOCHECKBOX | WS_TABSTOP, pad_dip, y, box_w, 24.0, chk_id);
+                make_ctrl("STATIC", label, 0, SS_NOTIFY, pad_dip + box_w + 4.0, y + 2.0, inner_dip - box_w - 4.0, 22.0, lbl_id);
+                chk
+            };
+            (
+                make_checkbox("切换到「电视系统」时自动开启直连键鼠控制", 96.0, ID_CHK_TAKEOVER, ID_LBL_CHK_TAKEOVER),
+                make_checkbox("多屏时鼠标滑过边界双向无缝跨屏（防误触阻尼）", 124.0, ID_CHK_EDGE, ID_LBL_CHK_EDGE),
+                make_checkbox("电脑 ↔ 电视剪贴板按需同步（自动过滤密码隐私）", 152.0, ID_CHK_CLIP, ID_LBL_CHK_CLIP),
+                make_checkbox("切电视时自动临时切为「仅电脑屏幕」（回 DP 还原）", 180.0, ID_CHK_AUTO_INT, ID_LBL_CHK_AUTO_INT),
+                make_checkbox("Windows 开机自动启动", 208.0, ID_CHK_AUTOSTART, ID_LBL_CHK_AUTOSTART),
+                make_checkbox("记录诊断日志（同目录 mikvm.log，排查问题用）", 236.0, ID_CHK_DEBUG_LOG, ID_LBL_CHK_DEBUG_LOG),
+            )
         };
 
-        make_ctrl("STATIC", "电视无线 ADB 地址 (IP:端口)：", 0, 0, pad, sc(16.0), inner, sc(20.0), 0);
-        make_ctrl("EDIT", &addr, WS_EX_CLIENTEDGE, ES_AUTOHSCROLL | WS_TABSTOP, pad, sc(42.0), inner - sc(174.0), sc(28.0), ID_EDIT_ADDR);
-        make_ctrl("BUTTON", "扫描设备", 0, WS_TABSTOP, cw - pad - sc(166.0), sc(41.0), sc(78.0), sc(30.0), ID_BTN_SCAN);
-        make_ctrl("BUTTON", "测试连接", 0, WS_TABSTOP, cw - pad - sc(82.0), sc(41.0), sc(82.0), sc(30.0), ID_BTN_TEST);
-        make_ctrl("STATIC", "", 0, 0, pad, sc(74.0), inner, sc(18.0), ID_LBL_STATUS);
-
-        let chk_to = make_checkbox("切换到「电视系统」时自动开启直连键鼠控制", sc(96.0), ID_CHK_TAKEOVER, ID_LBL_CHK_TAKEOVER);
-        let chk_edge = make_checkbox("多屏时鼠标滑过边界双向无缝跨屏（防误触阻尼）", sc(124.0), ID_CHK_EDGE, ID_LBL_CHK_EDGE);
-        let chk_clip = make_checkbox("电脑 ↔ 电视剪贴板按需同步（自动过滤密码隐私）", sc(152.0), ID_CHK_CLIP, ID_LBL_CHK_CLIP);
-        let chk_int = make_checkbox("切电视时自动临时切为「仅电脑屏幕」（回 DP 还原）", sc(180.0), ID_CHK_AUTO_INT, ID_LBL_CHK_AUTO_INT);
-        let chk_as = make_checkbox("Windows 开机自动启动", sc(208.0), ID_CHK_AUTOSTART, ID_LBL_CHK_AUTOSTART);
-        let chk_dbg = make_checkbox("记录诊断日志（同目录 mikvm.log，排查问题用）", sc(236.0), ID_CHK_DEBUG_LOG, ID_LBL_CHK_DEBUG_LOG);
-
         // Edge resistance section placed cleanly below all checkboxes with ample spacing
-        make_ctrl("STATIC", "撞边推力（0~300，越大越防误触，0 为一碰即过）：", 0, 0, pad, sc(268.0), inner, sc(20.0), 0);
-        let res_y = sc(292.0);
-        make_ctrl("STATIC", "电脑 → 电视：", 0, 0, pad, res_y + sc(3.0), sc(98.0), sc(22.0), 0);
-        make_ctrl("EDIT", &res_pc.to_string(), WS_EX_CLIENTEDGE, ES_AUTOHSCROLL | WS_TABSTOP, pad + sc(100.0), res_y, sc(68.0), sc(25.0), ID_EDIT_RES_PC);
-        make_ctrl("STATIC", "电视 → 电脑：", 0, 0, pad + sc(196.0), res_y + sc(3.0), sc(98.0), sc(22.0), 0);
-        make_ctrl("EDIT", &res_tv.to_string(), WS_EX_CLIENTEDGE, ES_AUTOHSCROLL | WS_TABSTOP, pad + sc(296.0), res_y, sc(68.0), sc(25.0), ID_EDIT_RES_TV);
+        make_ctrl("STATIC", "撞边推力（0~300，越大越防误触，0 为一碰即过）：", 0, 0, pad_dip, 268.0, inner_dip, 20.0, 0);
+        let res_y = 292.0f32;
+        make_ctrl("STATIC", "电脑 → 电视：", 0, 0, pad_dip, res_y + 3.0, 98.0, 22.0, 0);
+        make_ctrl("EDIT", &res_pc.to_string(), WS_EX_CLIENTEDGE, ES_AUTOHSCROLL | WS_TABSTOP, pad_dip + 100.0, res_y, 68.0, 25.0, ID_EDIT_RES_PC);
+        make_ctrl("STATIC", "电视 → 电脑：", 0, 0, pad_dip + 196.0, res_y + 3.0, 98.0, 22.0, 0);
+        make_ctrl("EDIT", &res_tv.to_string(), WS_EX_CLIENTEDGE, ES_AUTOHSCROLL | WS_TABSTOP, pad_dip + 296.0, res_y, 68.0, 25.0, ID_EDIT_RES_TV);
 
         SendMessageW(chk_to, BM_SETCHECK, if auto_to { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
         SendMessageW(chk_edge, BM_SETCHECK, if edge_sw { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
@@ -245,12 +245,14 @@ where
         SendMessageW(chk_as, BM_SETCHECK, if is_autostart_enabled() { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
         SendMessageW(chk_dbg, BM_SETCHECK, if debug_log { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
 
-        make_ctrl("STATIC", &guide, 0, WS_BORDER, pad, sc(330.0), inner, sc(146.0), ID_LBL_GUIDE);
+        make_ctrl("STATIC", &guide, 0, WS_BORDER, pad_dip, 330.0, inner_dip, 146.0, ID_LBL_GUIDE);
 
-        make_ctrl("BUTTON", "自定义快捷键...", 0, WS_TABSTOP, pad, ch - sc(46.0), sc(118.0), sc(32.0), ID_BTN_KEYMAP);
-        make_ctrl("BUTTON", "打开日志", 0, WS_TABSTOP, pad + sc(126.0), ch - sc(46.0), sc(78.0), sc(32.0), ID_BTN_OPEN_LOG);
-        make_ctrl("BUTTON", "保存", 0, BS_DEFPUSHBUTTON | WS_TABSTOP, cw - pad - sc(160.0), ch - sc(46.0), sc(76.0), sc(32.0), ID_BTN_SAVE);
-        make_ctrl("BUTTON", "取消", 0, WS_TABSTOP, cw - pad - sc(76.0), ch - sc(46.0), sc(76.0), sc(32.0), ID_BTN_CANCEL);
+        let btn_y = ch_dip - 46.0;
+        make_ctrl("BUTTON", "自定义快捷键...", 0, WS_TABSTOP, pad_dip, btn_y, 114.0, 32.0, ID_BTN_KEYMAP);
+        make_ctrl("BUTTON", "打开日志", 0, WS_TABSTOP, pad_dip + 120.0, btn_y, 70.0, 32.0, ID_BTN_OPEN_LOG);
+        make_ctrl("BUTTON", "检查更新", 0, WS_TABSTOP, pad_dip + 196.0, btn_y, 70.0, 32.0, ID_BTN_UPDATE);
+        make_ctrl("BUTTON", "保存", 0, BS_DEFPUSHBUTTON | WS_TABSTOP, cw_dip - pad_dip - 142.0, btn_y, 68.0, 32.0, ID_BTN_SAVE);
+        make_ctrl("BUTTON", "取消", 0, WS_TABSTOP, cw_dip - pad_dip - 68.0, btn_y, 68.0, 32.0, ID_BTN_CANCEL);
 
         SETTINGS_STATE.with(|c| {
             *c.borrow_mut() = Some(SettingsState {
@@ -259,6 +261,7 @@ where
                 palette: pal,
                 bg_brush,
                 edit_brush,
+                controls,
                 cfg,
                 dev,
                 on_saved: Some(Box::new(on_saved)),
@@ -284,6 +287,23 @@ unsafe fn get_edit_text(hwnd: HWND, id: i32) -> String {
 
 unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_DPICHANGED_MSG => {
+            let new_dpi = (wp & 0xFFFF) as u32;
+            let new_scale = (new_dpi as f32 / 96.0).max(1.0);
+            let new_font = create_ui_font(SETTINGS_FONT_DIP, new_scale);
+            let info = SETTINGS_STATE.with(|c| {
+                let mut b = c.borrow_mut();
+                let st = b.as_mut()?;
+                let old_font = std::mem::replace(&mut st.font, new_font);
+                Some((old_font, st.controls.clone()))
+            });
+            if let Some((old_font, controls)) = info {
+                apply_dpi_relayout(hwnd, lp as *const RECT, new_scale, new_font, old_font, &controls);
+            } else if !new_font.is_null() {
+                DeleteObject(new_font as _);
+            }
+            0
+        }
         WM_ERASEBKGND => {
             let hdc = wp as windows_sys::Win32::Graphics::Gdi::HDC;
             let br = SETTINGS_STATE
@@ -446,6 +466,30 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     }
                     0
                 }
+                ID_BTN_UPDATE => {
+                    if UPDATE_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+                        return 0;
+                    }
+                    let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
+                    if !btn.is_null() {
+                        EnableWindow(btn, 0);
+                    }
+                    let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
+                    if !lbl.is_null() {
+                        SetWindowTextW(lbl, to_wide("正在检查 GitHub 最新版本...").as_ptr());
+                    }
+                    let hwnd_raw = hwnd as usize;
+                    std::thread::spawn(move || {
+                        let res = check_latest_release();
+                        let boxed = Box::into_raw(Box::new(res)) as LPARAM;
+                        let posted = PostMessageW(hwnd_raw as HWND, WM_UPDATE_DONE, 0, boxed);
+                        if posted == 0 {
+                            let _ = Box::from_raw(boxed as *mut UpdateCheckResult);
+                            UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+                        }
+                    });
+                    0
+                }
                 ID_BTN_SAVE => {
                     let raw = get_edit_text(hwnd, ID_EDIT_ADDR);
                     let addr = AppConfig::normalize_address(&raw);
@@ -538,6 +582,60 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         lbl,
                         to_wide("未发现局域网 5555 无线 ADB 设备，请确认同网段").as_ptr(),
                     );
+                }
+            }
+            0
+        }
+        WM_UPDATE_DONE => {
+            UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+            let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
+            if !btn.is_null() {
+                EnableWindow(btn, 1);
+            }
+            let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
+            if lp != 0 {
+                let res = *Box::from_raw(lp as *mut UpdateCheckResult);
+                match res {
+                    UpdateCheckResult::UpToDate { latest } => {
+                        let msg = format!("已是最新版本（当前 v{}，远端 {}）", CURRENT_VERSION, latest);
+                        if !lbl.is_null() {
+                            SetWindowTextW(lbl, to_wide(&msg).as_ptr());
+                        }
+                    }
+                    UpdateCheckResult::UpdateAvailable { latest, url } => {
+                        let status = format!("发现新版本 {}（当前 v{}）", latest, CURRENT_VERSION);
+                        if !lbl.is_null() {
+                            SetWindowTextW(lbl, to_wide(&status).as_ptr());
+                        }
+                        let prompt = format!(
+                            "发现新版本 {}（当前 v{}）。\r\n是否打开 GitHub 发布页下载？",
+                            latest, CURRENT_VERSION
+                        );
+                        let ans = MessageBoxW(
+                            hwnd,
+                            to_wide(&prompt).as_ptr(),
+                            to_wide("MiKVM 检查更新").as_ptr(),
+                            MB_YESNO | MB_ICONINFORMATION,
+                        );
+                        if ans == IDYES {
+                            let op_w = to_wide("open");
+                            let url_w = to_wide(&url);
+                            ShellExecuteW(
+                                hwnd,
+                                op_w.as_ptr(),
+                                url_w.as_ptr(),
+                                ptr::null(),
+                                ptr::null(),
+                                SW_SHOWNORMAL,
+                            );
+                        }
+                    }
+                    UpdateCheckResult::Error(err) => {
+                        let msg = format!("检查更新失败：{}", err);
+                        if !lbl.is_null() {
+                            SetWindowTextW(lbl, to_wide(&msg).as_ptr());
+                        }
+                    }
                 }
             }
             0

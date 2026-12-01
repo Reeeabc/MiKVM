@@ -743,7 +743,10 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             FLYOUT_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     if st.dragging_bl {
-                        let v = st.layout.slider_value_from_x(&st.layout.bl_slider, px);
+                        let v = st
+                            .layout
+                            .slider_value_from_x(&st.layout.bl_slider, px)
+                            .max(crate::adb::MIN_BACKLIGHT);
                         if st.backlight != Some(v) {
                             st.backlight = Some(v);
                             need_repaint = true;
@@ -818,7 +821,10 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     if hit == HitPart::SliderBacklight {
                         st.dragging_bl = true;
                         capture = true;
-                        let v = st.layout.slider_value_from_x(&st.layout.bl_slider, px);
+                        let v = st
+                            .layout
+                            .slider_value_from_x(&st.layout.bl_slider, px)
+                            .max(crate::adb::MIN_BACKLIGHT);
                         st.backlight = Some(v);
                         st.last_bl_emit = Some(Instant::now());
                         action = Some(FlyoutAction::SetBacklight(v, false));
@@ -852,7 +858,10 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     if st.dragging_bl {
                         st.dragging_bl = false;
                         release_cap = true;
-                        let v = st.layout.slider_value_from_x(&st.layout.bl_slider, px);
+                        let v = st
+                            .layout
+                            .slider_value_from_x(&st.layout.bl_slider, px)
+                            .max(crate::adb::MIN_BACKLIGHT);
                         st.backlight = Some(v);
                         action = Some(FlyoutAction::SetBacklight(v, true));
                     } else if st.dragging_vol {

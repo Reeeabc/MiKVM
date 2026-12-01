@@ -268,6 +268,57 @@ pub fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn is_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".mikvm_write_probe_{}", std::process::id()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn resolve_data_dir_with_fallback(portable_dir: &Path, fallback_dir: &Path) -> PathBuf {
+    if is_dir_writable(portable_dir) {
+        return portable_dir.to_path_buf();
+    }
+    let _ = fs::create_dir_all(fallback_dir);
+    let target_ini = fallback_dir.join("config.ini");
+    let src_ini = portable_dir.join("config.ini");
+    if !target_ini.exists() && src_ini.exists() {
+        let _ = fs::copy(&src_ini, &target_ini);
+    }
+    fallback_dir.to_path_buf()
+}
+
+/// Resolves the writable directory for `config.ini` and `mikvm.log`.
+/// Uses portable exe directory when writable; falls back to `%LOCALAPPDATA%\MiKVM` when
+/// MiKVM is placed inside a read-only folder (such as `Program Files`).
+pub fn resolve_data_dir(base: &Path) -> PathBuf {
+    let portable_dir = if base.join("config.ini").exists() {
+        base.to_path_buf()
+    } else if let Some(p2) = base.parent().and_then(|p| p.parent()) {
+        if p2.join("config.ini").exists() {
+            p2.to_path_buf()
+        } else {
+            base.to_path_buf()
+        }
+    } else {
+        base.to_path_buf()
+    };
+
+    let fallback_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("MiKVM");
+    resolve_data_dir_with_fallback(&portable_dir, &fallback_dir)
+}
+
 pub fn resolve_asset_dir(base: &Path) -> PathBuf {
     let direct = base.join("assets");
     if direct.exists() {
@@ -432,5 +483,28 @@ mod tests {
         assert!(reloaded.keymap.get(KeyAction::Voice).is_none());
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn data_dir_prefers_writable_portable_and_falls_back_when_unwritable() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("mikvm_dir_test_{}_{}", std::process::id(), nanos));
+        let portable = root.join("portable");
+        let fallback = root.join("localappdata");
+        fs::create_dir_all(&portable).unwrap();
+
+        // Writable portable directory stays portable
+        assert_eq!(resolve_data_dir_with_fallback(&portable, &fallback), portable);
+
+        // Non-existent / unwritable portable directory falls back cleanly
+        let missing = root.join("readonly_missing_dir");
+        let resolved = resolve_data_dir_with_fallback(&missing, &fallback);
+        assert_eq!(resolved, fallback);
+        assert!(fallback.is_dir());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
