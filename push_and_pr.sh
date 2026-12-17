@@ -49,8 +49,11 @@ api() {
     args+=(-H "Content-Type: application/json" --data "$body")
   fi
   code=$(curl "${args[@]}" "$API$path")
-  printf '%s' "$code"
-  if [[ -z "$out" ]]; then cat "$tmp"; fi
+  if [[ -z "$out" ]]; then
+    cat "$tmp"
+  else
+    printf '%s' "$code"
+  fi
 }
 
 jpy() { python -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
@@ -58,6 +61,9 @@ jpy() { python -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 # ---------- 1. 身份 ----------
 log "校验 token 与账号..."
 USER_JSON="$(api GET /user)"
+if ! printf '%s' "$USER_JSON" | grep -q '"login"'; then
+  die "token 无效或无权限：$USER_JSON"
+fi
 LOGIN="$(printf '%s' "$USER_JSON" | jpy 'd.get("login","")' 2>/dev/null || true)"
 [[ -n "$LOGIN" ]] || die "token 无效或无权限：$USER_JSON"
 USER_ID="$(printf '%s' "$USER_JSON" | jpy 'd.get("id","")')"
