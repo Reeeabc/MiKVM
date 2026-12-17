@@ -322,3 +322,24 @@ Set-Location ..\dex
 - `MiKVM.exe` SHA-256 `0fb3aad934476887b810f022038421d50f1e1671877a34831b27a6af070c36b3`（root/dist 一致，RT_MANIFEST 已嵌入）。
 - 启动验证：气泡窗口随光标进左上角显示（rect `[0,0,160,133]` @DPI），移开隐藏；日志 `prewarm ready`。
 - 预览图：`previews/hint-styles-sheet.png`、`previews/hint-style1..5.png`。
+
+---
+
+## 3.12 热角液态“流出”动画（悬停触发 / 持续流动 / 移开回流）
+
+### 改动内容
+- 问题：3.11 只在光标进入热角时一次性显示完整静态液体，缺少“从角落慢慢流出来”的动态过程。
+- `src/hotcorner_hint.rs` 新增 `anim_d()`：在 `blob_d()` 基础上叠加
+  1. **生长前缘**：以显示器原点 `(0,0)` 为圆心的径向前缘 `front = -26 + g·(MAX_R+26)`（`MAX_R=300`），用 `smax(d, r-front-wob, 18)` 与静态形态做平滑求交，得到表面张力圆润的推进边；
+  2. **前缘指状波**：`wob` 含三组整数角频率行波（`sin(6θ-3.1t)` 的 finger 峰前探 20px + 两组细波），随生长完成衰减到 0，形成液体“伸指—铺开”的流动感；整数倍频率保证 `atan2` 分支处连续；
+  3. **角点钉扎晃动**：`sw = smoothstep(0,46,r)` 权重下对采样坐标施加双频正弦域扭曲，角点位移为 0（不脱缝）、远处体液缓慢起伏；
+  4. **流动光学**：焦散亮线位置/波形随时间漂移并叠加沿流向行进亮度脉冲 `0.72+0.28·sin(flow·0.045-2.6t)`；斜向光泽往返摆动；轮廓 glint 绕角点巡游（`0.80+0.20·sin(5θ-2.4t)`）；注入高光呼吸；文字随生长在 `smoothstep(0.42,0.88,eased)` 淡入。
+- 动画状态机（UI 线程 `thread_local ANIM`）：`GROW_SECS=1.0s`（smoothstep 缓入缓出，前 0.3s 几乎贴着角落、后 0.7s 逐渐铺满）、`RETRACT_SECS=0.30s`（移开时液体回缩到角落再隐藏）；窗口内 `SetTimer(hwnd, TIMER_ANIM=1, 16ms)` 驱动 60 Hz 重绘，显隐结束后 `KillTimer`；40 ms 主轮询同时兜底推进一帧（即使定时器失败也以 25 fps 前进）。`destroy()` 清理定时器与状态。
+- 性能：`rasterise_glass_into()` 复用 DIB 缓冲；`d>30` 直接置透明（跳过阴影 SDF 计算，阴影有效半径约 16px + 位移 11.4px）。
+- 预览导出 `MIKVM_HINT_EXPORT=<dir>`：除最终态 `hint-style{1..5}.bmp` 外，新增 `hint-style{n}-f{1..4}.bmp` 四个生长阶段（grow 0.20/0.42/0.64/0.86+流动时间 0.18/0.36/0.55/0.74s）与最终流动帧 (1.0, 1.10s)。
+
+### 验证
+- `cargo +stable-x86_64-pc-windows-gnu build --release` 通过；`cargo test --release` 48/48 通过。
+- 最终 `MiKVM.exe` SHA-256 `de5e69fd9408690108bd4abaffe1c5e9c72f34e7d072619317d5e7ecfba8d4d1`（root/dist 一致，RT_MANIFEST 已重新嵌入，rsrc 981 字节）。
+- 真机实测（新 exe 运行中，光标置于 (2,2)）：`MiKVMHotCornerHint` 可见且 rect `[0,0,160,133]`；进入后连续 8 帧截图 SHA-1 全部不同（生长动画），满态后 6 帧（每 120 ms）截图 SHA-1 仍全部不同（持续流动），移开后 `visible=False`（0.3s 回流隐藏）。
+- 预览图：`previews/hint-flow-sheet.png`（5 行 × 5 列：样式 1..5 × 生长到满态）、`previews/hint-style{n}-flow.png`（5 阶段条）、`previews/hint-style{1..5}.png`、`previews/hint-styles-sheet.png`。
