@@ -302,3 +302,23 @@ Set-Location ..\dex
 - 单大圆 SDF 圆心 `(-28,-28)` 半径 `172`，可见弧线无缝衔接左上角，rim + RGB 色散沿弧线分布。
 - `cargo build --release` 通过；`cargo test --release` 48/48 通过。
 - 最终 `MiKVM.exe` SHA-256 `76da34b98480fa66831612fd47dbbeae086345349123501d31c26a62c33e05ea`（root/dist 一致，RT_MANIFEST 已嵌入）。
+
+---
+
+## 3.11 不规则液态水流热角（5 种可选形态）
+
+### 改动内容
+- `src/hotcorner_hint.rs` 重写：不再用单个大圆。SDF 改为圆/锥形胶囊用多项式 `smin` 平滑融合（metaball 粘性融合）+ 域扭曲，并新增配置项 `HotCornerHintStyle=1..5`：
+  1. **融团流**：粘稠融合大团 + 两个叶瓣 + 前方脱离水珠
+  2. **水舌拖尾**：沿对角线拉长的水舌 + 一串分离珠链
+  3. **波纹水洼**：正弦域扭曲边界，表面张力波纹池
+  4. **角落渗流**：沿顶边和左边渗开的多条细流 + 中央水团 + 游离水珠
+  5. **垂流水痕**：沿左侧向下淌的两道垂流 + 末端水珠
+- 光学升级：透明主体（内深外亮）、紧贴轮廓的密实折射壁、1.45px 锐利内缘高光、错位 RGB 色散、细长正弦流动焦散光带、斜向镜面光泽、左上角注入高光、方向阴影 + 冷色外发光；输出改为正确的预乘 alpha。
+- 文字：1-bpp 掩码 + 阴影，修正 `CreateBitmap` 的 WORD 对齐行跨距（`((W+15)/16)*2`）；导出模式 `MIKVM_HINT_EXPORT=<dir>` 可用运行时同一渲染路径输出 5 张预览 BMP。
+
+### 验证
+- `cargo build --release` 通过；`cargo test --release` 48/48 通过。
+- `MiKVM.exe` SHA-256 `0fb3aad934476887b810f022038421d50f1e1671877a34831b27a6af070c36b3`（root/dist 一致，RT_MANIFEST 已嵌入）。
+- 启动验证：气泡窗口随光标进左上角显示（rect `[0,0,160,133]` @DPI），移开隐藏；日志 `prewarm ready`。
+- 预览图：`previews/hint-styles-sheet.png`、`previews/hint-style1..5.png`。

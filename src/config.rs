@@ -198,6 +198,7 @@ pub struct AppConfig {
     pub hot_corner_click: bool,
     pub hot_corner_size: i32,
     pub hot_corner_mode: HotCornerMode,
+    pub hot_corner_hint_style: i32,
     pub tv_corner_size: i32,
     pub tv_corner_input: i32,
     pub tv_corner_debounce_ms: i32,
@@ -226,6 +227,7 @@ impl AppConfig {
             hot_corner_click: true,
             hot_corner_size: 40,
             hot_corner_mode: HotCornerMode::Home,
+            hot_corner_hint_style: 1,
             tv_corner_size: 48,
             tv_corner_input: 23,
             tv_corner_debounce_ms: 1500,
@@ -312,6 +314,10 @@ impl AppConfig {
                         }
                     } else if k.eq_ignore_ascii_case("HotCornerMode") {
                         cfg.hot_corner_mode = HotCornerMode::parse(v);
+                    } else if k.eq_ignore_ascii_case("HotCornerHintStyle") {
+                        if let Ok(n) = v.parse::<i32>() {
+                            cfg.hot_corner_hint_style = n.clamp(1, 5);
+                        }
                     } else if k.eq_ignore_ascii_case("TvCornerSize") {
                         if let Ok(n) = v.parse::<i32>() {
                             cfg.tv_corner_size = n.clamp(0, 300);
@@ -361,6 +367,8 @@ impl AppConfig {
              HotCornerClick={}\r\n\
              HotCornerSize={}\r\n\
              HotCornerMode={}\r\n\
+             # 液态玻璃热角形态：1=融团流 2=水舌拖尾 3=波纹水洼 4=角落渗流 5=垂流水痕\r\n\
+             HotCornerHintStyle={}\r\n\
              # 电视端左上角透明角标：点击切回指定信号源\r\n\
              TvCornerSize={}\r\n\
              TvCornerInput={}\r\n\
@@ -384,6 +392,7 @@ impl AppConfig {
             if self.hot_corner_click { "True" } else { "False" },
             self.hot_corner_size.clamp(0, 300),
             self.hot_corner_mode.as_str(),
+            self.hot_corner_hint_style.clamp(1, 5),
             self.tv_corner_size.clamp(0, 300),
             self.tv_corner_input,
             self.tv_corner_debounce_ms.clamp(0, 10000)

@@ -662,22 +662,27 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 
                 // Transparent hover bubble: PC-visible modes only, never over a fullscreen game.
                 let mode = current_mode();
-                let label = with_host(|h| {
-                    h.cfg.lock().ok().map(|c| match c.hot_corner_mode {
-                        crate::config::HotCornerMode::Home => "回电视\n点击切换",
-                        crate::config::HotCornerMode::Hdmi1 => "HDMI1\n点击切换",
+                let (label, hint_style) = with_host(|h| {
+                    h.cfg.lock().ok().map(|c| {
+                        let l = match c.hot_corner_mode {
+                            crate::config::HotCornerMode::Home => "回电视\n点击切换",
+                            crate::config::HotCornerMode::Hdmi1 => "HDMI1\n点击切换",
+                        };
+                        (l, c.hot_corner_hint_style)
                     })
                 })
                 .flatten()
-                .unwrap_or("回电视\n点击切换");
+                .unwrap_or(("回电视\n点击切换", 1));
                 if matches!(mode, TakeoverMode::Idle | TakeoverMode::TvStandby) {
                     if let Some((left, top, size, pt, blocked)) = hot_corner_hover_info() {
-                        hotcorner_hint::update(pt.x, pt.y, left, top, size, label, !blocked);
+                        hotcorner_hint::update(
+                            pt.x, pt.y, left, top, size, label, hint_style, !blocked,
+                        );
                     } else {
-                        hotcorner_hint::update(0, 0, 0, 0, 0, "", false);
+                        hotcorner_hint::update(0, 0, 0, 0, 0, "", hint_style, false);
                     }
                 } else {
-                    hotcorner_hint::update(0, 0, 0, 0, 0, "", false);
+                    hotcorner_hint::update(0, 0, 0, 0, 0, "", hint_style, false);
                 }
                 return 0;
             }
@@ -1008,6 +1013,10 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 }
 
 fn main() {
+    if let Ok(dir) = std::env::var("MIKVM_HINT_EXPORT") {
+        hotcorner_hint::export_previews(&dir);
+        return;
+    }
     unsafe {
         let act_msg = RegisterWindowMessageW(to_wide("MiKVM_ActivateExisting").as_ptr());
         ACTIVATE_EXISTING_MSG.store(act_msg, Ordering::Relaxed);

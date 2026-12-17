@@ -29,3 +29,4 @@ build/*.dex
 .idea/
 Thumbs.db
 Desktop.ini
+previews/
