@@ -15,6 +15,9 @@ BRANCH="${BRANCH:-feature/liquidglass-hotcorner}"
 FORK_NAME="${1:-${FORK_NAME:-MiKVM-liquidglass}}"
 API="https://api.github.com"
 TOKEN_FILE="$HOME/.config/mikvm-github-token"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TMP_DIR="$SCRIPT_DIR/.publish-tmp"
+mkdir -p "$TMP_DIR"
 
 log() { printf '\033[36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -34,7 +37,8 @@ export GIT_TERMINAL_PROMPT=0
 # api METHOD PATH [JSON_BODY] [OUT_FILE] -> 输出 HTTP 状态码
 api() {
   local method="$1" path="$2" body="${3:-}" out="${4:-}"
-  local tmp="${out:-$(mktemp)}"
+  local tmp="$TMP_DIR/resp.json"
+  [[ -n "$out" ]] && tmp="$out"
   local code
   local -a args=(-sS -o "$tmp" -w '%{http_code}' -X "$method"
     -H "Authorization: Bearer $TOKEN"
@@ -46,7 +50,7 @@ api() {
   fi
   code=$(curl "${args[@]}" "$API$path")
   printf '%s' "$code"
-  if [[ -z "$out" ]]; then cat "$tmp"; rm -f "$tmp"; fi
+  if [[ -z "$out" ]]; then cat "$tmp"; fi
 }
 
 jpy() { python -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
@@ -137,7 +141,7 @@ body = open(body_file, encoding="utf-8").read()
 print(json.dumps({"title": title, "head": head, "base": base, "body": body}, ensure_ascii=False))
 PY
 )"
-  RESP_FILE="$(mktemp)"
+  RESP_FILE="$TMP_DIR/pr_create.json"
   for attempt in 1 2 3 4 5; do
     code="$(api POST "/repos/$UPSTREAM/pulls" "$PR_BODY_JSON" "$RESP_FILE")"
     if [[ "$code" == "201" ]]; then
@@ -153,7 +157,6 @@ PY
       die "创建 PR 失败（HTTP $code）：$msg"
     fi
   done
-  rm -f "$RESP_FILE"
 fi
 
 log "完成。"
