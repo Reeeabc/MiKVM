@@ -343,3 +343,20 @@ Set-Location ..\dex
 - 最终 `MiKVM.exe` SHA-256 `de5e69fd9408690108bd4abaffe1c5e9c72f34e7d072619317d5e7ecfba8d4d1`（root/dist 一致，RT_MANIFEST 已重新嵌入，rsrc 981 字节）。
 - 真机实测（新 exe 运行中，光标置于 (2,2)）：`MiKVMHotCornerHint` 可见且 rect `[0,0,160,133]`；进入后连续 8 帧截图 SHA-1 全部不同（生长动画），满态后 6 帧（每 120 ms）截图 SHA-1 仍全部不同（持续流动），移开后 `visible=False`（0.3s 回流隐藏）。
 - 预览图：`previews/hint-flow-sheet.png`（5 行 × 5 列：样式 1..5 × 生长到满态）、`previews/hint-style{n}-flow.png`（5 阶段条）、`previews/hint-style{1..5}.png`、`previews/hint-styles-sheet.png`。
+
+---
+
+## 3.13 五种液态热角自由切换 / 默认垂流水痕 / 文字贴近左上角且可隐藏
+
+### 改动内容
+- **默认形态改为 5（垂流水痕）**：`AppConfig::load` 默认 `hot_corner_hint_style: 5`；`config.ini`、`dist/config.ini`、`config.example.ini` 同步 `HotCornerHintStyle=5`。
+- **托盘右键菜单自由切换 5 种形态**：`main.rs::show_right_click_menu` 新增「左上角液态热角形态」子菜单（`1 融团流 / 2 水舌拖尾 / 3 波纹水洼 / 4 角落渗流 / 5 垂流水痕`），`CheckMenuRadioItem` 标记当前项；`WM_COMMAND` 新 ID `IDM_HINT_STYLE_FIRST=1010..IDM_HINT_STYLE_LAST=1014`，点击后立即写入 `cfg.hot_corner_hint_style`、`cfg.save()` 并 `[HINT] hot corner liquid style -> n` 日志；40 ms 主轮询每帧读取配置，悬浮中切换即时形变，无需重启。
+- **文字显示/隐藏开关**：`AppConfig` 新增 `hot_corner_hint_text: bool`（默认 `true`），读写 `HotCornerHintText=True/False`；托盘菜单新增复选项「热角显示提示文字」（`IDM_HINT_TEXT=1015`，`MF_CHECKED` 反映状态），切换后写盘并记录 `[HINT] hot corner hint text -> bool`。关闭时主循环传空标签（不构建位图、不绘制文字），液体动画照常；重新开启后文字淡入恢复。
+- **文字贴近左上角**：`hotcorner_hint.rs::build_text_pixels` 文本框 `left=8, right=TEXT_RIGHT(122)`（中心 x≈65，原为全宽居中 x≈120）；两行框改为 `18px/700` 顶 14..44（中心 y≈29）、`11px/600` 顶 42..62（中心 y≈52）；单行 `18px` 顶 16..56。5 种形态下文字都压在角落液体主体内、带阴影仍清晰。
+- 新增/更新的 ini 注释：`HotCornerHintText=True/False 热角悬浮时是否显示文字（托盘右键菜单可随时切换）`。
+
+### 验证
+- `cargo +stable-x86_64-pc-windows-gnu build --release` 通过；`cargo test --release` 48/48 通过。
+- 最终 `MiKVM.exe` SHA-256 `bf27b7252e32c713562a979c1e55c0377a45a4bf1ebc63ba92c4c1f399e5d026`（root/dist 一致，RT_MANIFEST 已重新嵌入，rsrc 981 字节）。
+- 真机向宿主窗口 `MiKVMTrayHost` 投递 `WM_COMMAND` 实测：1012 → `HotCornerHintStyle=3` 且窗口可见；1014 → 回到 `5` 可见；1015 → `HotCornerHintText=False` 且液体仍可见（截图无文字、形态不变），再投 1015 → `True` 文字恢复；日志 6 条 `[HINT] …` 齐全；钉住光标离屏截图确认 `notext` 与 `texton` 画面哈希不同。
+- 预览图已重导出（新文字位置）：`previews/hint-styles-sheet.png`、`previews/hint-style{1..5}.png`、`previews/hint-flow-sheet.png`、`previews/hint-style{n}-flow.png`。

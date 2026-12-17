@@ -44,6 +44,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const HINT_CLASS: &str = "MiKVMHotCornerHint";
 const W: i32 = 240;
 const H: i32 = 200;
+/// Right edge of the label box (left edge is 8): centre ≈ x 65, tight to the
+/// top-left corner where the liquid pours in.
+const TEXT_RIGHT: i32 = 122;
 
 /// Largest corner radius any silhouette reaches; the pour front sweeps past it.
 const MAX_R: f32 = 300.0;
@@ -416,10 +419,11 @@ fn build_text_pixels(text: &str) -> Vec<(i32, i32)> {
                 to_wide("Microsoft YaHei").as_ptr(),
             );
             let old = SelectObject(mem, font);
+            // Label sits tight against the top-left corner (not window centre).
             let mut rc = RECT {
                 left: 8,
                 top,
-                right: W - 8,
+                right: TEXT_RIGHT,
                 bottom,
             };
             let w = to_wide(line);
@@ -429,10 +433,10 @@ fn build_text_pixels(text: &str) -> Vec<(i32, i32)> {
         };
 
         if lines.len() >= 2 {
-            draw_line(lines[0], 19, 700, 38, 80);
-            draw_line(lines[1], 12, 600, 78, 106);
+            draw_line(lines[0], 18, 700, 14, 44);
+            draw_line(lines[1], 11, 600, 42, 62);
         } else if let Some(line) = lines.first() {
-            draw_line(line, 18, 700, 56, 100);
+            draw_line(line, 18, 700, 16, 56);
         }
 
         // CreateBitmap rows are WORD-aligned (not DWORD): 1-bpp stride is 16-bit based.

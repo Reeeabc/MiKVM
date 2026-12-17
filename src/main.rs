@@ -97,6 +97,10 @@ const IDM_TOGGLE_FOCUS: usize = 1004;
 const IDM_TOGGLE_CTRL: usize = 1005;
 const IDM_SETTINGS: usize = 1006;
 const IDM_EXIT: usize = 1007;
+/// Tray menu: liquid hot-corner styles 1..=5 (radio group) and label toggle.
+const IDM_HINT_STYLE_FIRST: usize = 1010;
+const IDM_HINT_STYLE_LAST: usize = 1014;
+const IDM_HINT_TEXT: usize = 1015;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STARTUP_AUTO_SCAN_DONE: AtomicBool = AtomicBool::new(false);
@@ -600,6 +604,52 @@ unsafe fn show_right_click_menu(hwnd: HWND) {
         to_wide(if running { "停止键鼠通道" } else { "仅开启直连键鼠控制" }).as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+    // Liquid hot-corner: pick any of the 5 pour-in styles + show/hide label.
+    let (cur_style, show_text) = with_host(|h| {
+        h.cfg
+            .lock()
+            .ok()
+            .map(|c| (c.hot_corner_hint_style.clamp(1, 5), c.hot_corner_hint_text))
+    })
+    .flatten()
+    .unwrap_or((5, true));
+    let style_menu = CreatePopupMenu();
+    let style_names = [
+        "1 融团流",
+        "2 水舌拖尾",
+        "3 波纹水洼",
+        "4 角落渗流",
+        "5 垂流水痕",
+    ];
+    for (i, name) in style_names.iter().enumerate() {
+        AppendMenuW(
+            style_menu,
+            MF_STRING,
+            IDM_HINT_STYLE_FIRST + i,
+            to_wide(name).as_ptr(),
+        );
+    }
+    CheckMenuRadioItem(
+        style_menu,
+        IDM_HINT_STYLE_FIRST as u32,
+        IDM_HINT_STYLE_LAST as u32,
+        (IDM_HINT_STYLE_FIRST + (cur_style - 1) as usize) as u32,
+        MF_BYCOMMAND,
+    );
+    AppendMenuW(
+        menu,
+        MF_POPUP,
+        style_menu as usize,
+        to_wide("左上角液态热角形态").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING | if show_text { MF_CHECKED } else { MF_UNCHECKED },
+        IDM_HINT_TEXT,
+        to_wide("热角显示提示文字").as_ptr(),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, to_wide("ADB 与多屏设置...").as_ptr());
     AppendMenuW(menu, MF_STRING, IDM_EXIT, to_wide("退出").as_ptr());
 
@@ -662,21 +712,29 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 
                 // Transparent hover bubble: PC-visible modes only, never over a fullscreen game.
                 let mode = current_mode();
-                let (label, hint_style) = with_host(|h| {
+                let (label, hint_style, show_text) = with_host(|h| {
                     h.cfg.lock().ok().map(|c| {
                         let l = match c.hot_corner_mode {
                             crate::config::HotCornerMode::Home => "回电视\n点击切换",
                             crate::config::HotCornerMode::Hdmi1 => "HDMI1\n点击切换",
                         };
-                        (l, c.hot_corner_hint_style)
+                        (l, c.hot_corner_hint_style, c.hot_corner_hint_text)
                     })
                 })
                 .flatten()
-                .unwrap_or(("回电视\n点击切换", 1));
+                .unwrap_or(("回电视\n点击切换", 5, true));
+                let shown_label = if show_text { label } else { "" };
                 if matches!(mode, TakeoverMode::Idle | TakeoverMode::TvStandby) {
                     if let Some((left, top, size, pt, blocked)) = hot_corner_hover_info() {
                         hotcorner_hint::update(
-                            pt.x, pt.y, left, top, size, label, hint_style, !blocked,
+                            pt.x,
+                            pt.y,
+                            left,
+                            top,
+                            size,
+                            shown_label,
+                            hint_style,
+                            !blocked,
                         );
                     } else {
                         hotcorner_hint::update(0, 0, 0, 0, 0, "", hint_style, false);
@@ -818,6 +876,31 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
                 IDM_SETTINGS => open_settings(),
                 IDM_EXIT => exit_app(),
+                id if (IDM_HINT_STYLE_FIRST..=IDM_HINT_STYLE_LAST).contains(&id) => {
+                    let style = (id - IDM_HINT_STYLE_FIRST + 1) as i32;
+                    if let Some(cfg) = with_host(|h| Arc::clone(&h.cfg)) {
+                        if let Ok(mut c) = cfg.lock() {
+                            c.hot_corner_hint_style = style;
+                            c.save();
+                            diag_log!("HINT", "hot corner liquid style -> {}", style);
+                        }
+                    }
+                    update_tray_visual();
+                }
+                IDM_HINT_TEXT => {
+                    if let Some(cfg) = with_host(|h| Arc::clone(&h.cfg)) {
+                        if let Ok(mut c) = cfg.lock() {
+                            c.hot_corner_hint_text = !c.hot_corner_hint_text;
+                            c.save();
+                            diag_log!(
+                                "HINT",
+                                "hot corner hint text -> {}",
+                                c.hot_corner_hint_text
+                            );
+                        }
+                    }
+                    update_tray_visual();
+                }
                 _ => {}
             }
             0

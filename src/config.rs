@@ -199,6 +199,7 @@ pub struct AppConfig {
     pub hot_corner_size: i32,
     pub hot_corner_mode: HotCornerMode,
     pub hot_corner_hint_style: i32,
+    pub hot_corner_hint_text: bool,
     pub tv_corner_size: i32,
     pub tv_corner_input: i32,
     pub tv_corner_debounce_ms: i32,
@@ -227,7 +228,8 @@ impl AppConfig {
             hot_corner_click: true,
             hot_corner_size: 40,
             hot_corner_mode: HotCornerMode::Home,
-            hot_corner_hint_style: 1,
+            hot_corner_hint_style: 5,
+            hot_corner_hint_text: true,
             tv_corner_size: 48,
             tv_corner_input: 23,
             tv_corner_debounce_ms: 1500,
@@ -318,6 +320,10 @@ impl AppConfig {
                         if let Ok(n) = v.parse::<i32>() {
                             cfg.hot_corner_hint_style = n.clamp(1, 5);
                         }
+                    } else if k.eq_ignore_ascii_case("HotCornerHintText") {
+                        if let Ok(b) = v.to_ascii_lowercase().parse::<bool>() {
+                            cfg.hot_corner_hint_text = b;
+                        }
                     } else if k.eq_ignore_ascii_case("TvCornerSize") {
                         if let Ok(n) = v.parse::<i32>() {
                             cfg.tv_corner_size = n.clamp(0, 300);
@@ -369,6 +375,8 @@ impl AppConfig {
              HotCornerMode={}\r\n\
              # 液态玻璃热角形态：1=融团流 2=水舌拖尾 3=波纹水洼 4=角落渗流 5=垂流水痕\r\n\
              HotCornerHintStyle={}\r\n\
+             # 热角提示是否显示文字（True/False，托盘右键菜单也可随时切换）\r\n\
+             HotCornerHintText={}\r\n\
              # 电视端左上角透明角标：点击切回指定信号源\r\n\
              TvCornerSize={}\r\n\
              TvCornerInput={}\r\n\
@@ -393,6 +401,7 @@ impl AppConfig {
             self.hot_corner_size.clamp(0, 300),
             self.hot_corner_mode.as_str(),
             self.hot_corner_hint_style.clamp(1, 5),
+            if self.hot_corner_hint_text { "True" } else { "False" },
             self.tv_corner_size.clamp(0, 300),
             self.tv_corner_input,
             self.tv_corner_debounce_ms.clamp(0, 10000)
