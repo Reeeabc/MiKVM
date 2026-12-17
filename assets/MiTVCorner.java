@@ -48,8 +48,13 @@ public class MiTVCorner {
     private static Method removeView;
     private static Method postToMain;
     private static long lastClickMs = 0L;
+    private static long startedMs = 0L;
     private static int inputId = 23;
     private static int debounceMs = 1500;
+    /** Ignore touches right after the overlay appears: absorbs pointer events already in
+     *  flight while the takeover is starting, so a fresh switch can never bounce straight
+     *  back to HDMI1 through this hotspot. */
+    private static final long WARMUP_MS = 600L;
 
     /**
      * Minimal no-op ContentResolver backed by a dynamic IContentProvider proxy so ViewRootImpl /
@@ -316,6 +321,7 @@ public class MiTVCorner {
         int size = args != null && args.length > 0 ? parseInt(args[0], 48) : 48;
         inputId = args != null && args.length > 1 ? parseInt(args[1], 23) : 23;
         debounceMs = args != null && args.length > 2 ? parseInt(args[2], 1500) : 1500;
+        startedMs = System.currentTimeMillis();
 
         if (size <= 0) {
             System.out.println("READY 0 0");
@@ -482,6 +488,9 @@ public class MiTVCorner {
 
     private static void handleClick() {
         long now = System.currentTimeMillis();
+        if (now - startedMs < WARMUP_MS) {
+            return;
+        }
         if (now - lastClickMs < debounceMs) {
             return;
         }

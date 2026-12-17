@@ -488,6 +488,15 @@ impl TakeoverSession {
             }
         } else {
             self.enter_mode(TakeoverMode::TvLocked);
+            // Park the TV's virtual pointer in the bottom-right corner. The PC hot corner
+            // that triggered this switch lives at the top-left, so a TV pointer left there
+            // would let the next forwarded click hit MiTVCorner's "back to PC" hotspot and
+            // bounce the TV straight back to HDMI1 (the switch never appears to stick).
+            if let Ok(g) = self.client.lock() {
+                if let Some(ref c) = *g {
+                    c.send_mouse_move(3000, 2000);
+                }
+            }
         }
         self.start_edge_sensor_async();
         if prefer_standby {

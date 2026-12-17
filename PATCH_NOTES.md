@@ -360,3 +360,24 @@ Set-Location ..\dex
 - 最终 `MiKVM.exe` SHA-256 `bf27b7252e32c713562a979c1e55c0377a45a4bf1ebc63ba92c4c1f399e5d026`（root/dist 一致，RT_MANIFEST 已重新嵌入，rsrc 981 字节）。
 - 真机向宿主窗口 `MiKVMTrayHost` 投递 `WM_COMMAND` 实测：1012 → `HotCornerHintStyle=3` 且窗口可见；1014 → 回到 `5` 可见；1015 → `HotCornerHintText=False` 且液体仍可见（截图无文字、形态不变），再投 1015 → `True` 文字恢复；日志 6 条 `[HINT] …` 齐全；钉住光标离屏截图确认 `notext` 与 `texton` 画面哈希不同。
 - 预览图已重导出（新文字位置）：`previews/hint-styles-sheet.png`、`previews/hint-style{1..5}.png`、`previews/hint-flow-sheet.png`、`previews/hint-style{n}-flow.png`。
+
+---
+
+## 3.14 修复：点热角后电视被弹回 HDMI1 / 第二次悬停液体消失
+
+### 根因
+- **“点了液体没回电视”**：进入 `TvLocked` 后，PC 侧虚拟 UHID 鼠标指针仍停在电视左上角（或随后的转发点击落在该处）；而电视端 `MiTVCorner.jar` 的 48×48 透明角标（点此回到电脑）会在 1–2.5 s 后由 `app_process` 拉起并生效。下一次转发到电视的点击一旦命中该角标，就会执行 `EXTSRC_PLAY` 切回 HDMI1，PC 端 DP watcher 随即 `stop()` 回 Idle —— 表现为“没切过去 / 闪一下又回 PC”。
+- **“第二次移动到左上角液体没了”**：热角提示窗口是点击穿透的，点击后焦点落到桌面 `Progman`/`WorkerW`（窗口矩形覆盖整块显示器），旧 `is_foreground_fullscreen()` 把桌面壳误判为全屏游戏 → `blocked=true`，液体提示和热角点击一起被禁用，直到重新聚焦普通窗口。
+- **焦点检测混入 LAST ANR 历史**：`dumpsys window` 输出头部带 `WINDOW MANAGER LAST ANR` 历史快照，`grep mCurrentFocus|mFocusedApp` 会把历史行一起匹配；`dp_watcher` 可能读到过期的 `ExternalSourceActivity` 立即误判“已回 PC”，`query_status` 的 `head -n 2` 也会取到 ANR 行而非当前焦点。
+
+### 改动内容
+- `src/takeover/hooks.rs`：新增 `is_shell_overlay_window()`；`is_foreground_fullscreen()` 排除 `Progman`、`WorkerW`、`Shell_TrayWnd`、`Shell_SecondaryTrayWnd`、`MultitaskingViewFrame`、`ForegroundStaging`、`MiKVM*`、`ApplicationManager_DesktopShellWindow*` 等桌壳与自身窗口，真实全屏应用仍照常屏蔽热角。
+- `src/takeover/mod.rs::on_control_ready_ui`：进入 `TvLocked` 后立即 `send_mouse_move(3000, 2000)` 将电视虚拟指针推至右下角（相对位移被屏幕边界钳制，与初始位置无关），远离电视左上角角标热区；之后 PC 端鼠标移动从右下角开始相对控制。
+- `assets/MiTVCorner.java`：新增 `WARMUP_MS=600`，角标 overlay 出现后 600 ms 内的触摸直接忽略（吸收切换瞬间的在途指针事件）；javac + d8 整目录重编 `MiTVCorner.jar`（8360 字节），同步 `assets/` 与 `dist/assets/`，字节数变化使首次连接自动重新推送。
+- `src/adb.rs`（`is_tv_on_tv_system`、`query_status` 两处）与 `src/takeover/dp_watcher.rs`（常驻探针 + 回退）：焦点命令统一改为 `dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp'`，只取当前各显示器实时焦点，不受 LAST ANR 历史污染。
+
+### 验证
+- `cargo +stable-x86_64-pc-windows-gnu build --release` 通过；`cargo test --release` 48/48 通过；`MiKVM.exe` SHA-256 `ae23b49eeab6d699b7065801955d0479fe1f9fd28429cbf5972d5bf881d9fa27`（root/dist 一致，RT_MANIFEST 已嵌入）。
+- 真机点击 (6,6) 热角：`[HOT] hot corner hit at 9,9` → `[ADB] switch_to_tv_desktop ok` → `Idle -> TvLocked` → `MiTVEdge started` → `MiTVCorner started (8360 字节新 jar)`；随后 5 次采样电视焦点持续为 `com.aiotvlauncher/.MainActivity`（约 12 s 不被弹回），直到主动触发返回。
+- 切回后 `TvLocked -> Idle`，电视焦点恢复 `ExternalSourceActivity`，电视端无残留 `app_process`。
+- `Win+D` 让 `Progman` 成为前台后：悬停 (5,5) 液体 `visible=True`、移开 `visible=False`（旧版恒为 False）；Chrome 前台时连续两次悬停均 `visible=True`。

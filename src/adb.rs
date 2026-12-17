@@ -467,7 +467,10 @@ impl DeviceController {
     /// (`Some(true)`), an external source like DP/HDMI (`Some(false)`), or unreachable (`None`).
     pub fn is_tv_on_tv_system(&self) -> Option<bool> {
         let (rc, out, _) = self.shell(
-            "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
+            // `dumpsys window displays` only dumps the live per-display state. Plain
+            // `dumpsys window` prepends the LAST ANR snapshot, whose stale mCurrentFocus
+            // lines would otherwise poison the external-source detection.
+            "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp'",
             2500,
         );
         if rc != 0 || out.trim().is_empty() {
@@ -835,10 +838,10 @@ impl DeviceController {
 
         let cmd = if got_fast {
             "echo SRC=$(settings get global mitv.tvplayer.hdmi.last.source); \
-             echo FOC=$(dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2 | tr '\\n' ' ')"
+             echo FOC=$(dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2 | tr '\\n' ' ')"
         } else {
             "echo SRC=$(settings get global mitv.tvplayer.hdmi.last.source); \
-             echo FOC=$(dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2 | tr '\\n' ' '); \
+             echo FOC=$(dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2 | tr '\\n' ' '); \
              echo BL=$(su 1000 -c 'CLASSPATH=/data/local/tmp/MtkDirectTool.jar /system/bin/app_process /data/local/tmp MtkDirectTool get g_disp__disp_back_light' 2>/dev/null | grep -oE '[0-9]+$' | tail -n 1); \
              echo VOL=$(cmd media_session volume --stream 3 --get 2>/dev/null | grep -oE 'volume is [0-9]+' | grep -oE '[0-9]+')"
         };

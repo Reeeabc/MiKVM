@@ -409,10 +409,34 @@ unsafe fn standby_mod_mask() -> u8 {
 
 /// True when the foreground window fills its monitor (exclusive / borderless fullscreen game).
 /// Used to suppress the top-left hot corner so an in-game click never switches back to TV.
+/// Shell surfaces that cover the whole monitor without being a fullscreen app.
+/// Clicking the click-through top-left hot corner focuses the desktop (`Progman` / `WorkerW`)
+/// whenever no normal window sits under the pointer; those shell windows must never be
+/// mistaken for a fullscreen game, or the liquid hint and the hot corner would stay
+/// disabled after the very first click until some regular app regains foreground.
+fn is_shell_overlay_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..n as usize]);
+    matches!(
+        cls.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
+    ) || cls.starts_with("MiKVM")
+        || cls.starts_with("ApplicationManager_DesktopShellWindow")
+}
+
 fn is_foreground_fullscreen() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
+        if hwnd.is_null() || is_shell_overlay_window(hwnd) {
             return false;
         }
         let mut wr = RECT {

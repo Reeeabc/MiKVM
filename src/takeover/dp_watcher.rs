@@ -48,7 +48,9 @@ pub(super) fn spawn_dp_return_watcher(
             let mut used_persistent = false;
 
             if let (Some(ref mut sin), Some(ref mut rdr)) = (&mut stdin_opt, &mut reader_opt) {
-                let probe = b"dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'; echo __MK_END__\n";
+                // `displays` scope excludes the historical LAST ANR block (plain `dumpsys window`
+                // starts with it and its stale mCurrentFocus would read as a false PC return).
+                let probe = b"dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp'; echo __MK_END__\n";
                 if sin.write_all(probe).is_ok() && sin.flush().is_ok() {
                     let mut line = String::new();
                     loop {
@@ -78,7 +80,7 @@ pub(super) fn spawn_dp_return_watcher(
                     let _ = ch.wait();
                 }
                 let (_, fallback_out, _) = dev.shell(
-                    "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
+                    "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp'",
                     2500,
                 );
                 out = fallback_out;
