@@ -90,6 +90,18 @@ const IDM_SETTINGS: usize = 1006;
 const IDM_EXIT: usize = 1007;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
+static STARTUP_AUTO_SCAN_DONE: AtomicBool = AtomicBool::new(false);
+static REDISCOVER_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+const DEFAULT_PLACEHOLDER_ADDR: &str = "192.168.1.200:5555";
+
+fn format_rediscover_notice(old_addr: &str, new_addr: &str, label: &str) -> String {
+    if old_addr.eq_ignore_ascii_case(DEFAULT_PLACEHOLDER_ADDR) {
+        format!("已自动发现并连接电视 {}（{}）", new_addr, label)
+    } else {
+        format!("检测到电视 IP 变更为 {}（{}），已自动更新并连接", new_addr, label)
+    }
+}
 
 struct AppHost {
     hwnd: HWND,
@@ -169,13 +181,21 @@ fn ensure_connected_or_rediscover(
     old_addr: &str,
 ) -> bool {
     if dev.ensure_connected() {
+        STARTUP_AUTO_SCAN_DONE.store(true, Ordering::Release);
         return true;
     }
-    if let Some(found) = rediscover_xiaomi_tv(dev, old_addr, || false) {
+    if REDISCOVER_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let found = rediscover_xiaomi_tv(dev, old_addr, || false);
+    REDISCOVER_IN_PROGRESS.store(false, Ordering::Release);
+    if let Some(found) = found {
+        STARTUP_AUTO_SCAN_DONE.store(true, Ordering::Release);
         apply_rediscovered_address(cfg, dev, &found);
-        let notice = Box::into_raw(Box::new(format!(
-            "检测到电视 IP 变更为 {}（{}），已自动更新并连接",
-            found.addr, found.label
+        let notice = Box::into_raw(Box::new(format_rediscover_notice(
+            old_addr,
+            &found.addr,
+            &found.label,
         ))) as LPARAM;
         unsafe {
             PostMessageW(hwnd as HWND, WM_TV_IP_UPDATED, 0, notice);
@@ -195,18 +215,28 @@ fn trigger_refresh(silent_if_connected: bool) {
     set_flyout_refreshing(&addr, silent_if_connected);
     std::thread::spawn(move || {
         let mut st = dev.query_status();
-        // On explicit user reconnect click (red dot / refresh), also auto-scan LAN in case DHCP changed IP
-        if !st.connected && !silent_if_connected {
-            if let Some(found) = rediscover_xiaomi_tv(&dev, &addr, || false) {
-                apply_rediscovered_address(&cfg, &dev, &found);
-                let notice = Box::into_raw(Box::new(format!(
-                    "检测到电视 IP 变更为 {}（{}），已自动更新并连接",
-                    found.addr, found.label
-                ))) as LPARAM;
-                unsafe {
-                    PostMessageW(hwnd as HWND, WM_TV_IP_UPDATED, 0, notice);
+        if st.connected {
+            STARTUP_AUTO_SCAN_DONE.store(true, Ordering::Release);
+        } else {
+            // Auto-scan LAN 5555 once on the very first failed refresh after startup (zero-config
+            // onboarding / DHCP IP change), and on every explicit user reconnect click (red dot).
+            let allow_startup_scan = !STARTUP_AUTO_SCAN_DONE.swap(true, Ordering::AcqRel);
+            let should_scan = !silent_if_connected || allow_startup_scan;
+            if should_scan && !REDISCOVER_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+                let found = rediscover_xiaomi_tv(&dev, &addr, || false);
+                REDISCOVER_IN_PROGRESS.store(false, Ordering::Release);
+                if let Some(found) = found {
+                    apply_rediscovered_address(&cfg, &dev, &found);
+                    let notice = Box::into_raw(Box::new(format_rediscover_notice(
+                        &addr,
+                        &found.addr,
+                        &found.label,
+                    ))) as LPARAM;
+                    unsafe {
+                        PostMessageW(hwnd as HWND, WM_TV_IP_UPDATED, 0, notice);
+                    }
+                    st = dev.query_status();
                 }
-                st = dev.query_status();
             }
         }
         let boxed = Box::into_raw(Box::new(st)) as LPARAM;
@@ -217,10 +247,18 @@ fn trigger_refresh(silent_if_connected: bool) {
 }
 
 fn handle_source_click(src: SignalSource) {
+    handle_source_switch_inner(Some(src));
+}
+
+fn handle_return_pc_click() {
+    handle_source_switch_inner(None);
+}
+
+fn handle_source_switch_inner(explicit_src: Option<SignalSource>) {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
-    if src == SignalSource::TvSystem {
+    if explicit_src == Some(SignalSource::TvSystem) {
         hide_flyout();
     }
 
@@ -236,7 +274,7 @@ fn handle_source_click(src: SignalSource) {
         return;
     };
 
-    if src != SignalSource::TvSystem {
+    if explicit_src != Some(SignalSource::TvSystem) {
         if let Ok(mut to) = takeover.lock() {
             to.stop();
         }
@@ -258,7 +296,12 @@ fn handle_source_click(src: SignalSource) {
             .unwrap_or_else(|_| (String::new(), true, 29, 23, 24));
 
         if !ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr) {
-            diag_log!("ERR", "switch {:?} aborted: cannot connect to {}", src, addr);
+            diag_log!(
+                "ERR",
+                "switch {:?} aborted: cannot connect to {}",
+                explicit_src,
+                addr
+            );
             let msg = Box::into_raw(Box::new(format!("无法连接到 {}", addr))) as LPARAM;
             unsafe {
                 PostMessageW(hwnd as HWND, WM_SHOW_BALLOON, 0, msg);
@@ -266,6 +309,8 @@ fn handle_source_click(src: SignalSource) {
             BUSY.store(false, Ordering::Release);
             return;
         }
+
+        let src = explicit_src.unwrap_or_else(|| dev.resolve_pc_source_or_query());
 
         if src == SignalSource::TvSystem {
             if auto_to {
@@ -369,23 +414,24 @@ fn sync_tray_visual(force_add: bool) -> bool {
             .lock()
             .map(|t| t.is_recovering())
             .unwrap_or(false);
+        let pc_lbl = h.dev.resolve_pc_source().short_label();
         let icon = if mode.is_tv_capturing() {
             h.active_icon
         } else {
             h.idle_icon
         };
-        (h.hwnd, icon, dp_key, focus_key, recovering)
+        (h.hwnd, icon, dp_key, focus_key, pc_lbl, recovering)
     });
-    if let Some((hwnd, icon, dp_key, focus_key, recovering)) = info {
+    if let Some((hwnd, icon, dp_key, focus_key, pc_lbl, recovering)) = info {
         let tip = if recovering {
             "MiKVM 网络波动，正在后台静默重连电视...".to_string()
         } else {
             match mode {
                 TakeoverMode::TvFocused => {
-                    format!("MiKVM 控制电视中 ({} 切电脑 / {} 回DP)", focus_key, dp_key)
+                    format!("MiKVM 控制电视中 ({} 切电脑 / {} 回{})", focus_key, dp_key, pc_lbl)
                 }
                 TakeoverMode::TvLocked => {
-                    format!("MiKVM 单屏独占电视 ({} 切回电脑 DP)", dp_key)
+                    format!("MiKVM 单屏独占电视 ({} 切回电脑 {})", dp_key, pc_lbl)
                 }
                 TakeoverMode::TvStandby => {
                     format!("MiKVM 电视待命 · 焦点在电脑 (滑边或 {} 切入)", focus_key)
@@ -470,18 +516,21 @@ fn exit_app() {
 
 unsafe fn show_right_click_menu(hwnd: HWND) {
     let mode = current_mode();
-    let running = with_host(|h| {
-        h.takeover
+    let (running, pc_lbl) = with_host(|h| {
+        let run = h
+            .takeover
             .lock()
             .map(|t| t.is_running() || t.is_recovering())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        (run, h.dev.resolve_pc_source().short_label())
     })
-    .unwrap_or(false);
+    .unwrap_or((false, "DP"));
     let menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IDM_OPEN, to_wide("打开控制面板").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, IDM_TV, to_wide("切换到电视系统").as_ptr());
-    AppendMenuW(menu, MF_STRING, IDM_DP, to_wide("切回电脑 DP").as_ptr());
+    let ret_lbl = format!("切回电脑 ({})", pc_lbl);
+    AppendMenuW(menu, MF_STRING, IDM_DP, to_wide(&ret_lbl).as_ptr());
     if mode == TakeoverMode::TvFocused || mode == TakeoverMode::TvStandby {
         let focus_lbl = if mode == TakeoverMode::TvFocused {
             "切回电脑焦点 (保持电视画面)"
@@ -644,7 +693,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             match id {
                 IDM_OPEN => toggle_flyout_panel(),
                 IDM_TV => handle_source_click(SignalSource::TvSystem),
-                IDM_DP => handle_source_click(SignalSource::Dp),
+                IDM_DP => handle_return_pc_click(),
                 IDM_TOGGLE_FOCUS => {
                     let to_opt = with_host(|h| Arc::clone(&h.takeover));
                     if let Some(to) = to_opt {
@@ -682,7 +731,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_TRIGGER_RETURN_DP => {
-            handle_source_click(SignalSource::Dp);
+            handle_return_pc_click();
             0
         }
         WM_TRIGGER_TOGGLE_FOCUS => {
@@ -772,14 +821,15 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_DP_RETURNED => {
             let info = with_host(|h| {
                 let addr = h.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default();
-                (Arc::clone(&h.takeover), addr)
+                let pc_src = h.dev.resolve_pc_source();
+                (Arc::clone(&h.takeover), addr, pc_src)
             });
-            if let Some((to, addr)) = info {
+            if let Some((to, addr, pc_src)) = info {
                 if let Ok(mut g) = to.lock() {
                     g.stop();
                 }
                 update_tray_visual();
-                set_flyout_optimistic_source(SignalSource::Dp, &addr, TakeoverMode::Idle);
+                set_flyout_optimistic_source(pc_src, &addr, TakeoverMode::Idle);
                 trigger_refresh(true);
             }
             0
@@ -787,9 +837,16 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_STATUS_UPDATED => {
             if lp != 0 {
                 let ds = Box::from_raw(lp as *mut DeviceStatus);
-                let addr = with_host(|h| h.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default())
-                    .unwrap_or_default();
-                update_flyout_status(&ds, &addr, current_mode());
+                let info = with_host(|h| {
+                    let addr = h.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default();
+                    (addr, Arc::clone(&h.dev))
+                });
+                if let Some((addr, dev)) = info {
+                    update_flyout_status(&ds, &addr, current_mode());
+                    if ds.connected && is_flyout_visible() {
+                        dev.set_keep_warm(true);
+                    }
+                }
             }
             0
         }
@@ -864,10 +921,11 @@ fn main() {
     diag::install_panic_hook();
     diag_log!(
         "APP",
-        "start ver={} data_dir={} addr={} edge={} block_fs={} res_pc={} res_tv={} auto_int={} debug={}",
+        "start ver={} data_dir={} addr={} pc_src={} edge={} block_fs={} res_pc={} res_tv={} auto_int={} debug={}",
         env!("CARGO_PKG_VERSION"),
         data_dir.display(),
         loaded_cfg.tv_address,
+        loaded_cfg.pc_source.as_str(),
         loaded_cfg.edge_switch,
         loaded_cfg.block_edge_on_fullscreen,
         loaded_cfg.edge_resistance_pc,

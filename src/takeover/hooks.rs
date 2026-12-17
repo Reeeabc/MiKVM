@@ -7,7 +7,7 @@ use crate::scrcpy_proto::{
 };
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Input::{
@@ -221,6 +221,13 @@ pub(super) fn set_raw_input_device(host_hwnd: HWND, enable: bool) -> bool {
             hwndTarget: if enable { host_hwnd } else { ptr::null_mut() },
         };
         let ok = RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        if ok == 0 && enable {
+            diag_log!(
+                "HOOK",
+                "RegisterRawInputDevices(enable=true) failed err={}",
+                GetLastError()
+            );
+        }
         ok != 0 || !enable
     }
 }

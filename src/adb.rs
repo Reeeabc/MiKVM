@@ -1,10 +1,10 @@
 use crate::adb_proto::{self, AdbProtoErr};
-use crate::config::{AppConfig, DeviceStatus, SignalSource};
+use crate::config::{AppConfig, DeviceStatus, PcSource, SignalSource};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,9 +79,40 @@ pub struct DeviceController {
     daemon_fail_logged: AtomicBool,
     cached_bl: AtomicI32,
     cached_vol: AtomicI32,
+    last_ext_src: AtomicU8,
     queue: Mutex<SliderQueue>,
     cv: Condvar,
     worker_started: AtomicBool,
+}
+
+fn encode_ext_source(src: SignalSource) -> u8 {
+    match src {
+        SignalSource::Dp => 1,
+        SignalSource::Hdmi1 => 2,
+        SignalSource::Hdmi2 => 3,
+        _ => 0,
+    }
+}
+
+fn decode_ext_source(code: u8) -> Option<SignalSource> {
+    match code {
+        1 => Some(SignalSource::Dp),
+        2 => Some(SignalSource::Hdmi1),
+        3 => Some(SignalSource::Hdmi2),
+        _ => None,
+    }
+}
+
+fn map_input_id_to_source(input_id: i32, dp: i32, h1: i32, h2: i32) -> Option<SignalSource> {
+    if input_id == dp {
+        Some(SignalSource::Dp)
+    } else if input_id == h1 {
+        Some(SignalSource::Hdmi1)
+    } else if input_id == h2 {
+        Some(SignalSource::Hdmi2)
+    } else {
+        None
+    }
 }
 
 impl DeviceController {
@@ -97,10 +128,57 @@ impl DeviceController {
             daemon_fail_logged: AtomicBool::new(false),
             cached_bl: AtomicI32::new(-1),
             cached_vol: AtomicI32::new(-1),
+            last_ext_src: AtomicU8::new(0),
             queue: Mutex::new(SliderQueue::default()),
             cv: Condvar::new(),
             worker_started: AtomicBool::new(false),
         }
+    }
+
+    pub fn remember_external_source(&self, src: SignalSource) {
+        let code = encode_ext_source(src);
+        if code != 0 {
+            self.last_ext_src.store(code, Ordering::Release);
+        }
+    }
+
+    pub fn last_external_source(&self) -> Option<SignalSource> {
+        decode_ext_source(self.last_ext_src.load(Ordering::Acquire))
+    }
+
+    /// Resolves the target PC return source using `PcSource` (`Auto` follows the last observed
+    /// external input from the TV or user click, falling back to DP if unknown).
+    pub fn resolve_pc_source(&self) -> SignalSource {
+        let pc_src = self
+            .cfg
+            .lock()
+            .map(|c| c.pc_source)
+            .unwrap_or(PcSource::Auto);
+        pc_src.resolve(self.last_external_source())
+    }
+
+    /// Resolves the PC return source, probing `mitv.tvplayer.hdmi.last.source` once on the TV
+    /// if `PcSource::Auto` has not observed any external source yet (background thread safe).
+    pub fn resolve_pc_source_or_query(&self) -> SignalSource {
+        let (pc_src, dp, h1, h2) = self
+            .cfg
+            .lock()
+            .map(|c| (c.pc_source, c.dp_input, c.hdmi1_input, c.hdmi2_input))
+            .unwrap_or((PcSource::Auto, 29, 23, 24));
+        if pc_src != PcSource::Auto {
+            return pc_src.resolve(None);
+        }
+        if let Some(known) = self.last_external_source() {
+            return known;
+        }
+        let (_, out, _) = self.shell("settings get global mitv.tvplayer.hdmi.last.source", 1800);
+        if let Ok(id) = out.trim().parse::<i32>() {
+            if let Some(src) = map_input_id_to_source(id, dp, h1, h2) {
+                self.remember_external_source(src);
+                return src;
+            }
+        }
+        SignalSource::Dp
     }
 
     fn ensure_worker(self: &Arc<Self>) {
@@ -115,6 +193,7 @@ impl DeviceController {
         if let Ok(mut g) = self.jars_verified.lock() {
             *g = false;
         }
+        self.daemon_fail_logged.store(false, Ordering::Relaxed);
         self.stop_daemon_now();
     }
 
@@ -449,8 +528,11 @@ impl DeviceController {
         if !self.adb_path.exists() {
             return false;
         }
-        self.ensure_jars_deployed();
         let addr = self.tv_address();
+        if self.query_device_state(&addr, 600).trim() != "device" {
+            return false;
+        }
+        self.ensure_jars_deployed();
         let mut child = match Command::new(&self.adb_path)
             .args([
                 "-s",
@@ -792,16 +874,15 @@ impl DeviceController {
             .map(|c| (c.dp_input, c.hdmi1_input, c.hdmi2_input))
             .unwrap_or((29, 23, 24));
 
+        let last_ext = map_input_id_to_source(last_src, dp, h1, h2);
+        if let Some(ext) = last_ext {
+            self.remember_external_source(ext);
+        }
+
         st.active_source = if !is_ext {
             SignalSource::TvSystem
-        } else if last_src == dp {
-            SignalSource::Dp
-        } else if last_src == h1 {
-            SignalSource::Hdmi1
-        } else if last_src == h2 {
-            SignalSource::Hdmi2
         } else {
-            SignalSource::Dp
+            last_ext.unwrap_or(SignalSource::Dp)
         };
 
         // Rootless DDC/CI backlight readout fallback when TV is unrooted and displaying PC input
@@ -843,6 +924,14 @@ impl DeviceController {
         if rc != 0 {
             diag_log!("ADB", "switch_to_external({}) rc={} err={}", input_id, rc, err.trim());
         } else {
+            let (dp, h1, h2) = self
+                .cfg
+                .lock()
+                .map(|c| (c.dp_input, c.hdmi1_input, c.hdmi2_input))
+                .unwrap_or((29, 23, 24));
+            if let Some(src) = map_input_id_to_source(input_id, dp, h1, h2) {
+                self.remember_external_source(src);
+            }
             diag_log!("ADB", "switch_to_external({}) ok", input_id);
         }
         true

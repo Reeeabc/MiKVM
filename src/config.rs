@@ -62,6 +62,77 @@ impl SignalSource {
             SignalSource::Unknown => "未知",
         }
     }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            SignalSource::TvSystem => "电视系统",
+            SignalSource::Dp => "DP",
+            SignalSource::Hdmi1 => "HDMI 1",
+            SignalSource::Hdmi2 => "HDMI 2",
+            SignalSource::Unknown => "电脑",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PcSource {
+    Auto,
+    Dp,
+    Hdmi1,
+    Hdmi2,
+}
+
+impl PcSource {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "dp" => Some(Self::Dp),
+            "hdmi1" | "hdmi_1" | "hdmi 1" => Some(Self::Hdmi1),
+            "hdmi2" | "hdmi_2" | "hdmi 2" => Some(Self::Hdmi2),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Dp => "Dp",
+            Self::Hdmi1 => "Hdmi1",
+            Self::Hdmi2 => "Hdmi2",
+        }
+    }
+
+    pub const fn combo_index(self) -> i32 {
+        match self {
+            Self::Auto => 0,
+            Self::Dp => 1,
+            Self::Hdmi1 => 2,
+            Self::Hdmi2 => 3,
+        }
+    }
+
+    pub const fn from_combo_index(idx: i32) -> Self {
+        match idx {
+            1 => Self::Dp,
+            2 => Self::Hdmi1,
+            3 => Self::Hdmi2,
+            _ => Self::Auto,
+        }
+    }
+
+    pub const fn resolve(self, last_external: Option<SignalSource>) -> SignalSource {
+        match self {
+            Self::Dp => SignalSource::Dp,
+            Self::Hdmi1 => SignalSource::Hdmi1,
+            Self::Hdmi2 => SignalSource::Hdmi2,
+            Self::Auto => match last_external {
+                Some(SignalSource::Dp) => SignalSource::Dp,
+                Some(SignalSource::Hdmi1) => SignalSource::Hdmi1,
+                Some(SignalSource::Hdmi2) => SignalSource::Hdmi2,
+                _ => SignalSource::Dp,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +168,7 @@ pub struct AppConfig {
     pub debug_log: bool,
     pub tv_monitor_hint: String,
     pub tv_edge_side: EdgeSide,
+    pub pc_source: PcSource,
     pub dp_input: i32,
     pub hdmi1_input: i32,
     pub hdmi2_input: i32,
@@ -118,6 +190,7 @@ impl AppConfig {
             debug_log: true,
             tv_monitor_hint: "Mi Monitor".to_string(),
             tv_edge_side: EdgeSide::Left,
+            pc_source: PcSource::Auto,
             dp_input: 29,
             hdmi1_input: 23,
             hdmi2_input: 24,
@@ -178,6 +251,10 @@ impl AppConfig {
                         if let Some(side) = EdgeSide::parse(v) {
                             cfg.tv_edge_side = side;
                         }
+                    } else if k.eq_ignore_ascii_case("PcSource") {
+                        if let Some(src) = PcSource::parse(v) {
+                            cfg.pc_source = src;
+                        }
                     } else if k.eq_ignore_ascii_case("DpInput") {
                         if let Ok(n) = v.parse::<i32>() {
                             cfg.dp_input = n;
@@ -221,6 +298,7 @@ impl AppConfig {
              DebugLog={}\r\n\
              TvMonitorHint={}\r\n\
              TvEdgeSide={}\r\n\
+             PcSource={}\r\n\
              DpInput={}\r\n\
              Hdmi1Input={}\r\n\
              Hdmi2Input={}\r\n\
@@ -236,6 +314,7 @@ impl AppConfig {
             if self.debug_log { "True" } else { "False" },
             self.tv_monitor_hint,
             self.tv_edge_side.as_str(),
+            self.pc_source.as_str(),
             self.dp_input,
             self.hdmi1_input,
             self.hdmi2_input
@@ -493,7 +572,32 @@ mod tests {
         assert_eq!(reloaded.edge_resistance_tv, 0);
         assert_eq!(reloaded.tv_edge_side, EdgeSide::Right);
         assert!(reloaded.keymap.get(KeyAction::Voice).is_none());
+        assert_eq!(reloaded.pc_source, PcSource::Auto);
 
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pc_source_parse_roundtrip_and_resolve() {
+        assert_eq!(PcSource::parse("Auto"), Some(PcSource::Auto));
+        assert_eq!(PcSource::parse("dp"), Some(PcSource::Dp));
+        assert_eq!(PcSource::parse("HDMI 1"), Some(PcSource::Hdmi1));
+        assert_eq!(PcSource::parse("hdmi_2"), Some(PcSource::Hdmi2));
+        assert_eq!(PcSource::parse("invalid"), None);
+
+        assert_eq!(PcSource::Auto.resolve(None), SignalSource::Dp);
+        assert_eq!(PcSource::Auto.resolve(Some(SignalSource::TvSystem)), SignalSource::Dp);
+        assert_eq!(PcSource::Auto.resolve(Some(SignalSource::Hdmi1)), SignalSource::Hdmi1);
+        assert_eq!(PcSource::Auto.resolve(Some(SignalSource::Hdmi2)), SignalSource::Hdmi2);
+        assert_eq!(PcSource::Hdmi2.resolve(Some(SignalSource::Dp)), SignalSource::Hdmi2);
+
+        let path = temp_ini("pcsource");
+        let mut cfg = AppConfig::load(path.clone());
+        assert_eq!(cfg.pc_source, PcSource::Auto);
+        cfg.pc_source = PcSource::Hdmi1;
+        cfg.save();
+        let reloaded = AppConfig::load(path.clone());
+        assert_eq!(reloaded.pc_source, PcSource::Hdmi1);
         let _ = fs::remove_file(&path);
     }
 

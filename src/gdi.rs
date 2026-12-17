@@ -183,6 +183,26 @@ pub unsafe fn apply_dark_control_theme(ctrl: HWND, dark: bool) {
     }
 }
 
+pub unsafe fn apply_dark_combobox_theme(ctrl: HWND, dark: bool) {
+    static FN_PTR: std::sync::OnceLock<Option<FnSetWindowTheme>> = std::sync::OnceLock::new();
+    let f = *FN_PTR.get_or_init(|| {
+        let dll = to_wide("uxtheme.dll");
+        let hmod = LoadLibraryW(dll.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, b"SetWindowTheme\0".as_ptr());
+        if proc.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute::<*const c_void, FnSetWindowTheme>(proc))
+    });
+    if let Some(set_theme) = f {
+        let theme_name = to_wide(if dark { "DarkMode_CFD" } else { "CFD" });
+        let _ = set_theme(ctrl, theme_name.as_ptr(), ptr::null());
+    }
+}
+
 pub struct GdipGuard {
     token: usize,
 }

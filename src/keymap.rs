@@ -120,7 +120,7 @@ impl KeyAction {
 
     pub const fn label(self) -> &'static str {
         match self {
-            KeyAction::ReturnDp => "切回电脑 DP",
+            KeyAction::ReturnDp => "切回电脑信号源",
             KeyAction::ToggleFocus => "切换键鼠焦点 (PC↔电视)",
             KeyAction::Back => "返回 (Back)",
             KeyAction::Home => "主页 (Home)",
@@ -266,8 +266,8 @@ impl KeyMap {
     pub fn summary_text(&self) -> String {
         let f = |a: KeyAction| self.format_action(a);
         format!(
-            "当前遥控快捷键（遥控键仅控制电视时生效，切焦点/回DP多屏待命也可用）：\r\n\
-             • 切焦点 (PC↔电视) / 切回电脑 DP：{} / {}\r\n\
+            "当前遥控快捷键（遥控键仅控制电视时生效，切焦点/回电脑多屏待命也可用）：\r\n\
+             • 切焦点 (PC↔电视) / 切回电脑：{} / {}\r\n\
              • 返回 / 主页 / 菜单 / 语音：{} / {} / {} / {}\r\n\
              • 音量 + / - / 静音：{} / {} / {}\r\n\
              • 亮度 + / - / 息屏：{} / {} / {}",

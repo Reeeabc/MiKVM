@@ -1,9 +1,9 @@
 use crate::adb::DeviceController;
-use crate::config::{from_wide, is_autostart_enabled, set_autostart, to_wide, AppConfig};
+use crate::config::{from_wide, is_autostart_enabled, set_autostart, to_wide, AppConfig, PcSource};
 use crate::display::visible_work_area_for_cursor;
 use crate::gdi::{
-    apply_dark_control_theme, apply_dpi_relayout, apply_dwm_dark_titlebar, create_ui_font,
-    DpiControl, ThemePalette, WM_DPICHANGED_MSG,
+    apply_dark_combobox_theme, apply_dark_control_theme, apply_dpi_relayout, apply_dwm_dark_titlebar,
+    create_ui_font, DpiControl, ThemePalette, WM_DPICHANGED_MSG,
 };
 use crate::keymap_ui::show_keymap_window;
 use crate::lan_scan::{scan_lan_adb_devices, DiscoveredDevice};
@@ -52,6 +52,7 @@ const ID_LBL_CHK_AUTO_INT: i32 = 232;
 const ID_LBL_CHK_DEBUG_LOG: i32 = 233;
 const ID_EDIT_RES_PC: i32 = 240;
 const ID_EDIT_RES_TV: i32 = 241;
+const ID_CMB_PC_SOURCE: i32 = 242;
 const WM_TEST_DONE: u32 = WM_APP + 50;
 const WM_SCAN_DONE: u32 = WM_APP + 51;
 const WM_UPDATE_DONE: u32 = WM_APP + 52;
@@ -66,6 +67,10 @@ const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BS_DEFPUSHBUTTON: u32 = 0x0001;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const SS_NOTIFY: u32 = 0x0100;
+const CBS_DROPDOWNLIST: u32 = 0x0003;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_SETCURSEL: u32 = 0x014E;
 
 struct SettingsState {
     hwnd: HWND,
@@ -133,7 +138,7 @@ where
         let sc = |v: f32| (v * s).round() as i32;
 
         let cw_dip = 468.0f32;
-        let ch_dip = 540.0f32;
+        let ch_dip = 576.0f32;
         let cw = sc(cw_dip);
         let ch = sc(ch_dip);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
@@ -165,7 +170,7 @@ where
 
         let pad_dip = 20.0f32;
         let inner_dip = cw_dip - pad_dip * 2.0;
-        let (addr, auto_to, edge_sw, res_pc, res_tv, clip_sync, auto_int, debug_log, guide) = cfg
+        let (addr, auto_to, edge_sw, res_pc, res_tv, pc_src, clip_sync, auto_int, debug_log, guide) = cfg
             .lock()
             .map(|c| {
                 (
@@ -174,6 +179,7 @@ where
                     c.edge_switch,
                     c.edge_resistance_pc,
                     c.edge_resistance_tv,
+                    c.pc_source,
                     c.clipboard_sync,
                     c.auto_internal_on_tv,
                     c.debug_log,
@@ -187,6 +193,7 @@ where
                     true,
                     120,
                     180,
+                    PcSource::Auto,
                     true,
                     false,
                     true,
@@ -213,6 +220,8 @@ where
             SendMessageW(hw, WM_SETFONT, font as WPARAM, 1);
             if cls == "BUTTON" || cls == "EDIT" {
                 apply_dark_control_theme(hw, pal.dark);
+            } else if cls == "COMBOBOX" {
+                apply_dark_combobox_theme(hw, pal.dark);
             }
             controls.push(DpiControl { hwnd: hw, x, y, w, h });
             hw
@@ -235,7 +244,7 @@ where
                 make_checkbox("切换到「电视系统」时自动开启直连键鼠控制", 96.0, ID_CHK_TAKEOVER, ID_LBL_CHK_TAKEOVER),
                 make_checkbox("多屏时鼠标滑过边界双向无缝跨屏（防误触阻尼）", 124.0, ID_CHK_EDGE, ID_LBL_CHK_EDGE),
                 make_checkbox("电脑 ↔ 电视剪贴板按需同步（自动过滤密码隐私）", 152.0, ID_CHK_CLIP, ID_LBL_CHK_CLIP),
-                make_checkbox("切电视时自动临时切为「仅电脑屏幕」（回 DP 还原）", 180.0, ID_CHK_AUTO_INT, ID_LBL_CHK_AUTO_INT),
+                make_checkbox("切电视时自动临时切为「仅电脑屏幕」（回电脑还原）", 180.0, ID_CHK_AUTO_INT, ID_LBL_CHK_AUTO_INT),
                 make_checkbox("Windows 开机自动启动", 208.0, ID_CHK_AUTOSTART, ID_LBL_CHK_AUTOSTART),
                 make_checkbox("记录诊断日志（同目录 mikvm.log，排查问题用）", 236.0, ID_CHK_DEBUG_LOG, ID_LBL_CHK_DEBUG_LOG),
             )
@@ -249,6 +258,30 @@ where
         make_ctrl("STATIC", "电视 → 电脑：", 0, 0, pad_dip + 196.0, res_y + 3.0, 98.0, 22.0, 0);
         make_ctrl("EDIT", &res_tv.to_string(), WS_EX_CLIENTEDGE, ES_AUTOHSCROLL | WS_TABSTOP, pad_dip + 296.0, res_y, 68.0, 25.0, ID_EDIT_RES_TV);
 
+        let src_y = 328.0f32;
+        make_ctrl("STATIC", "电脑回切信号源：", 0, 0, pad_dip, src_y + 4.0, 114.0, 22.0, 0);
+        let cmb_src = make_ctrl(
+            "COMBOBOX",
+            "",
+            0,
+            CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
+            pad_dip + 116.0,
+            src_y,
+            inner_dip - 116.0,
+            150.0,
+            ID_CMB_PC_SOURCE,
+        );
+        for item in [
+            "自动识别（跟随当前电脑接口）",
+            "DP",
+            "HDMI 1",
+            "HDMI 2",
+        ] {
+            let item_w = to_wide(item);
+            SendMessageW(cmb_src, CB_ADDSTRING, 0, item_w.as_ptr() as LPARAM);
+        }
+        SendMessageW(cmb_src, CB_SETCURSEL, pc_src.combo_index() as WPARAM, 0);
+
         SendMessageW(chk_to, BM_SETCHECK, if auto_to { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
         SendMessageW(chk_edge, BM_SETCHECK, if edge_sw { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
         SendMessageW(chk_clip, BM_SETCHECK, if clip_sync { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
@@ -256,7 +289,7 @@ where
         SendMessageW(chk_as, BM_SETCHECK, if is_autostart_enabled() { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
         SendMessageW(chk_dbg, BM_SETCHECK, if debug_log { BST_CHECKED } else { BST_UNCHECKED } as WPARAM, 0);
 
-        make_ctrl("STATIC", &guide, 0, WS_BORDER, pad_dip, 330.0, inner_dip, 146.0, ID_LBL_GUIDE);
+        make_ctrl("STATIC", &guide, 0, WS_BORDER, pad_dip, 366.0, inner_dip, 146.0, ID_LBL_GUIDE);
 
         let btn_y = ch_dip - 46.0;
         make_ctrl("BUTTON", "自定义快捷键...", 0, WS_TABSTOP, pad_dip, btn_y, 114.0, 32.0, ID_BTN_KEYMAP);
@@ -355,7 +388,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
-        WM_CTLCOLOREDIT => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let hdc = wp as windows_sys::Win32::Graphics::Gdi::HDC;
             let info = SETTINGS_STATE.with(|c| {
                 c.borrow()
@@ -522,6 +555,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     let edge_sw = SendMessageW(GetDlgItem(hwnd, ID_CHK_EDGE), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     let res_pc = get_edit_text(hwnd, ID_EDIT_RES_PC).trim().parse::<i32>().ok().map(|v| v.clamp(0, 300));
                     let res_tv = get_edit_text(hwnd, ID_EDIT_RES_TV).trim().parse::<i32>().ok().map(|v| v.clamp(0, 300));
+                    let pc_src_idx = SendMessageW(GetDlgItem(hwnd, ID_CMB_PC_SOURCE), CB_GETCURSEL, 0, 0) as i32;
+                    let pc_src = PcSource::from_combo_index(pc_src_idx);
                     let clip_sync = SendMessageW(GetDlgItem(hwnd, ID_CHK_CLIP), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     let auto_int = SendMessageW(GetDlgItem(hwnd, ID_CHK_AUTO_INT), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     let auto_start = SendMessageW(GetDlgItem(hwnd, ID_CHK_AUTOSTART), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
@@ -543,6 +578,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                                 if let Some(v) = res_tv {
                                     cfg.edge_resistance_tv = v;
                                 }
+                                cfg.pc_source = pc_src;
                                 cfg.clipboard_sync = clip_sync;
                                 cfg.auto_internal_on_tv = auto_int;
                                 cfg.debug_log = debug_log;
