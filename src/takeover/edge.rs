@@ -1,12 +1,12 @@
 use super::state::*;
 use crate::adb::DeviceController;
+use crate::adb_proto;
 use crate::config::to_wide;
 use crate::display::{foreground_fullscreen_reason, DisplayTopology, EdgeSide};
 use crate::scrcpy_proto::ScrcpyControlClient;
 use std::io::{BufRead, BufReader, Write};
-use std::os::windows::process::CommandExt;
+use std::net::{Shutdown, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -23,10 +23,33 @@ const TIMER_EDGE_DWELL: usize = 601;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 pub(super) struct TvEdgeSensor {
-    child: Child,
-    stdin: ChildStdin,
+    proc: DevProc,
     stop: Arc<AtomicBool>,
     last_side: String,
+    corner: Option<DevProc>,
+}
+
+/// A device-side `app_process` JVM launched over a raw ADB `shell:` stream.
+///
+/// The ADB socket *is* the process lifetime: writes are delivered to the remote
+/// process' stdin, reads return its stdout/stderr. This replaces spawning
+/// `adb.exe` per jar, which relied on a child process whose stdout pipe proved
+/// to be unreliable when spawned concurrently right after a source switch
+/// (child exited with rc=5 and zero output, silently killing the overlay jars).
+pub(super) struct DevProc {
+    writer: TcpStream,
+}
+
+impl DevProc {
+    fn send_line(&self, line: &str) {
+        let mut w = &self.writer;
+        let _ = w.write_all(line.as_bytes());
+        let _ = w.flush();
+    }
+
+    fn kill(&self) {
+        let _ = self.writer.shutdown(Shutdown::Both);
+    }
 }
 
 impl TvEdgeSensor {
@@ -34,18 +57,24 @@ impl TvEdgeSensor {
         adb_path: &PathBuf,
         addr: &str,
         shell_cmd: &str,
-    ) -> Option<(Child, ChildStdin, BufReader<std::process::ChildStdout>)> {
-        let mut child = Command::new(adb_path)
-            .args(["-s", addr, "shell", shell_cmd])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .ok()?;
-        let stdin = child.stdin.take()?;
-        let stdout_raw = child.stdout.take()?;
-        let mut reader = BufReader::new(stdout_raw);
+    ) -> Option<(DevProc, BufReader<TcpStream>)> {
+        let stream = match adb_proto::open_shell_stream(addr, shell_cmd, 4000) {
+            Ok(s) => s,
+            Err(e) => {
+                diag_log!(
+                    "EDGE",
+                    "direct shell open failed ({:?}) adb={} addr={} cmd={}",
+                    e,
+                    adb_path.display(),
+                    addr,
+                    &shell_cmd.chars().take(70).collect::<String>()
+                );
+                return None;
+            }
+        };
+        let read_half = stream.try_clone().ok()?;
+        let _ = read_half.set_read_timeout(Some(Duration::from_millis(2500)));
+        let mut reader = BufReader::new(read_half);
         let mut first = String::new();
         if reader.read_line(&mut first).unwrap_or(0) > 0 && first.trim().starts_with("READY") {
             let mut parts = first.split_whitespace();
@@ -59,10 +88,16 @@ impl TvEdgeSensor {
                     TV_SCREEN_H.store(h, Ordering::Relaxed);
                 }
             }
-            return Some((child, stdin, reader));
+            let _ = reader.get_ref().set_read_timeout(None);
+            return Some((DevProc { writer: stream }, reader));
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        diag_log!(
+            "EDGE",
+            "jar launch failed first={:?} cmd={}",
+            first.trim(),
+            &shell_cmd.chars().take(70).collect::<String>()
+        );
+        let _ = stream.shutdown(Shutdown::Both);
         None
     }
 
@@ -71,6 +106,9 @@ impl TvEdgeSensor {
         adb_path: &PathBuf,
         addr: &str,
         initial_side: &str,
+        corner_size: i32,
+        corner_input: i32,
+        corner_debounce_ms: i32,
     ) -> Option<Self> {
         dev.ensure_jars_deployed();
         // 1. Try rootless com.android.shell overlay first (100% self-contained MiTVEdge.jar,
@@ -116,7 +154,51 @@ impl TvEdgeSensor {
             }
         };
 
-        let (child, stdin, mut reader) = started?;
+        let (proc, mut reader) = started?;
+
+        // TV-side top-left transparent hotspot. Tapping it runs EXTSRC_PLAY on the device,
+        // so it works even while the PC is not visible / not connected as a control channel.
+        let corner = if corner_size > 0 {
+            let rootless = format!(
+                "CLASSPATH=/data/local/tmp/MiTVCorner.jar /system/bin/app_process /data/local/tmp MiTVCorner {} {} {}",
+                corner_size, corner_input, corner_debounce_ms
+            );
+            match Self::spawn_attempt(adb_path, addr, &rootless) {
+                Some((p, _)) => {
+                    diag_log!(
+                        "EDGE",
+                        "MiTVCorner started (rootless) size={} input={}",
+                        corner_size,
+                        corner_input
+                    );
+                    Some(p)
+                }
+                None => {
+                    let rooted = format!(
+                        "su 1000 -c 'CLASSPATH=/data/local/tmp/MiTVCorner.jar /system/bin/app_process /data/local/tmp MiTVCorner {} {} {}'",
+                        corner_size, corner_input, corner_debounce_ms
+                    );
+                    match Self::spawn_attempt(adb_path, addr, &rooted) {
+                        Some((p, _)) => {
+                            diag_log!(
+                                "EDGE",
+                                "MiTVCorner started (uid 1000 fallback) size={} input={}",
+                                corner_size,
+                                corner_input
+                            );
+                            Some(p)
+                        }
+                        None => {
+                            diag_log!("EDGE", "MiTVCorner failed to start (both modes)");
+                            None
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_r = Arc::clone(&stop);
 
@@ -151,10 +233,10 @@ impl TvEdgeSensor {
         });
 
         Some(Self {
-            child,
-            stdin,
+            proc,
             stop,
             last_side: initial_side.to_string(),
+            corner,
         })
     }
 
@@ -164,26 +246,27 @@ impl TvEdgeSensor {
         }
         self.last_side.clear();
         self.last_side.push_str(side_cmd);
-        let _ = self.stdin.write_all(format!("S {}\n", side_cmd).as_bytes());
-        let _ = self.stdin.flush();
+        self.proc.send_line(&format!("S {}\n", side_cmd));
     }
 
     pub(super) fn shutdown(mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = self.stdin.write_all(b"Q\n");
-        let _ = self.stdin.flush();
-        drop(self.stdin);
-        let deadline = Instant::now() + Duration::from_millis(300);
-        loop {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                break;
-            }
+        // Politely ask the JVM to exit, then tear the ADB shell socket down: the socket is the
+        // process lifetime, so closing it guarantees no orphaned app_process on the TV.
+        self.proc.send_line("Q\n");
+        let deadline = Instant::now() + Duration::from_millis(220);
+        while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(15));
+        }
+        self.proc.kill();
+
+        if let Some(corner_proc) = self.corner.take() {
+            corner_proc.send_line("Q\n");
+            let deadline = Instant::now() + Duration::from_millis(160);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            corner_proc.kill();
         }
     }
 }

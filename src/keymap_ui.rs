@@ -5,8 +5,8 @@ use crate::gdi::{
     DpiControl, ThemePalette, WM_DPICHANGED_MSG,
 };
 use crate::keymap::{
-    is_modifier_vk, validate_chord, KeyAction, KeyChord, KeyMap, ACTION_COUNT, ALL_ACTIONS,
-    MOD_ALT, MOD_CTRL, MOD_SHIFT,
+    is_modifier_vk, validate_chord, KeyChord, KeyMap, ACTION_COUNT, ALL_ACTIONS, MOD_ALT,
+    MOD_CTRL, MOD_SHIFT,
 };
 use crate::takeover::current_mode;
 use std::cell::RefCell;
@@ -19,7 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -152,7 +152,7 @@ where
         let sc = |v: f32| (v * s).round() as i32;
 
         let cw_dip = 486.0f32;
-        let ch_dip = 580.0f32;
+        let ch_dip = 700.0f32;
         let cw = sc(cw_dip);
         let ch = sc(ch_dip);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
@@ -250,7 +250,7 @@ where
                 27.0,
                 ID_BTN_KEY_BASE + i as i32,
             );
-            let clr = make_ctrl(
+            make_ctrl(
                 "BUTTON",
                 "清除",
                 0,
@@ -261,18 +261,15 @@ where
                 27.0,
                 ID_BTN_CLEAR_BASE + i as i32,
             );
-            if act.is_required() {
-                EnableWindow(clr, 0);
-            }
         }
 
         make_ctrl(
             "STATIC",
-            "提示：遥控快捷键仅在控制电视时生效；切焦点/回电脑在多屏待命态同样可用",
+            "提示：遥控快捷键仅在控制电视时生效；切焦点/回 DP/切回电视 Home/切 HDMI1、HDMI2 在待命态同样可用",
             0,
             0,
             pad,
-            482.0,
+            580.0,
             inner,
             36.0,
             ID_LBL_MSG,
@@ -400,29 +397,54 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                         Some((st.draft.clone(), format!("无效按键（{}）：{}", chord.format(), err_msg)))
                     }
                     Ok(()) => {
-                        let msg = if let Some(conflict) = st.draft.find_conflict(act, chord) {
-                            if conflict.is_required() {
-                                st.recording = None;
-                                return Some((
-                                    st.draft.clone(),
-                                    format!("{} 已被必选项「{}」占用，请换一个键", chord.format(), conflict.label()),
-                                ));
-                            }
-                            st.draft.set(conflict, None);
-                            st.draft.set(act, Some(chord));
+                        // Hard system shortcut (Ctrl+Alt+Del / Alt+Tab / Alt+F4 ...)
+                        // can never reach our hook on the PC desktop - reject it.
+                        let hard = chord
+                            .windows_conflict()
+                            .filter(|(hard, _)| *hard)
+                            .map(|(_, d)| d);
+                        if let Some(reason) = hard {
                             st.recording = None;
-                            format!(
-                                "已绑定：{} → {}（原「{}」的绑定已自动清除）",
-                                act.label(),
-                                chord.format(),
-                                conflict.label()
-                            )
+                            Some((
+                                st.draft.clone(),
+                                format!("无法绑定 {}：{}；请换一个组合键", chord.format(), reason),
+                            ))
                         } else {
-                            st.draft.set(act, Some(chord));
-                            st.recording = None;
-                            format!("已绑定：{} → {}", act.label(), chord.format())
-                        };
-                        Some((st.draft.clone(), msg))
+                            let soft = chord
+                                .windows_conflict()
+                                .map(|(_, d)| d)
+                                .unwrap_or("");
+                            let msg = if let Some(conflict) = st.draft.find_conflict(act, chord) {
+                                st.draft.set(conflict, None);
+                                st.draft.set(act, Some(chord));
+                                st.recording = None;
+                                format!(
+                                    "已绑定：{} → {}（原「{}」的绑定已自动清除）{}",
+                                    act.label(),
+                                    chord.format(),
+                                    conflict.label(),
+                                    if soft.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("｜提示：{}", soft)
+                                    }
+                                )
+                            } else {
+                                st.draft.set(act, Some(chord));
+                                st.recording = None;
+                                format!(
+                                    "已绑定：{} → {}{}",
+                                    act.label(),
+                                    chord.format(),
+                                    if soft.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("｜提示：{}", soft)
+                                    }
+                                )
+                            };
+                            Some((st.draft.clone(), msg))
+                        }
                     }
                 }
             });
@@ -469,21 +491,19 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             if (ID_BTN_CLEAR_BASE..ID_BTN_CLEAR_BASE + ACTION_COUNT as i32).contains(&id) {
                 let idx = (id - ID_BTN_CLEAR_BASE) as usize;
                 let act = ALL_ACTIONS[idx];
-                if !act.is_required() {
-                    uninstall_recorder_hook();
-                    let draft = KEYMAP_STATE.with(|c| {
-                        let mut b = c.borrow_mut();
-                        if let Some(st) = b.as_mut() {
-                            st.recording = None;
-                            st.draft.set(act, None);
-                            return Some(st.draft.clone());
-                        }
-                        None
-                    });
-                    if let Some(d) = draft {
-                        refresh_key_buttons(hwnd, &d, None);
-                        set_msg(hwnd, &format!("已清除「{}」的快捷键", act.label()));
+                uninstall_recorder_hook();
+                let draft = KEYMAP_STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    if let Some(st) = b.as_mut() {
+                        st.recording = None;
+                        st.draft.set(act, None);
+                        return Some(st.draft.clone());
                     }
+                    None
+                });
+                if let Some(d) = draft {
+                    refresh_key_buttons(hwnd, &d, None);
+                    set_msg(hwnd, &format!("已清除「{}」的快捷键", act.label()));
                 }
                 return 0;
             }
@@ -528,12 +548,6 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                         let mut b = c.borrow_mut();
                         if let Some(st) = b.as_mut() {
                             st.recording = None;
-                            if st.draft.get(KeyAction::ReturnDp).is_none() {
-                                st.draft.set(
-                                    KeyAction::ReturnDp,
-                                    KeyMap::preset_1().get(KeyAction::ReturnDp),
-                                );
-                            }
                             if let Ok(mut cfg) = st.cfg.lock() {
                                 cfg.keymap = st.draft.clone();
                                 cfg.save();

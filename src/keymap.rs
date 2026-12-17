@@ -30,6 +30,58 @@ impl KeyChord {
         parts.join("+")
     }
 
+    /// Detects collisions with Windows system shortcuts / very common PC app
+    /// shortcuts. Returns `(hard_reserved, description)`: hard-reserved combos
+    /// are swallowed by the OS before any application can see them, while soft
+    /// conflicts still reach MiKVM but also fire inside ordinary PC apps.
+    pub fn windows_conflict(self) -> Option<(bool, &'static str)> {
+        let c = (self.mods & MOD_CTRL) != 0;
+        let a = (self.mods & MOD_ALT) != 0;
+        let s = (self.mods & MOD_SHIFT) != 0;
+        let vk = self.vk;
+
+        // Hard-reserved: captured by Windows before the low-level hook.
+        if c && a && vk == VK_DELETE {
+            return Some((true, "Ctrl+Alt+Del 是 Windows 安全组合键，程序无法捕获"));
+        }
+        if c && s && vk == VK_ESCAPE {
+            return Some((true, "Ctrl+Shift+Esc 会强制打开任务管理器"));
+        }
+        if a && vk == VK_TAB {
+            return Some((true, "Alt+Tab 是系统窗口切换，无法被捕获"));
+        }
+        if a && vk == VK_ESCAPE {
+            return Some((true, "Alt+Esc 是系统窗口切换"));
+        }
+        if a && vk == VK_F4 {
+            return Some((true, "Alt+F4 会关闭当前窗口"));
+        }
+        if vk == VK_SNAPSHOT {
+            return Some((true, "PrtSc 是系统截图键"));
+        }
+
+        // Soft conflicts: deliverable, but will also trigger PC applications.
+        if self.mods == 0 {
+            return Some((
+                false,
+                "单键在 PC 桌面会同时作用于 Windows 程序（如 Esc 关闭窗口、F11 全屏），建议加 Ctrl/Alt",
+            ));
+        }
+        if c && !a && (vk == b'W' as u16 || vk == b'T' as u16 || vk == b'N' as u16) {
+            return Some((false, "Ctrl+W/T/N 在浏览器中是关闭标签/新标签快捷键"));
+        }
+        if c && !a && vk == b'P' as u16 {
+            return Some((false, "Ctrl+P 是系统打印快捷键"));
+        }
+        if c && !a && vk == b'R' as u16 {
+            return Some((false, "Ctrl+R 是浏览器刷新快捷键"));
+        }
+        if a && vk == b'F' as u16 {
+            return Some((false, "Alt+F 会打开应用的“文件”菜单"));
+        }
+        None
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         let s = raw.trim();
         if s.is_empty() || s.eq_ignore_ascii_case("none") || s == "-" {
@@ -77,9 +129,12 @@ pub enum KeyAction {
     BrightnessUp = 9,
     BrightnessDown = 10,
     Power = 11,
+    SwitchHdmi1 = 12,
+    SwitchHdmi2 = 13,
+    SwitchToTv = 14,
 }
 
-pub const ACTION_COUNT: usize = 12;
+pub const ACTION_COUNT: usize = 15;
 
 pub const ALL_ACTIONS: [KeyAction; ACTION_COUNT] = [
     KeyAction::ReturnDp,
@@ -94,6 +149,9 @@ pub const ALL_ACTIONS: [KeyAction; ACTION_COUNT] = [
     KeyAction::BrightnessUp,
     KeyAction::BrightnessDown,
     KeyAction::Power,
+    KeyAction::SwitchHdmi1,
+    KeyAction::SwitchHdmi2,
+    KeyAction::SwitchToTv,
 ];
 
 impl KeyAction {
@@ -115,6 +173,9 @@ impl KeyAction {
             KeyAction::BrightnessUp => "Key.BrightnessUp",
             KeyAction::BrightnessDown => "Key.BrightnessDown",
             KeyAction::Power => "Key.Power",
+            KeyAction::SwitchHdmi1 => "Key.SwitchHdmi1",
+            KeyAction::SwitchHdmi2 => "Key.SwitchHdmi2",
+            KeyAction::SwitchToTv => "Key.SwitchToTv",
         }
     }
 
@@ -132,6 +193,9 @@ impl KeyAction {
             KeyAction::BrightnessUp => "亮度 + (支持连发)",
             KeyAction::BrightnessDown => "亮度 - (支持连发)",
             KeyAction::Power => "待机息屏",
+            KeyAction::SwitchHdmi1 => "切换信号源 HDMI 1 (全局)",
+            KeyAction::SwitchHdmi2 => "切换信号源 HDMI 2 (全局)",
+            KeyAction::SwitchToTv => "切回电视系统 Home (全局)",
         }
     }
 
@@ -145,12 +209,15 @@ impl KeyAction {
         )
     }
 
-    pub const fn is_required(self) -> bool {
-        matches!(self, KeyAction::ReturnDp)
-    }
-
     pub const fn is_standby_global(self) -> bool {
-        matches!(self, KeyAction::ReturnDp | KeyAction::ToggleFocus)
+        matches!(
+            self,
+            KeyAction::ReturnDp
+                | KeyAction::ToggleFocus
+                | KeyAction::SwitchHdmi1
+                | KeyAction::SwitchHdmi2
+                | KeyAction::SwitchToTv
+        )
     }
 
     pub const fn android_keycode(self) -> Option<i32> {
@@ -166,7 +233,10 @@ impl KeyAction {
             | KeyAction::ToggleFocus
             | KeyAction::Voice
             | KeyAction::BrightnessUp
-            | KeyAction::BrightnessDown => None,
+            | KeyAction::BrightnessDown
+            | KeyAction::SwitchHdmi1
+            | KeyAction::SwitchHdmi2
+            | KeyAction::SwitchToTv => None,
         }
     }
 }
@@ -197,6 +267,9 @@ impl KeyMap {
         b[KeyAction::BrightnessUp.index()] = Some(KeyChord::new(MOD_CTRL | MOD_ALT, VK_UP));
         b[KeyAction::BrightnessDown.index()] = Some(KeyChord::new(MOD_CTRL | MOD_ALT, VK_DOWN));
         b[KeyAction::Power.index()] = Some(KeyChord::new(MOD_CTRL | MOD_ALT, b'P' as u16));
+        b[KeyAction::SwitchHdmi1.index()] = Some(KeyChord::new(MOD_CTRL | MOD_ALT, b'1' as u16));
+        b[KeyAction::SwitchHdmi2.index()] = Some(KeyChord::new(MOD_CTRL | MOD_ALT, b'2' as u16));
+        b[KeyAction::SwitchToTv.index()] = Some(KeyChord::new(MOD_CTRL | MOD_ALT, b'T' as u16));
         Self { bindings: b }
     }
 
@@ -214,6 +287,9 @@ impl KeyMap {
         b[KeyAction::BrightnessUp.index()] = Some(KeyChord::new(MOD_CTRL | MOD_ALT, VK_UP));
         b[KeyAction::BrightnessDown.index()] = Some(KeyChord::new(MOD_CTRL | MOD_ALT, VK_DOWN));
         b[KeyAction::Power.index()] = Some(KeyChord::new(MOD_CTRL | MOD_ALT, b'P' as u16));
+        b[KeyAction::SwitchHdmi1.index()] = Some(KeyChord::new(MOD_ALT, b'1' as u16));
+        b[KeyAction::SwitchHdmi2.index()] = Some(KeyChord::new(MOD_ALT, b'2' as u16));
+        b[KeyAction::SwitchToTv.index()] = Some(KeyChord::new(MOD_ALT, b'T' as u16));
         Self { bindings: b }
     }
 
@@ -266,11 +342,12 @@ impl KeyMap {
     pub fn summary_text(&self) -> String {
         let f = |a: KeyAction| self.format_action(a);
         format!(
-            "当前遥控快捷键（遥控键仅控制电视时生效，切焦点/回电脑多屏待命也可用）：\r\n\
-             • 切焦点 (PC↔电视) / 切回电脑：{} / {}\r\n\
+            "当前遥控快捷键（遥控键仅控制电视时生效，切焦点/回DP/切源全局可用）：\r\n\
+             • 切焦点 (PC↔电视) / 切回电脑 DP：{} / {}\r\n\
              • 返回 / 主页 / 菜单 / 语音：{} / {} / {} / {}\r\n\
              • 音量 + / - / 静音：{} / {} / {}\r\n\
-             • 亮度 + / - / 息屏：{} / {} / {}",
+             • 亮度 + / - / 息屏：{} / {} / {}\r\n\
+             • 切回电视 Home / 切 HDMI 1 / HDMI 2（全局）：{} / {} / {}",
             f(KeyAction::ToggleFocus),
             f(KeyAction::ReturnDp),
             f(KeyAction::Back),
@@ -283,6 +360,9 @@ impl KeyMap {
             f(KeyAction::BrightnessUp),
             f(KeyAction::BrightnessDown),
             f(KeyAction::Power),
+            f(KeyAction::SwitchToTv),
+            f(KeyAction::SwitchHdmi1),
+            f(KeyAction::SwitchHdmi2),
         )
     }
 }
@@ -497,7 +577,5 @@ mod tests {
         assert!(KeyAction::ReturnDp.is_standby_global());
         assert!(KeyAction::ToggleFocus.is_standby_global());
         assert!(!KeyAction::Back.is_standby_global());
-        assert!(KeyAction::ReturnDp.is_required());
-        assert!(!KeyAction::ToggleFocus.is_required());
     }
 }

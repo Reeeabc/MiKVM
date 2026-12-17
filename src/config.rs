@@ -154,6 +154,29 @@ impl Default for DeviceStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotCornerMode {
+    Home,
+    Hdmi1,
+}
+
+impl HotCornerMode {
+    pub fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("hdmi1") {
+            HotCornerMode::Hdmi1
+        } else {
+            HotCornerMode::Home
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HotCornerMode::Home => "Home",
+            HotCornerMode::Hdmi1 => "Hdmi1",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub path: PathBuf,
@@ -172,6 +195,12 @@ pub struct AppConfig {
     pub dp_input: i32,
     pub hdmi1_input: i32,
     pub hdmi2_input: i32,
+    pub hot_corner_click: bool,
+    pub hot_corner_size: i32,
+    pub hot_corner_mode: HotCornerMode,
+    pub tv_corner_size: i32,
+    pub tv_corner_input: i32,
+    pub tv_corner_debounce_ms: i32,
     pub keymap: KeyMap,
 }
 
@@ -182,7 +211,7 @@ impl AppConfig {
             tv_address: "192.168.1.200:5555".to_string(),
             auto_takeover_on_tv: true,
             edge_switch: true,
-            block_edge_on_fullscreen: false,
+            block_edge_on_fullscreen: true,
             edge_resistance_pc: 120,
             edge_resistance_tv: 180,
             clipboard_sync: true,
@@ -194,6 +223,12 @@ impl AppConfig {
             dp_input: 29,
             hdmi1_input: 23,
             hdmi2_input: 24,
+            hot_corner_click: true,
+            hot_corner_size: 40,
+            hot_corner_mode: HotCornerMode::Home,
+            tv_corner_size: 48,
+            tv_corner_input: 23,
+            tv_corner_debounce_ms: 1500,
             keymap: KeyMap::default(),
         };
         if !cfg.path.exists() {
@@ -267,13 +302,33 @@ impl AppConfig {
                         if let Ok(n) = v.parse::<i32>() {
                             cfg.hdmi2_input = n;
                         }
+                    } else if k.eq_ignore_ascii_case("HotCornerClick") {
+                        if let Ok(b) = v.to_ascii_lowercase().parse::<bool>() {
+                            cfg.hot_corner_click = b;
+                        }
+                    } else if k.eq_ignore_ascii_case("HotCornerSize") {
+                        if let Ok(n) = v.parse::<i32>() {
+                            cfg.hot_corner_size = n.clamp(0, 300);
+                        }
+                    } else if k.eq_ignore_ascii_case("HotCornerMode") {
+                        cfg.hot_corner_mode = HotCornerMode::parse(v);
+                    } else if k.eq_ignore_ascii_case("TvCornerSize") {
+                        if let Ok(n) = v.parse::<i32>() {
+                            cfg.tv_corner_size = n.clamp(0, 300);
+                        }
+                    } else if k.eq_ignore_ascii_case("TvCornerInput") {
+                        if let Ok(n) = v.parse::<i32>() {
+                            cfg.tv_corner_input = n;
+                        }
+                    } else if k.eq_ignore_ascii_case("TvCornerDebounceMs") {
+                        if let Ok(n) = v.parse::<i32>() {
+                            cfg.tv_corner_debounce_ms = n.clamp(0, 10000);
+                        }
                     } else {
                         for act in ALL_ACTIONS {
                             if k.eq_ignore_ascii_case(act.ini_key()) {
                                 let parsed = KeyChord::parse(v);
-                                if parsed.is_some() || !act.is_required() {
-                                    cfg.keymap.set(act, parsed);
-                                }
+                                cfg.keymap.set(act, parsed);
                                 break;
                             }
                         }
@@ -302,6 +357,14 @@ impl AppConfig {
              DpInput={}\r\n\
              Hdmi1Input={}\r\n\
              Hdmi2Input={}\r\n\
+             # 左上角热角：点击回到电视系统 / 强制切 HDMI1\r\n\
+             HotCornerClick={}\r\n\
+             HotCornerSize={}\r\n\
+             HotCornerMode={}\r\n\
+             # 电视端左上角透明角标：点击切回指定信号源\r\n\
+             TvCornerSize={}\r\n\
+             TvCornerInput={}\r\n\
+             TvCornerDebounceMs={}\r\n\
              # 自定义遥控快捷键（留空表示禁用）\r\n",
             self.tv_address,
             if self.auto_takeover_on_tv { "True" } else { "False" },
@@ -317,7 +380,13 @@ impl AppConfig {
             self.pc_source.as_str(),
             self.dp_input,
             self.hdmi1_input,
-            self.hdmi2_input
+            self.hdmi2_input,
+            if self.hot_corner_click { "True" } else { "False" },
+            self.hot_corner_size.clamp(0, 300),
+            self.hot_corner_mode.as_str(),
+            self.tv_corner_size.clamp(0, 300),
+            self.tv_corner_input,
+            self.tv_corner_debounce_ms.clamp(0, 10000)
         );
         for act in ALL_ACTIONS {
             let val = self.keymap.get(act).map(|c| c.format()).unwrap_or_default();
@@ -425,6 +494,12 @@ pub fn resolve_scrcpy_dir(base: &Path) -> PathBuf {
     let direct = base.join("scrcpy");
     if direct.join("scrcpy.exe").exists() || direct.join("adb.exe").exists() {
         return direct;
+    }
+    // Root-level exe (e.g. MiKVM-patched\MiKVM.exe) commonly keeps its portable
+    // runtime dependencies in dist\scrcpy; use them rather than reporting "adb.exe not found".
+    let bundled = base.join("dist").join("scrcpy");
+    if bundled.join("scrcpy.exe").exists() || bundled.join("adb.exe").exists() {
+        return bundled;
     }
     if let Some(p2) = base.parent().and_then(|p| p.parent()) {
         let candidate = p2.join("scrcpy");
@@ -547,15 +622,15 @@ mod tests {
         assert_eq!(cfg.tv_address, "10.0.0.8:5555");
         assert!(!cfg.auto_takeover_on_tv);
         assert!(cfg.edge_switch);
-        assert!(!cfg.block_edge_on_fullscreen);
+        assert!(cfg.block_edge_on_fullscreen);
         assert_eq!(cfg.edge_resistance_pc, 300);
         assert_eq!(cfg.edge_resistance_tv, 0);
         assert!(!cfg.clipboard_sync);
         assert!(cfg.auto_internal_on_tv);
         assert!(cfg.debug_log);
         assert_eq!(cfg.tv_edge_side, EdgeSide::Right);
-        // Required action ignores empty value; optional action clears cleanly
-        assert!(cfg.keymap.get(KeyAction::ReturnDp).is_some());
+        // Empty value clears any action, including the former required ReturnDp
+        assert!(cfg.keymap.get(KeyAction::ReturnDp).is_none());
         assert!(cfg.keymap.get(KeyAction::Voice).is_none());
         assert_eq!(
             cfg.keymap.get(KeyAction::ToggleFocus).map(|c| c.format()).as_deref(),

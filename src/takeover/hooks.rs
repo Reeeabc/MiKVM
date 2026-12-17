@@ -1,13 +1,17 @@
 use super::state::*;
-use crate::keymap::{KeyAction, MOD_ALT, MOD_CTRL, MOD_SHIFT};
+use crate::keymap::{KeyAction, ALL_ACTIONS, ACTION_COUNT, MOD_ALT, MOD_CTRL, MOD_SHIFT};
 use crate::scrcpy_proto::{
     android_metastate_from_held, vk_to_android_keycode, ACTION_DOWN, ACTION_UP, HMOD_LALT,
     HMOD_LCTRL, HMOD_LSHIFT, HMOD_LWIN, HMOD_RALT, HMOD_RCTRL, HMOD_RSHIFT, HMOD_RWIN,
     MOUSE_BTN_LEFT, MOUSE_BTN_RIGHT,
 };
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::Mutex;
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Input::{
@@ -403,6 +407,293 @@ unsafe fn standby_mod_mask() -> u8 {
     m
 }
 
+/// True when the foreground window fills its monitor (exclusive / borderless fullscreen game).
+/// Used to suppress the top-left hot corner so an in-game click never switches back to TV.
+fn is_foreground_fullscreen() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut wr) == 0 {
+            return false;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return false;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return false;
+        }
+        let tol = 8;
+        wr.left <= mi.rcMonitor.left + tol
+            && wr.top <= mi.rcMonitor.top + tol
+            && wr.right >= mi.rcMonitor.right - tol
+            && wr.bottom >= mi.rcMonitor.bottom - tol
+    }
+}
+
+/// PC-side top-left hot corner. Works in Idle / TvStandby / TvFocused because the
+/// low-level mouse hook is now kept installed in every mode.
+fn maybe_hot_corner_click() {
+    if !HOT_CORNER_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if BLOCK_EDGE_ON_FULLSCREEN.load(Ordering::Relaxed) && is_foreground_fullscreen() {
+        return;
+    }
+    let size = HOT_CORNER_SIZE.load(Ordering::Relaxed);
+    if size == 0 {
+        return;
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        if GetCursorPos(&mut pt) == 0 {
+            return;
+        }
+    }
+    // Check the top-left corner of the monitor under the cursor, not virtual-screen (0,0).
+    // This keeps the hot corner working when the PC monitor is not the leftmost display.
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let (left, top) = if !hmon.is_null() {
+        let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+            (mi.rcMonitor.left, mi.rcMonitor.top)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+    if pt.x < left || pt.y < top || (pt.x - left) as u32 > size || (pt.y - top) as u32 > size {
+        return;
+    }
+    let now = get_tick_count();
+    let prev = HOT_CORNER_LAST_MS.load(Ordering::Relaxed);
+    if now.wrapping_sub(prev) < 900 {
+        return;
+    }
+    HOT_CORNER_LAST_MS.store(now, Ordering::Relaxed);
+    diag_log!("HOT", "hot corner hit at {},{} size={}", pt.x, pt.y, size);
+    let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
+    if host != 0 {
+        unsafe {
+            PostMessageW(host as HWND, WM_TRIGGER_HOT_CORNER, 0, 0);
+        }
+    }
+}
+
+/// Hotspot geometry for the PC-side hover bubble.
+/// Returns (left, top, size, cursor, fullscreen_blocked) or None when disabled.
+pub fn hot_corner_hover_info() -> Option<(i32, i32, i32, POINT, bool)> {
+    if !HOT_CORNER_ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let size = HOT_CORNER_SIZE.load(Ordering::Relaxed) as i32;
+    if size <= 0 {
+        return None;
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        if GetCursorPos(&mut pt) == 0 {
+            return None;
+        }
+    }
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let (left, top) = if !hmon.is_null() {
+        let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+            (mi.rcMonitor.left, mi.rcMonitor.top)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+    let blocked = BLOCK_EDGE_ON_FULLSCREEN.load(Ordering::Relaxed) && is_foreground_fullscreen();
+    Some((left, top, size, pt, blocked))
+}
+
+// ---------------------------------------------------------------------------
+// Polling watchdog (independent of the low-level hooks)
+//
+// WH_KEYBOARD_LL / WH_MOUSE_LL can be silently dropped by Windows when the owning
+// thread never pumps, or after another process chains away our callback. Verified
+// symptom: `[KEY] hook matched` / `[HOT] hot corner hit` never appear while the
+// PostMessage path works. A 40 ms host-window timer re-checks the same two triggers
+// with GetAsyncKeyState + GetCursorPos, sharing the hook debounce atomics so a
+// working hook and the watchdog can never fire twice for one press.
+// ---------------------------------------------------------------------------
+
+static POLL_LBTN_DOWN: AtomicBool = AtomicBool::new(false);
+static POLL_HOTKEY_DOWN: AtomicU8 = AtomicU8::new(0);
+static POLL_ACTION_HELD: AtomicU32 = AtomicU32::new(0);
+static POLL_ACTION_LAST_MS: Mutex<[u32; ACTION_COUNT]> = Mutex::new([0; ACTION_COUNT]);
+
+fn poll_key_down(vk: u16) -> bool {
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+fn poll_hot_corner_click() {
+    let down = poll_key_down(0x01); // VK_LBUTTON
+    let prev = POLL_LBTN_DOWN.swap(down, Ordering::Relaxed);
+    if down && !prev {
+        maybe_hot_corner_click();
+    }
+}
+
+fn poll_source_hotkeys() {
+    let now_mods = unsafe { standby_mod_mask() };
+    let chords = ACTIVE_KEYMAP.try_lock().ok().and_then(|g| {
+        g.as_ref().map(|km| {
+            [
+                (1u8, KeyAction::SwitchToTv, km.get(KeyAction::SwitchToTv)),
+                (2u8, KeyAction::SwitchHdmi1, km.get(KeyAction::SwitchHdmi1)),
+                (4u8, KeyAction::SwitchHdmi2, km.get(KeyAction::SwitchHdmi2)),
+            ]
+        })
+    });
+    let Some(chords) = chords else {
+        return;
+    };
+
+    let mut down_mask = 0u8;
+    for (bit, action, chord) in chords {
+        let Some(chord) = chord else { continue };
+        if chord.vk == 0 || chord.mods != now_mods || !poll_key_down(chord.vk) {
+            continue;
+        }
+        down_mask |= bit;
+        if POLL_HOTKEY_DOWN.load(Ordering::Relaxed) & bit != 0 {
+            continue; // still held, edge already consumed
+        }
+        let now = get_tick_count();
+        let last = SOURCE_HOTKEY_LAST_MS.load(Ordering::Relaxed);
+        if now.wrapping_sub(last) < 300 {
+            continue;
+        }
+        SOURCE_HOTKEY_LAST_MS.store(now, Ordering::Relaxed);
+        diag_log!(
+            "KEY",
+            "poll matched {:?} mods=0x{:02X} vk=0x{:02X}",
+            action,
+            now_mods,
+            chord.vk
+        );
+        dispatch_key_action(action);
+    }
+    POLL_HOTKEY_DOWN.store(down_mask, Ordering::Relaxed);
+}
+
+/// Polls every configured remote hotkey, not only the three global source switches.
+/// On this host WH_KEYBOARD_LL is silently dropped, so Back/Home/Menu/Voice/volume/
+/// brightness/standby/ReturnDp never reached dispatch_key_action. Modifiers are
+/// accepted from either the physical PC state or the TV-side HELD_MODS so a
+/// swallowed KEYUP can never make a binding unmatchable.
+fn poll_remote_keys() {
+    let mode = current_mode();
+    // Every configured remote key now works on the PC desktop too (Idle /
+    // TvStandby), not only while the TV is capturing input. Modifier state must
+    // come from Windows on the PC side and from the TV-side HELD_MODS while
+    // capturing, so accept either source regardless of mode.
+    let allow_all = true;
+    let pc_mods = unsafe { standby_mod_mask() };
+    let tv_mods = if mode.is_tv_capturing() {
+        Some(tv_held_mod_mask())
+    } else {
+        None
+    };
+
+    let km = match ACTIVE_KEYMAP.try_lock() {
+        Ok(g) => match g.as_ref() {
+            Some(km) => km.clone(),
+            None => return,
+        },
+        Err(_) => return,
+    };
+    let mut last_ms = match POLL_ACTION_LAST_MS.try_lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let now = get_tick_count();
+    let held_old = POLL_ACTION_HELD.load(Ordering::Relaxed);
+    let mut held_new = 0u32;
+
+    for (i, &act) in ALL_ACTIONS.iter().enumerate() {
+        // These three already have a dedicated watchdog in poll_source_hotkeys().
+        if matches!(
+            act,
+            KeyAction::SwitchToTv | KeyAction::SwitchHdmi1 | KeyAction::SwitchHdmi2
+        ) {
+            continue;
+        }
+        if !allow_all && !act.is_standby_global() {
+            continue;
+        }
+        let Some(chord) = km.get(act) else { continue };
+        let bit = 1u32 << i;
+        let was_held = (held_old & bit) != 0;
+        let mod_ok = chord.mods == pc_mods || tv_mods == Some(chord.mods);
+        let down = mod_ok && poll_key_down(chord.vk);
+
+        if !down {
+            if was_held && chord.vk < 256 {
+                swallowed_clear(chord.vk);
+            }
+            continue;
+        }
+
+        held_new |= bit;
+        let repeatable = act.is_repeatable();
+        let gap = if repeatable { 160 } else { 300 };
+        if (was_held && !repeatable) || now.wrapping_sub(last_ms[i]) < gap {
+            continue;
+        }
+        // If a working low-level hook already dispatched this VK, do not send it twice.
+        if chord.vk < 256 && swallowed_is_set(chord.vk) {
+            last_ms[i] = now;
+            continue;
+        }
+        if chord.vk < 256 {
+            swallowed_test_and_set(chord.vk);
+        }
+        last_ms[i] = now;
+        diag_log!(
+            "KEY",
+            "poll matched {:?} mods=0x{:02X} vk=0x{:02X} mode={:?}",
+            act,
+            chord.mods,
+            chord.vk,
+            mode
+        );
+        dispatch_key_action(act);
+    }
+
+    drop(last_ms);
+    POLL_ACTION_HELD.store(held_new, Ordering::Relaxed);
+}
+
+/// Called from the host window WM_TIMER every 40 ms. Never blocks: hot corner and
+/// every configured hotkey must stay responsive even when the hooks were dropped.
+pub(super) fn poll_global_triggers() {
+    if current_mode() != TakeoverMode::TvLocked {
+        poll_hot_corner_click();
+        poll_source_hotkeys();
+    }
+    poll_remote_keys();
+}
+
 fn dispatch_key_action(action: KeyAction) {
     match action {
         KeyAction::ReturnDp => {
@@ -442,6 +733,30 @@ fn dispatch_key_action(action: KeyAction) {
                 }
             }
         }
+        KeyAction::SwitchHdmi1 => {
+            let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
+            if host != 0 {
+                unsafe {
+                    PostMessageW(host as HWND, WM_TRIGGER_SWITCH_HDMI1, 0, 0);
+                }
+            }
+        }
+        KeyAction::SwitchHdmi2 => {
+            let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
+            if host != 0 {
+                unsafe {
+                    PostMessageW(host as HWND, WM_TRIGGER_SWITCH_HDMI2, 0, 0);
+                }
+            }
+        }
+        KeyAction::SwitchToTv => {
+            let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
+            if host != 0 {
+                unsafe {
+                    PostMessageW(host as HWND, WM_TRIGGER_SWITCH_TV, 0, 0);
+                }
+            }
+        }
         other => {
             if let Some(kc) = other.android_keycode() {
                 let mut sent_direct = false;
@@ -466,6 +781,49 @@ fn dispatch_key_action(action: KeyAction) {
 }
 
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Global source-switch hotkeys must also work in Idle (monitor shows PC/HDMI input).
+    if code >= 0 {
+        let kb = &*(lp as *const KBDLLHOOKSTRUCT);
+        if (kb.flags & LLKHF_INJECTED_FLAG) == 0 {
+            let msg = wp as u32;
+            let vk = kb.vkCode as u16;
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                let mods = standby_mod_mask();
+                if let Some(action) = ACTIVE_KEYMAP
+                    .try_lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|km| km.match_event(mods, vk)))
+                {
+                    if matches!(
+                        action,
+                        KeyAction::SwitchHdmi1 | KeyAction::SwitchHdmi2 | KeyAction::SwitchToTv
+                    ) {
+                        diag_log!(
+                            "KEY",
+                            "hook matched {:?} mods=0x{:02X} vk=0x{:02X}",
+                            action,
+                            mods,
+                            vk
+                        );
+                        SOURCE_HOTKEY_VK.store(vk, Ordering::Relaxed);
+                        let now = get_tick_count();
+                        let prev = SOURCE_HOTKEY_LAST_MS.load(Ordering::Relaxed);
+                        if now.wrapping_sub(prev) >= 300 {
+                            SOURCE_HOTKEY_LAST_MS.store(now, Ordering::Relaxed);
+                            dispatch_key_action(action);
+                        }
+                        return 1;
+                    }
+                }
+            } else if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+                && SOURCE_HOTKEY_VK.load(Ordering::Relaxed) == vk
+            {
+                SOURCE_HOTKEY_VK.store(0, Ordering::Relaxed);
+                return 1;
+            }
+        }
+    }
+
     let mode = current_mode();
     if code >= 0 && mode.is_session_active() {
         let kb = &*(lp as *const KBDLLHOOKSTRUCT);
@@ -583,6 +941,12 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) 
 }
 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let ms = &*(lp as *const MSLLHOOKSTRUCT);
+        if (ms.flags & LLMHF_INJECTED_FLAG) == 0 && wp as u32 == WM_LBUTTONDOWN {
+            maybe_hot_corner_click();
+        }
+    }
     if code >= 0 && current_mode().is_tv_capturing() {
         if !is_tv_channel_live_or_bail() {
             TV_LBUTTON_DOWN.store(false, Ordering::Relaxed);

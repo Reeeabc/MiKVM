@@ -1,6 +1,7 @@
 use crate::adb_proto::{self, AdbProtoErr};
 use crate::config::{AppConfig, DeviceStatus, PcSource, SignalSource};
 use std::io::{BufRead, BufReader, Write};
+use std::net::{Shutdown, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -18,17 +19,21 @@ struct PersistentShell {
     stdin: ChildStdin,
 }
 
+/// Long-lived on-device `MiTVDaemon` (brightness / volume backend) driven over a raw
+/// ADB `shell:` socket instead of an `adb.exe` child process: the socket is both the
+/// process lifetime and the stdin/stdout pipe, which removes the child-process launch
+/// failure mode that silently disabled backlight/volume control.
 struct DaemonProc {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    writer: TcpStream,
+    probe: TcpStream,
+    stdout: BufReader<TcpStream>,
 }
 
 impl DaemonProc {
     fn send_cmd(&mut self, cmd: &str) -> Option<String> {
-        if self.stdin.write_all(cmd.as_bytes()).is_err()
-            || self.stdin.write_all(b"\n").is_err()
-            || self.stdin.flush().is_err()
+        if self.writer.write_all(cmd.as_bytes()).is_err()
+            || self.writer.write_all(b"\n").is_err()
+            || self.writer.flush().is_err()
         {
             return None;
         }
@@ -39,22 +44,23 @@ impl DaemonProc {
         }
     }
 
+    /// Non-blocking liveness probe: `peek` with a 1 ms timeout returns `Ok(0)` only at EOF.
+    fn is_alive(&self) -> bool {
+        let _ = self.probe.set_read_timeout(Some(Duration::from_millis(1)));
+        let mut b = [0u8; 1];
+        let r = self.probe.peek(&mut b);
+        let _ = self.probe.set_read_timeout(None);
+        !matches!(r, Ok(0))
+    }
+
     fn shutdown(mut self) {
-        let _ = self.stdin.write_all(b"Q\n");
-        let _ = self.stdin.flush();
-        drop(self.stdin);
-        let deadline = Instant::now() + Duration::from_millis(350);
-        loop {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                break;
-            }
+        let _ = self.writer.write_all(b"Q\n");
+        let _ = self.writer.flush();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(15));
         }
+        let _ = self.writer.shutdown(Shutdown::Both);
     }
 }
 
@@ -480,9 +486,12 @@ impl DeviceController {
         let local_edge_len = std::fs::metadata(self.assets_dir.join("MiTVEdge.jar"))
             .map(|m| m.len())
             .unwrap_or(0);
+        let local_corner_len = std::fs::metadata(self.assets_dir.join("MiTVCorner.jar"))
+            .map(|m| m.len())
+            .unwrap_or(0);
         let check_cmd = format!(
-            "test -f /data/local/tmp/MiTVDaemon.jar && test -f /data/local/tmp/MtkDirectTool.jar && test -f /data/local/tmp/VolDirectTool.jar && test -f /data/local/tmp/MiTVEdge.jar && [ \"$(wc -c < /data/local/tmp/MiTVDaemon.jar)\" -eq {} ] && [ \"$(wc -c < /data/local/tmp/MiTVEdge.jar)\" -eq {} ] && echo OK",
-            local_daemon_len, local_edge_len
+            "test -f /data/local/tmp/MiTVDaemon.jar && test -f /data/local/tmp/MtkDirectTool.jar && test -f /data/local/tmp/VolDirectTool.jar && test -f /data/local/tmp/MiTVEdge.jar && test -f /data/local/tmp/MiTVCorner.jar && [ \"$(wc -c < /data/local/tmp/MiTVDaemon.jar)\" -eq {} ] && [ \"$(wc -c < /data/local/tmp/MiTVEdge.jar)\" -eq {} ] && [ \"$(wc -c < /data/local/tmp/MiTVCorner.jar)\" -eq {} ] && echo OK",
+            local_daemon_len, local_edge_len, local_corner_len
         );
         let (_, out, _) = self.shell(&check_cmd, 2500);
         if out.trim() == "OK" {
@@ -497,6 +506,7 @@ impl DeviceController {
             "MtkDirectTool.jar",
             "VolDirectTool.jar",
             "MiTVEdge.jar",
+            "MiTVCorner.jar",
         ] {
             let p = self.assets_dir.join(name);
             if p.exists() {
@@ -510,7 +520,7 @@ impl DeviceController {
             }
         }
         let _ = self.shell(
-            "chmod 644 /data/local/tmp/MiTVDaemon.jar /data/local/tmp/MtkDirectTool.jar /data/local/tmp/VolDirectTool.jar /data/local/tmp/MiTVEdge.jar 2>/dev/null",
+            "chmod 644 /data/local/tmp/MiTVDaemon.jar /data/local/tmp/MtkDirectTool.jar /data/local/tmp/VolDirectTool.jar /data/local/tmp/MiTVEdge.jar /data/local/tmp/MiTVCorner.jar 2>/dev/null",
             2500,
         );
         if let Ok(mut g) = self.jars_verified.lock() {
@@ -519,54 +529,48 @@ impl DeviceController {
     }
 
     fn start_daemon_locked(&self, guard: &mut Option<DaemonProc>) -> bool {
-        if let Some(ref mut d) = *guard {
-            if matches!(d.child.try_wait(), Ok(None)) {
+        if let Some(ref d) = *guard {
+            if d.is_alive() {
                 return true;
             }
         }
         *guard = None;
-        if !self.adb_path.exists() {
-            return false;
-        }
-        let addr = self.tv_address();
-        if self.query_device_state(&addr, 600).trim() != "device" {
-            return false;
-        }
         self.ensure_jars_deployed();
-        let mut child = match Command::new(&self.adb_path)
-            .args([
-                "-s",
-                &addr,
-                "shell",
-                "su 1000 -c 'CLASSPATH=/data/local/tmp/MiTVDaemon.jar /system/bin/app_process /data/local/tmp MiTVDaemon'",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-        {
-            Ok(c) => c,
+        let addr = self.tv_address();
+        // su 1000 keeps the daemon able to touch backlight/audio sysfs nodes; the raw shell
+        // socket keeps it alive without any adb.exe child process.
+        let cmd = "su 1000 -c 'CLASSPATH=/data/local/tmp/MiTVDaemon.jar /system/bin/app_process /data/local/tmp MiTVDaemon'";
+        let mut stream = match adb_proto::open_shell_stream(&addr, cmd, 4000) {
+            Ok(s) => s,
+            Err(e) => {
+                if !self.daemon_fail_logged.swap(true, Ordering::Relaxed) {
+                    diag_log!("ADB", "MiTVDaemon shell open failed: {:?}", e);
+                }
+                return false;
+            }
+        };
+        let probe = match stream.try_clone() {
+            Ok(p) => p,
             Err(_) => return false,
         };
-
-        let Some(stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            return false;
+        let read_half = match stream.try_clone() {
+            Ok(p) => p,
+            Err(_) => return false,
         };
-        let Some(stdout_raw) = child.stdout.take() else {
-            let _ = child.kill();
-            return false;
-        };
-        let mut stdout = BufReader::new(stdout_raw);
+        let _ = read_half.set_read_timeout(Some(Duration::from_millis(3000)));
+        let mut stdout = BufReader::new(read_half);
         let mut ready_line = String::new();
         if stdout.read_line(&mut ready_line).unwrap_or(0) > 0 && ready_line.trim() == "READY" {
+            let _ = stdout.get_ref().set_read_timeout(None);
             self.daemon_fail_logged.store(false, Ordering::Relaxed);
-            *guard = Some(DaemonProc { child, stdin, stdout });
+            *guard = Some(DaemonProc {
+                writer: stream,
+                probe,
+                stdout,
+            });
             true
         } else {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = stream.shutdown(Shutdown::Both);
             if !self.daemon_fail_logged.swap(true, Ordering::Relaxed) {
                 diag_log!(
                     "ADB",
