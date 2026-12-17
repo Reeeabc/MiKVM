@@ -198,8 +198,12 @@ pub unsafe fn apply_dark_combobox_theme(ctrl: HWND, dark: bool) {
         Some(std::mem::transmute::<*const c_void, FnSetWindowTheme>(proc))
     });
     if let Some(set_theme) = f {
-        let theme_name = to_wide(if dark { "DarkMode_CFD" } else { "CFD" });
-        let _ = set_theme(ctrl, theme_name.as_ptr(), ptr::null());
+        if dark {
+            let theme_name = to_wide("DarkMode_CFD");
+            let _ = set_theme(ctrl, theme_name.as_ptr(), ptr::null());
+        } else {
+            let _ = set_theme(ctrl, ptr::null(), ptr::null());
+        }
     }
 }
 

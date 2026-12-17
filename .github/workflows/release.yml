@@ -17,6 +17,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup MSVC developer environment (for rc.exe manifest embedding)
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -25,6 +28,16 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release
+
+      - name: Verify embedded ComCtl32 v6 & PerMonitorV2 manifest
+        shell: pwsh
+        run: |
+          $bytes = [System.IO.File]::ReadAllBytes((Join-Path $PWD "target/release/MiKVM.exe"))
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if (-not $text.Contains("Microsoft.Windows.Common-Controls") -or -not $text.Contains("PerMonitorV2")) {
+            throw "target/release/MiKVM.exe is missing embedded ComCtl32 v6 / PerMonitorV2 manifest!"
+          }
+          Write-Host "Verified embedded Win11 ComCtl32 v6 + PerMonitorV2 manifest ($($bytes.Length) bytes)."
 
       - name: Fetch latest official scrcpy (Windows 64-bit)
         shell: pwsh

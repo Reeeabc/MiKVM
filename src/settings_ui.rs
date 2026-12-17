@@ -259,15 +259,15 @@ where
         make_ctrl("EDIT", &res_tv.to_string(), WS_EX_CLIENTEDGE, ES_AUTOHSCROLL | WS_TABSTOP, pad_dip + 296.0, res_y, 68.0, 25.0, ID_EDIT_RES_TV);
 
         let src_y = 328.0f32;
-        make_ctrl("STATIC", "电脑回切信号源：", 0, 0, pad_dip, src_y + 4.0, 114.0, 22.0, 0);
+        make_ctrl("STATIC", "电脑回切信号源：", 0, 0, pad_dip, src_y + 4.0, 132.0, 22.0, 0);
         let cmb_src = make_ctrl(
             "COMBOBOX",
             "",
             0,
             CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
-            pad_dip + 116.0,
+            pad_dip + 134.0,
             src_y,
-            inner_dip - 116.0,
+            inner_dip - 134.0,
             150.0,
             ID_CMB_PC_SOURCE,
         );
