@@ -12,6 +12,13 @@ dist/
 target/
 Cargo.lock
 
+# Java/D8 intermediate build output (source stubs are kept; .class/.dex/.jar intermediates are not)
+build/classes*/
+build/dex*/
+build/*.jar
+build/*.dex
+*.class
+
 # Signing keys (never commit)
 *.jks
 *.keystore
@@ -22,3 +29,7 @@ Cargo.lock
 .idea/
 Thumbs.db
 Desktop.ini
+previews/
+
+# publish script temp output
+.publish-tmp/

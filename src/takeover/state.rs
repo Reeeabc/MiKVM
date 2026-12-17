@@ -27,6 +27,10 @@ pub const WM_TV_EDGE_EXIT: u32 = WM_APP + 18;
 pub const WM_RECOVERY_FAILED: u32 = WM_APP + 19;
 pub const WM_TV_IP_UPDATED: u32 = WM_APP + 20;
 pub const WM_DIAG_SNAPSHOT: u32 = WM_APP + 21;
+pub const WM_TRIGGER_SWITCH_HDMI1: u32 = WM_APP + 22;
+pub const WM_TRIGGER_SWITCH_HDMI2: u32 = WM_APP + 23;
+pub const WM_TRIGGER_HOT_CORNER: u32 = WM_APP + 24;
+pub const WM_TRIGGER_SWITCH_TV: u32 = WM_APP + 25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -68,6 +72,19 @@ pub(super) static HOST_HWND_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 pub(super) static GLOBAL_DEV: Mutex<Option<Arc<DeviceController>>> = Mutex::new(None);
 pub(super) static GLOBAL_CLIENT: Mutex<Option<Arc<ScrcpyControlClient>>> = Mutex::new(None);
 pub(super) static ACTIVE_KEYMAP: Mutex<Option<KeyMap>> = Mutex::new(None);
+
+// PC top-left hot corner: click once to go back to TV system (or force HDMI1).
+pub(super) static HOT_CORNER_ENABLED: AtomicBool = AtomicBool::new(true);
+pub(super) static HOT_CORNER_SIZE: AtomicU32 = AtomicU32::new(40);
+pub(super) static HOT_CORNER_MODE: AtomicU8 = AtomicU8::new(0); // 0=Home (TV), 1=Hdmi1
+pub(super) static HOT_CORNER_LAST_MS: AtomicU32 = AtomicU32::new(0);
+pub(super) static SOURCE_HOTKEY_LAST_MS: AtomicU32 = AtomicU32::new(0);
+pub(super) static SOURCE_HOTKEY_VK: AtomicU16 = AtomicU16::new(0);
+
+// TV-side transparent corner hotspot (driven by MiTVCorner.jar on the device).
+pub(super) static TV_CORNER_SIZE: AtomicI32 = AtomicI32::new(48);
+pub(super) static TV_CORNER_INPUT: AtomicI32 = AtomicI32::new(23);
+pub(super) static TV_CORNER_DEBOUNCE: AtomicI32 = AtomicI32::new(1500);
 
 // Phase 2 TV-side 3px hover sensor state (lock-free hot path in handle_raw_input!)
 // TV strip side: 0=None, 1=LEFT (outward -dx), 2=RIGHT (outward +dx), 3=TOP (-dy), 4=BOTTOM (+dy)

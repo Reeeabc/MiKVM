@@ -1,7 +1,8 @@
 use crate::adb::DeviceController;
+use crate::adb_proto;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -344,7 +345,9 @@ impl ScrcpyControlClient {
             return Err("未找到 adb.exe：请检查 scrcpy/ 目录".to_string());
         }
 
-        // 1. Deploy scrcpy-server.jar only if missing or size differs
+        // 1. Deploy scrcpy-server.jar only if missing or size differs. Immediately after a
+        //    source switch the TV's adbd can briefly reject a `sync:` push even while `shell:`
+        //    still answers (observed as rc!=0 with empty stderr), so retry with a short backoff.
         let local_size = std::fs::metadata(&server_jar_path)
             .map(|m| m.len())
             .unwrap_or(0);
@@ -354,20 +357,45 @@ impl ScrcpyControlClient {
         );
         let remote_size = size_out.trim().parse::<u64>().unwrap_or(0);
         if remote_size != local_size || local_size == 0 {
-            if let Some(p_str) = server_jar_path.to_str() {
-                let (rc, _, err) = dev.run_adb(&["-s", &tv_addr, "push", p_str, REMOTE_SERVER_PATH], 8000);
-                if rc != 0 {
-                    return Err(format!("推送 scrcpy-server 失败: {}", err.trim()));
+            let Some(p_str) = server_jar_path.to_str() else {
+                return Err("scrcpy-server 路径包含非 UTF-8 字符，无法通过 adb push 部署".to_string());
+            };
+            let mut last_reason = String::from("未执行");
+            let mut pushed = false;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(350 * attempt as u64));
                 }
+                let (rc, out, err) =
+                    dev.run_adb(&["-s", &tv_addr, "push", p_str, REMOTE_SERVER_PATH], 8000);
+                if rc == 0 {
+                    pushed = true;
+                    if attempt > 0 {
+                        diag_log!("SCRCPY", "push scrcpy-server succeeded on attempt {}", attempt + 1);
+                    }
+                    break;
+                }
+                last_reason = format!(
+                    "rc={} out='{}' err='{}'",
+                    rc,
+                    out.trim().chars().take(300).collect::<String>(),
+                    err.trim().chars().take(300).collect::<String>()
+                );
+                diag_log!(
+                    "SCRCPY",
+                    "push scrcpy-server attempt {} failed: {}",
+                    attempt + 1,
+                    last_reason
+                );
+            }
+            if !pushed {
+                return Err(format!("推送 scrcpy-server 失败: {}", last_reason));
             }
         }
 
-        // 2. Pick a free ephemeral local TCP port and set up adb forward
-        let local_port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .map_err(|e| format!("无法分配本地端口: {}", e))?;
-
+        // 2. Use a stable local TCP port and set up adb forward. Ephemeral ports can
+        //    occasionally be rejected by the local adb server or race with its bind.
+        let local_port = 27183u16;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
@@ -377,82 +405,281 @@ impl ScrcpyControlClient {
         let local_spec = format!("tcp:{}", local_port);
         let remote_spec = format!("localabstract:scrcpy_{}", scid_hex);
 
-        let (fwd_rc, _, fwd_err) = dev.run_adb(&["-s", &tv_addr, "forward", &local_spec, &remote_spec], 3000);
-        if fwd_rc != 0 {
-            return Err(format!("adb forward 失败: {}", fwd_err.trim()));
+        let _ = adb_proto::kill_forward(&tv_addr, &local_spec, 1500);
+        if let Err(e) = adb_proto::forward(&tv_addr, &local_spec, &remote_spec, 5000) {
+            diag_log!(
+                "SCRCPY",
+                "direct forward failed ({:?}), fallback to adb.exe",
+                e
+            );
+            let _ = dev.run_adb(&["-s", &tv_addr, "forward", "--remove", &local_spec], 1500);
+            let (fwd_rc, fwd_out, fwd_err) =
+                dev.run_adb(&["-s", &tv_addr, "forward", &local_spec, &remote_spec], 6000);
+            if fwd_rc != 0 {
+                diag_log!(
+                    "SCRCPY",
+                    "forward failed rc={} out={} err={} spec={} -> {}",
+                    fwd_rc,
+                    fwd_out.trim(),
+                    fwd_err.trim(),
+                    local_spec,
+                    remote_spec
+                );
+                return Err(format!(
+                    "adb forward 失败: rc={} {}",
+                    fwd_rc,
+                    if fwd_err.trim().is_empty() {
+                        fwd_out.trim()
+                    } else {
+                        fwd_err.trim()
+                    }
+                ));
+            }
         }
 
         // 3. Auto-detect exact scrcpy-server version and launch control-only server (retry once via
         //    on-device version probe if sibling scrcpy.exe version ever disagrees with scrcpy-server)
         let mut server_ver = detect_scrcpy_server_version(dev, &server_jar_path, local_size, false);
         diag_log!("SCRCPY", "connect addr={} ver={} port={}", tv_addr, server_ver, local_port);
+
+        // Right after a source switch (HOME keyevent) the TV (HyperOS/MiTV) rebuilds its display
+        // pipeline; starting a fresh ART VM in that window can abort `app_process` instantly, which
+        // surfaces as "server exited immediately". Let the TV settle first (overridable for tuning).
+        let settle_ms = std::env::var("MIKVM_SCRCPY_SETTLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(700)
+            .min(4000);
+        if settle_ms > 0 {
+            std::thread::sleep(Duration::from_millis(settle_ms));
+        }
+
+        let launch_log = std::env::temp_dir().join("mikvm-scrcpy-launch.log");
         let mut stream_opt: Option<TcpStream> = None;
         let mut child_opt: Option<Child> = None;
+        let mut last_reason = String::from("未知原因");
+        let mut probed_once = false;
 
-        for attempt in 0..2 {
-            let shell_cmd = format!(
-                "CLASSPATH={} app_process / com.genymobile.scrcpy.Server {} scid={} log_level=warn video=false audio=false control=true tunnel_forward=true send_device_meta=false send_dummy_byte=true cleanup=false clipboard_autosync=true",
-                REMOTE_SERVER_PATH, server_ver, scid_hex
+        'rounds: for round in 0..2 {
+            let launch_args = format!(
+                "{} scid={} log_level=warn video=false audio=false control=true tunnel_forward=true send_device_meta=false send_dummy_byte=true cleanup=false clipboard_autosync=true",
+                server_ver, scid_hex
             );
-            let mut child = Command::new(&adb_path)
-                .args(["-s", &tv_addr, "shell", &shell_cmd])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|e| format!("无法启动 scrcpy-server: {}", e))?;
+            let class_main = "com.genymobile.scrcpy.Server";
+            // Strategy 0 = stock form. 1 = explicit `export` (paranoid shells). 2 = rooted fallback:
+            // run as uid 1000 via `su`, matches how MiTVDaemon/MiTVEdge are launched on this TV.
+            let strategies: [String; 3] = [
+                format!(
+                    "CLASSPATH={} app_process / {} {}",
+                    REMOTE_SERVER_PATH, class_main, launch_args
+                ),
+                format!(
+                    "export CLASSPATH={}; /system/bin/app_process / {} {}",
+                    REMOTE_SERVER_PATH, class_main, launch_args
+                ),
+                format!(
+                    "su 1000 -c 'CLASSPATH={} /system/bin/app_process / {} {}'",
+                    REMOTE_SERVER_PATH, class_main, launch_args
+                ),
+            ];
 
-            // 4. Handshake: retry connecting until dummy byte 0x00 arrives from server
-            let deadline = Instant::now() + Duration::from_millis(4500);
-            let mut exited_early = false;
-
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    exited_early = true;
-                    break;
+            for (idx, shell_cmd) in strategies.iter().enumerate() {
+                // A device-side adbd restart or a previous `kill_forward` drops the tunnel; make sure
+                // it exists again before every attempt (direct 5037 protocol first, adb.exe as backup).
+                let _ = adb_proto::kill_forward(&tv_addr, &local_spec, 1200);
+                if let Err(e) = adb_proto::forward(&tv_addr, &local_spec, &remote_spec, 4000) {
+                    diag_log!("SCRCPY", "attempt {}/{} forward retry: {:?}", round, idx, e);
+                    let _ = dev.run_adb(&["-s", &tv_addr, "forward", &local_spec, &remote_spec], 5000);
                 }
-                if let Ok(mut st) = TcpStream::connect(("127.0.0.1", local_port)) {
-                    let _ = st.set_nodelay(true);
-                    let _ = st.set_read_timeout(Some(Duration::from_millis(250)));
-                    let mut dummy = [0u8; 1];
-                    match st.read(&mut dummy) {
-                        Ok(1) => {
-                            let _ = st.set_read_timeout(None);
-                            stream_opt = Some(st);
-                            break;
+
+                let mut child: Option<Child> = None;
+                let mut direct_opt: Option<TcpStream> = None;
+
+                // Transport A (preferred): a raw `shell:<cmd>` stream held open through the local
+                // ADB server. No adb.exe child process => no console/handle/CRT dependencies.
+                match adb_proto::open_shell_stream(&tv_addr, shell_cmd, 4000) {
+                    Ok(s) => {
+                        diag_log!("SCRCPY", "attempt {}/{} direct shell stream open", round, idx);
+                        direct_opt = Some(s);
+                    }
+                    Err(e) => {
+                        diag_log!(
+                            "SCRCPY",
+                            "attempt {}/{} direct shell failed ({:?}), fallback to adb.exe",
+                            round,
+                            idx,
+                            e
+                        );
+                    }
+                }
+
+                // Transport B (fallback): classic adb.exe child, stdout/stderr captured to a file so
+                // an aborted ART VM keeps its reason (ClassNotFoundException / version mismatch).
+                if direct_opt.is_none() {
+                    let log_file = std::fs::File::create(&launch_log).ok();
+                    let (out_cfg, err_cfg) = match log_file {
+                        Some(f) => {
+                            let clone = f.try_clone().ok();
+                            match clone {
+                                Some(c) => (Stdio::from(f), Stdio::from(c)),
+                                None => (Stdio::null(), Stdio::null()),
+                            }
                         }
-                        _ => {
-                            drop(st);
+                        None => (Stdio::null(), Stdio::null()),
+                    };
+                    match Command::new(&adb_path)
+                        .args(["-s", &tv_addr, "shell", shell_cmd.as_str()])
+                        .stdin(Stdio::null())
+                        .stdout(out_cfg)
+                        .stderr(err_cfg)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                    {
+                        Ok(c) => child = Some(c),
+                        Err(e) => {
+                            last_reason = format!("无法启动 adb: {}", e);
+                            diag_log!("SCRCPY", "attempt {}/{} spawn failed: {}", round, idx, e);
+                            continue;
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(40));
+
+                // 4. Handshake: retry connecting until dummy byte 0x00 arrives from server
+                let deadline = Instant::now() + Duration::from_millis(3500);
+                let mut exited_early = false;
+                let mut exit_code: Option<i32> = None;
+
+                while Instant::now() < deadline {
+                    if let Some(ch) = child.as_mut() {
+                        if let Ok(Some(st)) = ch.try_wait() {
+                            exited_early = true;
+                            exit_code = st.code();
+                            break;
+                        }
+                    }
+                    if let Ok(mut st) = TcpStream::connect(("127.0.0.1", local_port)) {
+                        let _ = st.set_nodelay(true);
+                        let _ = st.set_read_timeout(Some(Duration::from_millis(250)));
+                        let mut dummy = [0u8; 1];
+                        match st.read(&mut dummy) {
+                            Ok(1) => {
+                                let _ = st.set_read_timeout(None);
+                                stream_opt = Some(st);
+                                break;
+                            }
+                            _ => {
+                                drop(st);
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+
+                if stream_opt.is_some() {
+                    diag_log!(
+                        "SCRCPY",
+                        "server up via strategy {}/{} transport={} ({}ms settle)",
+                        round,
+                        idx,
+                        if direct_opt.is_some() { "direct" } else { "adb.exe" },
+                        settle_ms
+                    );
+                    // Hold the direct shell stream open for the whole session: dropping it would
+                    // kill the on-device server. The drain thread also preserves its stderr.
+                    if let Some(shell_stream) = direct_opt.take() {
+                        std::thread::spawn(move || {
+                            let mut s = shell_stream;
+                            let path = std::env::temp_dir().join("mikvm-scrcpy-server.log");
+                            let mut f = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&path)
+                                .ok();
+                            let mut buf = [0u8; 1024];
+                            loop {
+                                match s.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if let Some(ref mut f) = f {
+                                            let _ = f.write_all(&buf[..n]);
+                                            let _ = f.flush();
+                                        }
+                                    }
+                                    Err(ref e)
+                                        if e.kind() == std::io::ErrorKind::Interrupted =>
+                                    {
+                                        continue
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        });
+                    }
+                    child_opt = child;
+                    break 'rounds;
+                }
+
+                if let Some(mut ch) = child.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+                drop(direct_opt);
+
+                let captured = std::fs::read_to_string(&launch_log).unwrap_or_default();
+                let trimmed: String = captured.trim().chars().take(600).collect();
+                last_reason = if !trimmed.is_empty() {
+                    format!("rc={:?} {}", exit_code, trimmed)
+                } else if exited_early {
+                    format!("rc={:?} 无输出（设备端进程立即退出）", exit_code)
+                } else {
+                    "握手超时（服务未在 3.5s 内就绪）".to_string()
+                };
+                diag_log!(
+                    "SCRCPY",
+                    "attempt {}/{} failed: cmd=({}...) {}",
+                    round,
+                    idx,
+                    shell_cmd.chars().take(48).collect::<String>(),
+                    last_reason
+                );
             }
 
-            if stream_opt.is_some() {
-                child_opt = Some(child);
-                break;
-            }
-
-            let _ = child.kill();
-            let _ = child.wait();
-
-            if exited_early && attempt == 0 {
+            // All strategies failed in this round: the local/server version pair may disagree, so
+            // ask the on-device jar for its real version and retry everything once with that value.
+            if round == 0 && !probed_once {
+                probed_once = true;
                 let probed = detect_scrcpy_server_version(dev, &server_jar_path, local_size, true);
                 if probed != server_ver {
+                    diag_log!(
+                        "SCRCPY",
+                        "retry with on-device probed version {} (was {})",
+                        probed,
+                        server_ver
+                    );
                     server_ver = probed;
-                    continue;
+                    continue 'rounds;
                 }
-                let _ = dev.run_adb(&["-s", &tv_addr, "forward", "--remove", &local_spec], 1500);
-                return Err("scrcpy-server 异常退出，请确认电视 ADB 正常连接".to_string());
             }
-            break;
+            break 'rounds;
         }
 
-        let (Some(mut stream), Some(child)) = (stream_opt, child_opt) else {
+        let Some(mut stream) = stream_opt else {
+            let (_, lc_out, lc_err) = dev.shell(
+                "logcat -d -t 120 -s scrcpy:* AndroidRuntime:E libc:F DEBUG:F",
+                2500,
+            );
+            let lc: String = format!("{} {}", lc_out, lc_err)
+                .chars()
+                .filter(|c| *c != '\u{0}')
+                .take(700)
+                .collect();
+            if !lc.trim().is_empty() {
+                diag_log!("SCRCPY", "logcat tail: {}", lc.trim());
+            }
+            diag_log!("SCRCPY", "all launch strategies failed: {}", last_reason);
+            let _ = adb_proto::kill_forward(&tv_addr, &local_spec, 1200);
             let _ = dev.run_adb(&["-s", &tv_addr, "forward", "--remove", &local_spec], 1500);
-            return Err("连接 scrcpy-server 控制通道超时".to_string());
+            return Err(format!("scrcpy-server 启动失败（{}）", last_reason));
         };
 
         // 5. Set bounded write timeout BEFORE registering UHID mouse so stalled ADB loopback
@@ -461,9 +688,10 @@ impl ScrcpyControlClient {
         let uhid_pkt = build_uhid_create_packet();
         if stream.write_all(&uhid_pkt).is_err() {
             let _ = stream.shutdown(Shutdown::Both);
-            let mut ch = child;
-            let _ = ch.kill();
-            let _ = ch.wait();
+            if let Some(mut ch) = child_opt.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
             let _ = dev.run_adb(&["-s", &tv_addr, "forward", "--remove", &local_spec], 1500);
             return Err("初始化电视虚拟 UHID 鼠标失败".to_string());
         }
@@ -471,7 +699,7 @@ impl ScrcpyControlClient {
         let socket = Arc::new(stream);
         let queue = Arc::new(WriteQueue::new());
         let notifier = Arc::new(DisconnectNotifier::new(on_disconnect));
-        let server_child = Arc::new(Mutex::new(Some(child)));
+        let server_child = Arc::new(Mutex::new(child_opt.take()));
 
         let client = Arc::new(Self {
             adb_path,

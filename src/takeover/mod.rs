@@ -3,10 +3,12 @@ mod edge;
 mod hooks;
 mod state;
 
-pub use hooks::handle_raw_input;
+pub use hooks::{handle_raw_input, hot_corner_hover_info};
 pub use state::{
     current_mode, set_block_edge_on_fullscreen, TakeoverMode, WM_CONTROL_EXITED, WM_CONTROL_READY,
     WM_DIAG_SNAPSHOT, WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED, WM_TRIGGER_RETURN_DP,
+    WM_TRIGGER_HOT_CORNER, WM_TRIGGER_SWITCH_HDMI1, WM_TRIGGER_SWITCH_HDMI2,
+    WM_TRIGGER_SWITCH_TV,
     WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
 };
 
@@ -30,6 +32,13 @@ use hooks::{
     reset_dead_client_guard, set_raw_input_device, swallow_currently_held_modifiers,
     uninstall_keyboard_hook, uninstall_mouse_hook, StickyKeysGuard,
 };
+
+/// Watchdog entry point for the host window 40 ms timer: re-checks the PC hot corner
+/// and the global HDMI1 / HDMI2 / SwitchToTv hotkeys even if Windows dropped our
+/// low-level hooks.
+pub fn poll_global_triggers() {
+    hooks::poll_global_triggers();
+}
 use state::*;
 use std::path::PathBuf;
 use std::ptr;
@@ -43,6 +52,10 @@ pub const TIMER_DEFERRED_DISPLAY_RESTORE: usize = 1;
 const LID_OPEN_RESTORE_INITIAL_MS: u32 = 650;
 const LID_OPEN_RESTORE_DEBOUNCE_MS: u32 = 250;
 const LID_OPEN_RESTORE_RETRY_MS: u32 = 1000;
+
+/// Serializes control-client creation: startup prewarm and a simultaneous source switch
+/// must never open two scrcpy sessions on the same local port.
+static CONNECT_SERIAL: Mutex<()> = Mutex::new(());
 
 pub struct TakeoverSession {
     scrcpy_dir: PathBuf,
@@ -97,7 +110,7 @@ impl TakeoverSession {
         if let Ok(mut g) = GLOBAL_DEV.lock() {
             *g = Some(Arc::clone(&dev));
         }
-        let (tv_hint, fallback_side, edge_on, block_fs, res_pc, res_tv, keymap) = cfg
+        let (tv_hint, fallback_side, edge_on, block_fs, res_pc, res_tv, keymap, hot_click, hot_size, hot_mode, tv_corner_size, tv_corner_input, tv_corner_debounce) = cfg
             .lock()
             .map(|c| {
                 (
@@ -108,10 +121,30 @@ impl TakeoverSession {
                     c.edge_resistance_pc,
                     c.edge_resistance_tv,
                     c.keymap.clone(),
+                    c.hot_corner_click,
+                    c.hot_corner_size,
+                    c.hot_corner_mode,
+                    c.tv_corner_size,
+                    c.tv_corner_input,
+                    c.tv_corner_debounce_ms,
                 )
             })
             .unwrap_or_else(|_| {
-                ("Mi Monitor".to_string(), EdgeSide::Left, true, false, 120, 180, KeyMap::default())
+                (
+                    "Mi Monitor".to_string(),
+                    EdgeSide::Left,
+                    true,
+                    false,
+                    120,
+                    180,
+                    KeyMap::default(),
+                    true,
+                    40,
+                    crate::config::HotCornerMode::Home,
+                    48,
+                    23,
+                    1500,
+                )
             });
         if let Ok(mut km) = ACTIVE_KEYMAP.lock() {
             *km = Some(keymap);
@@ -120,6 +153,105 @@ impl TakeoverSession {
         BLOCK_EDGE_ON_FULLSCREEN.store(block_fs, Ordering::Relaxed);
         EDGE_RES_PC.store(res_pc.clamp(0, 300), Ordering::Relaxed);
         EDGE_RES_TV.store(res_tv.clamp(0, 300), Ordering::Relaxed);
+        HOT_CORNER_ENABLED.store(hot_click, Ordering::Relaxed);
+        HOT_CORNER_SIZE.store(hot_size.clamp(0, 300) as u32, Ordering::Relaxed);
+        HOT_CORNER_MODE.store(if hot_mode == crate::config::HotCornerMode::Hdmi1 { 1 } else { 0 }, Ordering::Relaxed);
+        TV_CORNER_SIZE.store(tv_corner_size.clamp(0, 300), Ordering::Relaxed);
+        TV_CORNER_INPUT.store(tv_corner_input, Ordering::Relaxed);
+        TV_CORNER_DEBOUNCE.store(tv_corner_debounce.clamp(0, 10000), Ordering::Relaxed);
+        // Hot corner + global source hotkeys must work even before the first TV session.
+        install_keyboard_hook();
+        install_mouse_hook();
+
+        // Startup self-check: log the exact bundled adb.exe path and whether it can run at all.
+        // Every adb.exe-dependent feature (TV edge jar, TV corner jar, forward fallback) silently
+        // degrades when this returns a non-zero rc, so it must be visible in mikvm.log.
+        {
+            let adb_p = adb_path.clone();
+            let dev_probe = Arc::clone(&dev);
+            let addr = cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default();
+            std::thread::spawn(move || {
+                let (rc, out, err) = dev_probe.run_adb(&["version"], 4000);
+                diag_log!(
+                    "ADB",
+                    "selfcheck adb={} exists={} rc={} out='{}' err='{}'",
+                    adb_p.display(),
+                    adb_p.exists(),
+                    rc,
+                    out.trim().replace('\n', " | "),
+                    err.trim().replace('\n', " | ")
+                );
+                // adb.exe `shell` is the code path every device-side jar (MiTVDaemon / MiTVEdge /
+                // MiTVCorner) depends on; if it fails while `version` works the whole overlay
+                // feature silently dies, so probe it separately.
+                let (rc2, out2, err2) =
+                    dev_probe.run_adb(&["-s", &addr, "shell", "echo mikvm-probe"], 5000);
+                diag_log!(
+                    "ADB",
+                    "selfcheck adb.exe shell rc={} out='{}' err='{}'",
+                    rc2,
+                    out2.trim().replace('\n', " | "),
+                    err2.trim().replace('\n', " | ")
+                );
+                // Device-side jar launches (MiTVDaemon / MiTVEdge / MiTVCorner) use a piped stdin
+                // plus a line read from stdout; probe that exact shape so a failure there is
+                // attributable instead of mysterious.
+                {
+                    use std::io::BufRead;
+                    use std::os::windows::process::CommandExt;
+                    use std::process::{Command, Stdio};
+                    use std::time::{Duration, Instant};
+                    const CREATE_NO_WINDOW2: u32 = 0x08000000;
+                    let t0 = Instant::now();
+                    let spawned = Command::new(&adb_p)
+                        .args(["-s", &addr, "shell", "echo piped-probe"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .creation_flags(CREATE_NO_WINDOW2)
+                        .spawn();
+                    match spawned {
+                        Ok(mut ch) => {
+                            let mut line = String::new();
+                            let mut first = String::new();
+                            if let Some(out) = ch.stdout.take() {
+                                let mut rd = std::io::BufReader::new(out);
+                                let _ = rd.read_line(&mut line);
+                            }
+                            let mut err_txt = String::new();
+                            if let Some(mut e) = ch.stderr.take() {
+                                let mut buf = Vec::new();
+                                let _ = std::io::Read::read_to_end(&mut e, &mut buf);
+                                err_txt = String::from_utf8_lossy(&buf).trim().to_string();
+                            }
+                            let deadline = Instant::now() + Duration::from_millis(2500);
+                            let code = loop {
+                                match ch.try_wait() {
+                                    Ok(Some(st)) => break st.code(),
+                                    _ => {
+                                        if Instant::now() >= deadline {
+                                            break None;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(20));
+                                    }
+                                }
+                            };
+                            let _ = ch.kill();
+                            first.push_str(line.trim());
+                            diag_log!(
+                                "ADB",
+                                "selfcheck piped-stdin rc={:?} first='{}' err='{}' elapsed={:?}",
+                                code,
+                                first,
+                                err_txt,
+                                t0.elapsed()
+                            );
+                        }
+                        Err(e) => diag_log!("ADB", "selfcheck piped-stdin spawn failed: {}", e),
+                    }
+                }
+            });
+        }
 
         let edge_hwnd = create_edge_trigger_window();
         let topo = query_display_topology(&tv_hint, true, fallback_side);
@@ -176,7 +308,7 @@ impl TakeoverSession {
     }
 
     pub fn sync_config(&mut self) {
-        let (edge_on, block_fs, res_pc, res_tv, keymap) = self
+        let (edge_on, block_fs, res_pc, res_tv, keymap, hot_click, hot_size, hot_mode, tv_corner_size, tv_corner_input, tv_corner_debounce) = self
             .cfg
             .lock()
             .map(|c| {
@@ -186,9 +318,29 @@ impl TakeoverSession {
                     c.edge_resistance_pc,
                     c.edge_resistance_tv,
                     c.keymap.clone(),
+                    c.hot_corner_click,
+                    c.hot_corner_size,
+                    c.hot_corner_mode,
+                    c.tv_corner_size,
+                    c.tv_corner_input,
+                    c.tv_corner_debounce_ms,
                 )
             })
-            .unwrap_or_else(|_| (true, false, 120, 180, KeyMap::default()));
+            .unwrap_or_else(|_| {
+                (
+                    true,
+                    false,
+                    120,
+                    180,
+                    KeyMap::default(),
+                    true,
+                    40,
+                    crate::config::HotCornerMode::Home,
+                    48,
+                    23,
+                    1500,
+                )
+            });
         if let Ok(mut km) = ACTIVE_KEYMAP.lock() {
             *km = Some(keymap);
         }
@@ -196,6 +348,12 @@ impl TakeoverSession {
         BLOCK_EDGE_ON_FULLSCREEN.store(block_fs, Ordering::Relaxed);
         EDGE_RES_PC.store(res_pc.clamp(0, 300), Ordering::Relaxed);
         EDGE_RES_TV.store(res_tv.clamp(0, 300), Ordering::Relaxed);
+        HOT_CORNER_ENABLED.store(hot_click, Ordering::Relaxed);
+        HOT_CORNER_SIZE.store(hot_size.clamp(0, 300) as u32, Ordering::Relaxed);
+        HOT_CORNER_MODE.store(if hot_mode == crate::config::HotCornerMode::Hdmi1 { 1 } else { 0 }, Ordering::Relaxed);
+        TV_CORNER_SIZE.store(tv_corner_size.clamp(0, 300), Ordering::Relaxed);
+        TV_CORNER_INPUT.store(tv_corner_input, Ordering::Relaxed);
+        TV_CORNER_DEBOUNCE.store(tv_corner_debounce.clamp(0, 10000), Ordering::Relaxed);
         if self.mode().is_session_active() {
             self.refresh_topology_and_reconcile();
         }
@@ -260,6 +418,38 @@ impl TakeoverSession {
             params.host_hwnd,
             &params.client,
             false,
+            true,
+        )
+    }
+
+    /// Warm the control channel at startup without changing Windows mode/display state.
+    /// The UHID mouse is registered while the TV is still on HDMI, so a later switch to
+    /// the TV system only needs to send HOME — the cursor is already present.
+    pub fn run_prewarm_control_blocking(params: StartControlParams) -> Result<(), String> {
+        let already_running = params
+            .client
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.is_alive()))
+            .unwrap_or(false);
+        if already_running {
+            return Ok(());
+        }
+        let server_path = params.scrcpy_dir.join("scrcpy-server");
+        let addr = params
+            .cfg
+            .lock()
+            .map(|c| c.tv_address.clone())
+            .unwrap_or_default();
+        connect_and_install_client(
+            &params.dev,
+            &params.adb_path,
+            server_path,
+            addr,
+            params.host_hwnd,
+            &params.client,
+            false,
+            false,
         )
     }
 
@@ -298,6 +488,15 @@ impl TakeoverSession {
             }
         } else {
             self.enter_mode(TakeoverMode::TvLocked);
+            // Park the TV's virtual pointer in the bottom-right corner. The PC hot corner
+            // that triggered this switch lives at the top-left, so a TV pointer left there
+            // would let the next forwarded click hit MiTVCorner's "back to PC" hotspot and
+            // bounce the TV straight back to HDMI1 (the switch never appears to stick).
+            if let Ok(g) = self.client.lock() {
+                if let Some(ref c) = *g {
+                    c.send_mouse_move(3000, 2000);
+                }
+            }
         }
         self.start_edge_sensor_async();
         if prefer_standby {
@@ -431,6 +630,7 @@ impl TakeoverSession {
                             host,
                             &client_slot,
                             true,
+                            true,
                         )
                         .is_ok()
                         {
@@ -477,6 +677,7 @@ impl TakeoverSession {
                                     found.addr.clone(),
                                     host,
                                     &client_slot,
+                                    true,
                                     true,
                                 )
                                 .is_ok()
@@ -584,7 +785,15 @@ impl TakeoverSession {
             if gen_ref.load(Ordering::Acquire) != gen || !current_mode().is_session_active() {
                 return;
             }
-            if let Some(mut sensor) = TvEdgeSensor::start(&dev, &adb_path, &addr, &init_side) {
+            if let Some(mut sensor) = TvEdgeSensor::start(
+                &dev,
+                &adb_path,
+                &addr,
+                &init_side,
+                TV_CORNER_SIZE.load(Ordering::Relaxed),
+                TV_CORNER_INPUT.load(Ordering::Relaxed),
+                TV_CORNER_DEBOUNCE.load(Ordering::Relaxed),
+            ) {
                 if gen_ref.load(Ordering::Acquire) != gen || !current_mode().is_session_active() {
                     sensor.shutdown();
                     return;
@@ -843,8 +1052,9 @@ impl TakeoverSession {
                 self.release_fence();
                 self.hide_edge_trigger();
                 self.set_raw_input(false);
-                uninstall_mouse_hook();
-                uninstall_keyboard_hook();
+                // Keep hooks alive for the top-left hot corner and global HDMI source hotkeys.
+                install_mouse_hook();
+                install_keyboard_hook();
                 self.sync_tv_edge_sensor_side();
                 // Restore remembered PC cursor if it was parked hidden
                 if prev.is_tv_capturing() {
@@ -889,8 +1099,8 @@ impl TakeoverSession {
                     HELD_MODS.store(0, Ordering::Release);
                 }
                 self.set_raw_input(false);
-                uninstall_mouse_hook();
-                install_keyboard_hook(); // Keeps only ToggleFocus / ReturnDp active!
+                install_mouse_hook(); // Hot corner must work in standby too
+                install_keyboard_hook(); // Keeps ToggleFocus / ReturnDp / HDMI source hotkeys active!
                 // Restore remembered PC cursor position (for hotkey) or matched edge point (for edge exit)
                 let pt = self
                     .saved_pc_cursor
@@ -1069,6 +1279,21 @@ impl TakeoverSession {
         }
     }
 
+    /// Return to PC on an HDMI/DP source switch but deliberately keep the scrcpy control
+    /// client (and its registered UHID mouse) alive. This is what makes the next switch
+    /// to the TV system show the cursor immediately instead of rebuilding the channel.
+    pub fn release_to_pc_keep_control(&mut self) {
+        self.recovery_gen.fetch_add(1, Ordering::AcqRel);
+        self.recovering.store(false, Ordering::Release);
+        self.suspended_was_active = false;
+        self.cancel_deferred_display_restore_timer();
+        self.enter_mode(TakeoverMode::Idle);
+        reset_dead_client_guard();
+        self.stop_edge_sensor();
+        self.stop_dp_return_watcher();
+        // Keep GLOBAL_CLIENT / self.client intact — do NOT call teardown_transport_keep_display().
+    }
+
     pub fn stop(&mut self) {
         self.recovery_gen.fetch_add(1, Ordering::AcqRel);
         self.recovering.store(false, Ordering::Release);
@@ -1152,7 +1377,13 @@ fn connect_and_install_client(
     host_hwnd: usize,
     client_slot: &Arc<Mutex<Option<Arc<ScrcpyControlClient>>>>,
     prefer_standby: bool,
+    notify_ready: bool,
 ) -> Result<(), String> {
+    // Startup prewarm and a user switch can race; serialize the actual connect so only
+    // one scrcpy session / forward is created.
+    let _connect_guard = CONNECT_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let host_clip = host_hwnd;
     let host_exit = host_hwnd;
 
@@ -1179,13 +1410,15 @@ fn connect_and_install_client(
         *gg = Some(client);
     }
 
-    unsafe {
-        PostMessageW(
-            host_hwnd as HWND,
-            WM_CONTROL_READY,
-            if prefer_standby { 1 } else { 0 } as WPARAM,
-            0,
-        );
+    if notify_ready {
+        unsafe {
+            PostMessageW(
+                host_hwnd as HWND,
+                WM_CONTROL_READY,
+                if prefer_standby { 1 } else { 0 } as WPARAM,
+                0,
+            );
+        }
     }
     Ok(())
 }

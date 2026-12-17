@@ -10,6 +10,7 @@ mod ddc;
 mod display;
 mod flyout;
 mod gdi;
+mod hotcorner_hint;
 mod keymap;
 mod keymap_ui;
 mod lan_scan;
@@ -35,10 +36,13 @@ use crate::gdi::{create_tray_icon, GdipGuard};
 use crate::lan_scan::{apply_rediscovered_address, rediscover_xiaomi_tv};
 use crate::settings_ui::show_settings_window;
 use crate::takeover::{
-    current_mode, handle_raw_input, log_diag_snapshot_ui, TakeoverMode, TakeoverSession,
+    current_mode, handle_raw_input, hot_corner_hover_info, log_diag_snapshot_ui, TakeoverMode,
+    TakeoverSession,
     TIMER_DEFERRED_DISPLAY_RESTORE, WM_CONTROL_EXITED, WM_CONTROL_READY, WM_DIAG_SNAPSHOT,
-    WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED, WM_TRIGGER_RETURN_DP,
-    WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
+    WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED, WM_TRIGGER_HOT_CORNER,
+    WM_TRIGGER_RETURN_DP, WM_TRIGGER_SWITCH_HDMI1, WM_TRIGGER_SWITCH_HDMI2,
+    WM_TRIGGER_SWITCH_TV, WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT,
+    WM_TV_IP_UPDATED,
 };
 use std::cell::RefCell;
 use std::ptr;
@@ -75,11 +79,16 @@ const WM_STATUS_UPDATED: u32 = WM_APP + 2;
 const WM_SOURCE_OPTIMISTIC: u32 = WM_APP + 3;
 const WM_SHOW_BALLOON: u32 = WM_APP + 4;
 const TIMER_TRAY_RETRY: usize = 2;
+const TIMER_GLOBAL_POLL: usize = 3;
+const TIMER_PREWARM_RETRY: usize = 4;
+const GLOBAL_POLL_INTERVAL_MS: u32 = 40;
 const MAX_TRAY_RETRIES: u32 = 10;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static ACTIVATE_EXISTING_MSG: AtomicU32 = AtomicU32::new(0);
 static TRAY_RETRY_COUNT: AtomicU32 = AtomicU32::new(0);
+static PREWARM_BUSY: AtomicBool = AtomicBool::new(false);
+static PREWARM_DONE: AtomicBool = AtomicBool::new(false);
 
 const IDM_OPEN: usize = 1001;
 const IDM_TV: usize = 1002;
@@ -88,6 +97,10 @@ const IDM_TOGGLE_FOCUS: usize = 1004;
 const IDM_TOGGLE_CTRL: usize = 1005;
 const IDM_SETTINGS: usize = 1006;
 const IDM_EXIT: usize = 1007;
+/// Tray menu: liquid hot-corner styles 1..=5 (radio group) and label toggle.
+const IDM_HINT_STYLE_FIRST: usize = 1010;
+const IDM_HINT_STYLE_LAST: usize = 1014;
+const IDM_HINT_TEXT: usize = 1015;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STARTUP_AUTO_SCAN_DONE: AtomicBool = AtomicBool::new(false);
@@ -256,6 +269,11 @@ fn handle_return_pc_click() {
 
 fn handle_source_switch_inner(explicit_src: Option<SignalSource>) {
     if BUSY.swap(true, Ordering::AcqRel) {
+        diag_log!(
+            "SRC",
+            "ignored {:?}: previous switch still running",
+            explicit_src
+        );
         return;
     }
     if explicit_src == Some(SignalSource::TvSystem) {
@@ -276,7 +294,7 @@ fn handle_source_switch_inner(explicit_src: Option<SignalSource>) {
 
     if explicit_src != Some(SignalSource::TvSystem) {
         if let Ok(mut to) = takeover.lock() {
-            to.stop();
+            to.release_to_pc_keep_control();
         }
         update_tray_visual();
     }
@@ -313,32 +331,30 @@ fn handle_source_switch_inner(explicit_src: Option<SignalSource>) {
         let src = explicit_src.unwrap_or_else(|| dev.resolve_pc_source_or_query());
 
         if src == SignalSource::TvSystem {
+            // HOME must be sent first: it must still work when scrcpy-server is missing,
+            // AutoTakeoverOnTv is enabled, or the control channel fails.
+            let _ = dev.switch_to_tv_desktop();
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_SOURCE_OPTIMISTIC, src as WPARAM, 0);
+            }
             if auto_to {
                 let params = takeover.lock().ok().map(|to| to.start_control_params());
                 if let Some(p) = params {
                     if let Err(err_msg) = TakeoverSession::run_start_control_blocking(p) {
-                        diag_log!("ERR", "start control failed: {}", err_msg);
+                        diag_log!("ERR", "start control failed after HOME: {}", err_msg);
                         let msg = Box::into_raw(Box::new(err_msg)) as LPARAM;
                         unsafe {
                             PostMessageW(hwnd as HWND, WM_SHOW_BALLOON, 0, msg);
                         }
-                        BUSY.store(false, Ordering::Release);
-                        return;
+                    } else {
+                        PREWARM_DONE.store(true, Ordering::Release);
+                        unsafe {
+                            PostMessageW(hwnd as HWND, WM_SOURCE_OPTIMISTIC, src as WPARAM, 1);
+                        }
+                        if let Ok(to) = takeover.lock() {
+                            to.start_dp_return_watcher();
+                        }
                     }
-                }
-            }
-            let _ = dev.switch_to_tv_desktop();
-            unsafe {
-                PostMessageW(
-                    hwnd as HWND,
-                    WM_SOURCE_OPTIMISTIC,
-                    src as WPARAM,
-                    if auto_to { 1 } else { 0 },
-                );
-            }
-            if auto_to {
-                if let Ok(to) = takeover.lock() {
-                    to.start_dp_return_watcher();
                 }
             }
         } else {
@@ -384,12 +400,53 @@ fn start_control_only() {
                     unsafe {
                         PostMessageW(hwnd as HWND, WM_SHOW_BALLOON, 0, msg);
                     }
+                } else {
+                    PREWARM_DONE.store(true, Ordering::Release);
                 }
             }
         } else {
             diag_log!("ERR", "control-only aborted: cannot connect to {}", addr);
         }
         BUSY.store(false, Ordering::Release);
+    });
+}
+
+/// Warm the scrcpy/UHID channel at startup so switching to the TV system shows the cursor
+/// immediately. Runs off the UI thread and never changes Windows display or takeover mode.
+fn prewarm_control() {
+    if PREWARM_DONE.load(Ordering::Acquire) || PREWARM_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some((hwnd, cfg, dev, takeover, addr)) = with_host(|h| {
+        let addr = h.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default();
+        (
+            h.hwnd as usize,
+            Arc::clone(&h.cfg),
+            Arc::clone(&h.dev),
+            Arc::clone(&h.takeover),
+            addr,
+        )
+    }) else {
+        PREWARM_BUSY.store(false, Ordering::Release);
+        return;
+    };
+
+    std::thread::spawn(move || {
+        if ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr) {
+            if let Some(p) = takeover.lock().ok().map(|to| to.start_control_params()) {
+                match TakeoverSession::run_prewarm_control_blocking(p) {
+                    Ok(()) => {
+                        PREWARM_DONE.store(true, Ordering::Release);
+                        diag_log!(
+                            "SCRCPY",
+                            "prewarm ready: UHID mouse registered while PC stays idle"
+                        );
+                    }
+                    Err(e) => diag_log!("SCRCPY", "prewarm failed: {}", e),
+                }
+            }
+        }
+        PREWARM_BUSY.store(false, Ordering::Release);
     });
 }
 
@@ -504,6 +561,7 @@ fn exit_app() {
             to.stop_for_exit();
         }
         dev.stop_daemon_now();
+        hotcorner_hint::destroy();
         unregister_lid_notification(lid_notify);
         unsafe {
             remove_tray_icon(hwnd);
@@ -544,6 +602,52 @@ unsafe fn show_right_click_menu(hwnd: HWND) {
         MF_STRING,
         IDM_TOGGLE_CTRL,
         to_wide(if running { "停止键鼠通道" } else { "仅开启直连键鼠控制" }).as_ptr(),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+    // Liquid hot-corner: pick any of the 5 pour-in styles + show/hide label.
+    let (cur_style, show_text) = with_host(|h| {
+        h.cfg
+            .lock()
+            .ok()
+            .map(|c| (c.hot_corner_hint_style.clamp(1, 5), c.hot_corner_hint_text))
+    })
+    .flatten()
+    .unwrap_or((5, true));
+    let style_menu = CreatePopupMenu();
+    let style_names = [
+        "1 融团流",
+        "2 水舌拖尾",
+        "3 波纹水洼",
+        "4 角落渗流",
+        "5 垂流水痕",
+    ];
+    for (i, name) in style_names.iter().enumerate() {
+        AppendMenuW(
+            style_menu,
+            MF_STRING,
+            IDM_HINT_STYLE_FIRST + i,
+            to_wide(name).as_ptr(),
+        );
+    }
+    CheckMenuRadioItem(
+        style_menu,
+        IDM_HINT_STYLE_FIRST as u32,
+        IDM_HINT_STYLE_LAST as u32,
+        (IDM_HINT_STYLE_FIRST + (cur_style - 1) as usize) as u32,
+        MF_BYCOMMAND,
+    );
+    AppendMenuW(
+        menu,
+        MF_POPUP,
+        style_menu as usize,
+        to_wide("左上角液态热角形态").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING | if show_text { MF_CHECKED } else { MF_UNCHECKED },
+        IDM_HINT_TEXT,
+        to_wide("热角显示提示文字").as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, to_wide("ADB 与多屏设置...").as_ptr());
@@ -602,6 +706,52 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_TIMER => {
+            if wp == TIMER_GLOBAL_POLL {
+                // Hot corner / every remote hotkey watchdog (hook-independent).
+                crate::takeover::poll_global_triggers();
+
+                // Transparent hover bubble: PC-visible modes only, never over a fullscreen game.
+                let mode = current_mode();
+                let (label, hint_style, show_text) = with_host(|h| {
+                    h.cfg.lock().ok().map(|c| {
+                        let l = match c.hot_corner_mode {
+                            crate::config::HotCornerMode::Home => "回电视\n点击切换",
+                            crate::config::HotCornerMode::Hdmi1 => "HDMI1\n点击切换",
+                        };
+                        (l, c.hot_corner_hint_style, c.hot_corner_hint_text)
+                    })
+                })
+                .flatten()
+                .unwrap_or(("回电视\n点击切换", 5, true));
+                let shown_label = if show_text { label } else { "" };
+                if matches!(mode, TakeoverMode::Idle | TakeoverMode::TvStandby) {
+                    if let Some((left, top, size, pt, blocked)) = hot_corner_hover_info() {
+                        hotcorner_hint::update(
+                            pt.x,
+                            pt.y,
+                            left,
+                            top,
+                            size,
+                            shown_label,
+                            hint_style,
+                            !blocked,
+                        );
+                    } else {
+                        hotcorner_hint::update(0, 0, 0, 0, 0, "", hint_style, false);
+                    }
+                } else {
+                    hotcorner_hint::update(0, 0, 0, 0, 0, "", hint_style, false);
+                }
+                return 0;
+            }
+            if wp == TIMER_PREWARM_RETRY {
+                if PREWARM_DONE.load(Ordering::Acquire) {
+                    KillTimer(hwnd, TIMER_PREWARM_RETRY);
+                } else if current_mode() == TakeoverMode::Idle {
+                    prewarm_control();
+                }
+                return 0;
+            }
             if wp == TIMER_DEFERRED_DISPLAY_RESTORE {
                 let to_opt = with_host(|h| Arc::clone(&h.takeover));
                 if let Some(to) = to_opt {
@@ -726,6 +876,31 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
                 IDM_SETTINGS => open_settings(),
                 IDM_EXIT => exit_app(),
+                id if (IDM_HINT_STYLE_FIRST..=IDM_HINT_STYLE_LAST).contains(&id) => {
+                    let style = (id - IDM_HINT_STYLE_FIRST + 1) as i32;
+                    if let Some(cfg) = with_host(|h| Arc::clone(&h.cfg)) {
+                        if let Ok(mut c) = cfg.lock() {
+                            c.hot_corner_hint_style = style;
+                            c.save();
+                            diag_log!("HINT", "hot corner liquid style -> {}", style);
+                        }
+                    }
+                    update_tray_visual();
+                }
+                IDM_HINT_TEXT => {
+                    if let Some(cfg) = with_host(|h| Arc::clone(&h.cfg)) {
+                        if let Ok(mut c) = cfg.lock() {
+                            c.hot_corner_hint_text = !c.hot_corner_hint_text;
+                            c.save();
+                            diag_log!(
+                                "HINT",
+                                "hot corner hint text -> {}",
+                                c.hot_corner_hint_text
+                            );
+                        }
+                    }
+                    update_tray_visual();
+                }
                 _ => {}
             }
             0
@@ -742,6 +917,38 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
             }
             update_tray_visual();
+            0
+        }
+        WM_TRIGGER_SWITCH_HDMI1 => {
+            handle_source_click(SignalSource::Hdmi1);
+            0
+        }
+        WM_TRIGGER_SWITCH_HDMI2 => {
+            handle_source_click(SignalSource::Hdmi2);
+            0
+        }
+        WM_TRIGGER_SWITCH_TV => {
+            diag_log!("KEY", "global hotkey SwitchToTv received");
+            handle_source_click(SignalSource::TvSystem);
+            0
+        }
+        WM_TRIGGER_HOT_CORNER => {
+            diag_log!("HOT", "top-left hot corner click received");
+            let mode = with_host(|h| {
+                h.cfg
+                    .lock()
+                    .map(|c| c.hot_corner_mode)
+                    .unwrap_or(crate::config::HotCornerMode::Home)
+            })
+            .unwrap_or(crate::config::HotCornerMode::Home);
+            match mode {
+                crate::config::HotCornerMode::Home => {
+                    handle_source_click(SignalSource::TvSystem)
+                }
+                crate::config::HotCornerMode::Hdmi1 => {
+                    handle_source_click(SignalSource::Hdmi1)
+                }
+            }
             0
         }
         WM_EDGE_ENTER_TV => {
@@ -794,6 +1001,8 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     g.on_control_exited_ui();
                 }
             }
+            PREWARM_DONE.store(false, Ordering::Release);
+            prewarm_control();
             update_tray_visual();
             0
         }
@@ -887,6 +1096,10 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 }
 
 fn main() {
+    if let Ok(dir) = std::env::var("MIKVM_HINT_EXPORT") {
+        hotcorner_hint::export_previews(&dir);
+        return;
+    }
     unsafe {
         let act_msg = RegisterWindowMessageW(to_wide("MiKVM_ActivateExisting").as_ptr());
         ACTIVATE_EXISTING_MSG.store(act_msg, Ordering::Relaxed);
@@ -994,6 +1207,8 @@ fn main() {
     let lid_notify = register_lid_notification(host_hwnd);
     with_host(|h| h.lid_notify = lid_notify);
 
+    let _hint_hwnd = hotcorner_hint::create();
+
     let cfg_for_flyout = Arc::clone(&cfg);
     let dev_for_flyout = Arc::clone(&dev);
     let takeover_for_flyout = Arc::clone(&takeover);
@@ -1038,6 +1253,16 @@ fn main() {
             TRAY_RETRY_COUNT.store(0, Ordering::Relaxed);
             SetTimer(host_hwnd, TIMER_TRAY_RETRY, 1500, None);
         }
+
+        // 40 ms watchdog: keeps the top-left hot corner and the global source hotkeys
+        // alive even when Windows silently drops the WH_KEYBOARD_LL / WH_MOUSE_LL hooks.
+        SetTimer(host_hwnd, TIMER_GLOBAL_POLL, GLOBAL_POLL_INTERVAL_MS, None);
+        diag_log!("KEY", "global poll timer started ({} ms)", GLOBAL_POLL_INTERVAL_MS);
+
+        // Register the TV-side UHID mouse at startup, while the TV is still on HDMI.
+        // A later switch to the TV system then only sends HOME and the cursor is already there.
+        prewarm_control();
+        SetTimer(host_hwnd, TIMER_PREWARM_RETRY, 3000, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {

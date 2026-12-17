@@ -171,6 +171,12 @@ fn host_query_at(addr: SocketAddr, req: &str, timeout_ms: u64) -> Result<String,
     read_length_prefixed(&mut stream)
 }
 
+fn host_command_at(addr: SocketAddr, req: &str, timeout_ms: u64) -> Result<(), AdbProtoErr> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+    let mut stream = connect_to(addr, deadline)?;
+    send_request(&mut stream, req, deadline)
+}
+
 fn shell_v2_at(
     addr: SocketAddr,
     serial: &str,
@@ -208,12 +214,57 @@ pub fn disconnect(target_addr: &str, timeout_ms: u64) -> Result<String, AdbProto
     )
 }
 
+pub fn forward(
+    serial: &str,
+    local: &str,
+    remote: &str,
+    timeout_ms: u64,
+) -> Result<(), AdbProtoErr> {
+    host_command_at(
+        default_addr(),
+        &format!("host-serial:{}:forward:{};{}", serial, local, remote),
+        timeout_ms,
+    )
+}
+
+pub fn kill_forward(serial: &str, local: &str, timeout_ms: u64) -> Result<(), AdbProtoErr> {
+    host_command_at(
+        default_addr(),
+        &format!("host-serial:{}:killforward:{}", serial, local),
+        timeout_ms,
+    )
+}
+
 pub fn shell_v2(
     serial: &str,
     cmd: &str,
     timeout_ms: u64,
 ) -> Result<(i32, String, String), AdbProtoErr> {
     shell_v2_at(default_addr(), serial, cmd, timeout_ms)
+}
+
+/// Opens a long-lived raw `shell:<cmd>` stream through the local ADB server.
+///
+/// Unlike [`shell_v2`], the returned stream stays open for as long as the caller keeps
+/// it: the device-side process (e.g. `app_process com.genymobile.scrcpy.Server`) lives
+/// exactly as long as this socket. Closing it terminates the remote process.
+///
+/// This avoids spawning `adb.exe` for long-running device processes, which is both
+/// faster (one loopback handshake, no child process) and far more reliable inside a
+/// GUI app: no console handles, no CRT startup, no `AdminDebug` stderr plumbing.
+pub fn open_shell_stream(
+    serial: &str,
+    cmd: &str,
+    timeout_ms: u64,
+) -> Result<TcpStream, AdbProtoErr> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
+    let mut stream = connect_to(default_addr(), deadline)?;
+    send_request(&mut stream, &format!("host:transport:{}", serial), deadline)?;
+    send_request(&mut stream, &format!("shell:{}", cmd), deadline)?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+    Ok(stream)
 }
 
 #[cfg(test)]
