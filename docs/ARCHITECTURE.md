@@ -21,9 +21,9 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | `src/display.rs` | `QueryDisplayConfig` 多屏拓扑与实际重叠接缝区间（`seam_span`）检测、小米/红米 EDID（`0xA961`）识别、合盖与系统休眠/唤醒事件（`WM_POWERBROADCAST`）、多屏防幽灵弹窗定位、可选临时切「仅电脑屏幕」与合盖延迟开盖自动还原 | 平台层（Windows） |
 | `src/clipboard.rs` | Win32 `CF_UNICODETEXT` 读写与密码管理器隐私剪贴板格式过滤（`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`） | 平台层（Windows） |
 | `src/keymap.rs` | 12 个可映射动作模型（含 `ToggleFocus` 焦点切换）、`KeyChord` 解析与格式化、预设 1/2、冲突与防误录校验 | **跨平台**（键码表抽象即可移植） |
-| `src/takeover/` | 模块化 4 态多屏 KVM 子系统：`mod.rs`（状态机总控、无锁 `StartControlParams` 连接、合盖开盖防抖还原扩展屏与休眠/断网/换 IP 自愈）、`state.rs`（共享原子态与修饰键/吞键位图）、`hooks.rs`（`WH_KEYBOARD_LL`/`WH_MOUSE_LL` 含死通道放行守卫、`WM_INPUT`、粘滞键抑制）、`edge.rs`（电脑阻力墙含幽灵屏防重叠保护 + `MiTVEdge` + `3.0x` 预激发对齐）、`dp_watcher.rs`（常驻 shell DP 监听） | 平台层（Windows） |
+| `src/takeover/` | 模块化 4 态多屏 KVM 子系统：`mod.rs`（状态机总控、无锁 `StartControlParams` 连接、合盖开盖防抖还原扩展屏与休眠/断网/换 IP 自愈）、`state.rs`（共享原子态与修饰键/吞键位图）、`hooks.rs`（`WH_KEYBOARD_LL`/`WH_MOUSE_LL` 含死通道放行守卫、`WM_INPUT`、粘滞键抑制）、`edge.rs`（电脑阻力墙含幽灵屏防重叠保护 + `MiTVEdge` + `3.0x` 预激发对齐）、`dp_watcher.rs`（通过常驻 shell 监听 DP / HDMI 切换） | 平台层（Windows） |
 | `src/gdi.rs` / `src/flyout.rs` | 双缓冲 GDI+ Win11 圆角浮窗（自动跟随系统浅色/深色主题与任务栏配色）、矢量图标绘制、35ms 实时节流滑块、红点点击重连 | 平台层（Windows） |
-| `src/settings_ui.rs` / `src/keymap_ui.rs` | 原生 Win32 ComCtl32 v6 多屏设置窗口（含深色标题栏、版本号、手动检查更新、诊断日志动态开关与「打开日志」按钮）与快捷键录制窗口，均支持 `WM_DPICHANGED` 动态缩放重排 | 平台层（Windows） |
+| `src/settings_ui.rs` / `src/keymap_ui.rs` | 原生 Win32 ComCtl32 v6 多屏设置窗口（含电脑回切信号源、深色标题栏、版本号、手动检查更新、诊断日志动态开关与「打开日志」按钮）与快捷键录制窗口，均支持 `WM_DPICHANGED` 动态缩放重排 | 平台层（Windows） |
 | `src/main.rs` | 单实例互斥锁与二次启动唤起、系统托盘消息循环（`TaskbarCreated` 图标自愈 / `WM_INPUT` / `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST` / `WM_SETTINGCHANGE`）与各子系统调度中枢 | 平台层（Windows） |
 | `assets/MiTVDaemon.java` | 电视端 3 KB 极轻常驻桥接进程，消除 `app_process` ART 虚拟机反复冷启动开销 | Android / MT9655 电视端 |
 | `assets/MiTVEdge.java` | 电视端 8.5 KB 完全自包含免 Root 3px 透明边沿悬浮传感器（内置 `SafeContentResolver` / `ShellContext`，零 `scrcpy-server` 类依赖），实现电视 → 电脑双向滑边与精确 `y` 坐标回传 | Android TV（免 Root） |
@@ -74,7 +74,7 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
 - **零焦点/输入法闪烁**：不再创建任何抢焦点的 Windows 捕获窗，电脑端中文输入法（小狼毫 / 微软拼音）完全不受打扰，也省去 `scrcpy.exe` + SDL3 + FFmpeg 约 30 MB 内存开销。
 - **4 态拓扑自适应**：
   - `Idle`：显示器在电脑 DP/HDMI，未建立电视控制通道，全部钩子与原始输入已卸载。
-  - `TvLocked`：单屏模式（如笔记本合盖或「仅第二屏幕」），无可见电脑屏幕，键鼠严格锁定于电视端直至切回 DP 或开盖。
+  - `TvLocked` 用于没有可见电脑屏幕的场景（如笔记本合盖或「仅第二屏幕」），由电视独占键鼠。切回 DP / HDMI 会结束控制，开盖后若出现可见电脑屏幕则转入 `TvFocused`。
   - `TvFocused`：多屏模式且当前键鼠焦点在电视；安装 `WH_KEYBOARD_LL` + `WH_MOUSE_LL` + `WM_INPUT` 原始鼠标增量（通过 `HELD_MODS` 独立追踪修饰键并临时禁用 5 连 Shift 粘滞键弹窗），同时将 Windows 光标隐身停泊至不可见区。
   - `TvStandby`：多屏模式且焦点切回电脑（显示器画面仍保持在电视系统）；卸载鼠标钩子与原始输入，仅保留 `ReturnDp` 与 `ToggleFocus` 两个待命全局热键，并在电脑接缝边启用可调阻力的跨屏触发墙。
 - **PC ↔ TV 双向无缝跨屏与单帧高度对齐**：
@@ -83,9 +83,14 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
 - **对称位置记忆 & 按需剪贴板同步**：
   - 按 `ToggleFocus`（默认 `Ctrl+Alt+S`）在 PC 与电视间切换时，双方各自保留上次离开时的光标位置；进入电视前通过 `SendInput` 干净释放电脑端按住的组合修饰键，防止切屏卡键。
   - 每次切入电视按需将电脑新剪贴板推送至电视（跳过含密码管理器隐私标记的剪贴板），电视复制文本时通过 `DEV_TYPE_CLIPBOARD` 自动同步回电脑。
-- **常驻 shell `DP Watcher`**：单条长连 `adb shell` 循环检测 `ExternalSourceActivity`，免除高频拉起短命 `adb.exe` 进程，在电视界面切回 DP 时毫秒级自动释控并还原临时显示配置。
+- **电脑回切与外接输入监听**
+  - `Key.ReturnDp`（默认 `Ctrl+Alt+D`）与托盘「切回电脑」共用 `handle_return_pc_click()`，先结束键鼠控制，再由后台线程按 `PcSource` 选择接口。浮窗的 DP、HDMI 1、HDMI 2 按钮始终切换到所点的接口。
+  - 使用遥控器切回任一外接输入时，`dp_watcher.rs` 通过常驻 `adb shell` 检测到 `ExternalSourceActivity`，发送 `WM_DP_RETURNED`。主线程结束控制并刷新状态，无需再次切源。若之前临时切成了「仅电脑屏幕」，程序会恢复扩展布局，合盖时则推迟到开盖后恢复。
+- **首次刷新时自动发现设备**
+  - 启动后首次刷新状态时，若连接失败，`main.rs` 中的 `trigger_refresh()` 会尝试一次局域网扫描。无论首次连接是否成功，`STARTUP_AUTO_SCAN_DONE` 都会阻止后续普通刷新重复扫描。点击浮窗红点重连时，若连接失败仍可再次扫描。
+  - `REDISCOVER_IN_PROGRESS` 防止刷新和切源同时发起重复扫描。扫描沿用配置的 ADB 端口（默认 `5555`），找到经验证的小米或红米设备后更新并保存 `TvAddress`。
 - **休眠唤醒、Wi-Fi 瞬断与换 IP 自愈**：
-  - `PBT_APMSUSPEND` 挂起前自动释放钩子与长连管道，防止唤醒卡死；`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND` 唤醒后（3 秒防抖）清理僵尸 ADB 管道，待网卡恢复后静默探测电视信号源，若仍在电视系统则自动恢复会话至安全的 `TvStandby` 待命态（不抢占电脑焦点）。
+  - 收到 `PBT_APMSUSPEND` 时，程序释放钩子和长连接。唤醒后，程序对 `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND` 做 3 秒防抖，清理失效的 ADB 连接并探测信号源。若电视仍在系统桌面或应用中，有可见电脑屏幕时恢复到 `TvStandby`，保留电脑焦点。没有可见电脑屏幕时进入 `TvLocked`。
   - Wi-Fi 瞬断导致控制通道意外断开（`WM_CONTROL_EXITED`）时，立刻归还电脑键鼠控制权，后台按 `1s → 2s → 4s` 退避执行 `adb disconnect` + `connect` 强制重连；若原 IP 连续失败（如路由器重启 DHCP 重分 IP），自动按网段执行一次 `lan_scan::rediscover_xiaomi_tv`（仅采纳已验证的小米/红米机型），找回新 IP 后自动更新落盘 `config.ini`、托盘提示并静默重连（点击切源或手动重连红点遇到失联时同样自动找回）。
 - **全链路防卡死保护（零阻塞钩子 & 死通道兜底）**：
   - `ScrcpyControlClient` 通过有界无阻塞队列（自动合并连续鼠标位移）+ 独立写线程发送 TCP 报文，并设置 **`1.2s` 写超时**，避免 `adb forward` 环回口进入 TCP 零窗口死等拖死 Windows 低级钩子；写超时与读 EOF 统一经 `DisconnectNotifier` 精确触发一次 `WM_CONTROL_EXITED`，杜绝漏报。
@@ -121,6 +126,7 @@ AutoInternalOnTv=False
 DebugLog=True
 TvMonitorHint=Mi Monitor
 TvEdgeSide=Left
+PcSource=Auto
 DpInput=29
 Hdmi1Input=23
 Hdmi2Input=24
@@ -141,7 +147,23 @@ Key.Power=Ctrl+Alt+P
 
 - `EdgeResistancePc` / `EdgeResistanceTv` 范围 `0~300`（`0` 表示一碰即过，越大越防误触，带 `260ms` 停顿清零）。
 - 除 `Key.ReturnDp`（防止用户无快捷键退出控制）外，其余 `Key.*` 均可留空以禁用；鼠标滚轮默认永久映射为电视上下/左右方向键。
-- 非 G Pro 27U 机型可通过 `adb shell settings get global mitv.tvplayer.hdmi.last.source` 查出对应端口编号并修改 `DpInput / Hdmi1Input / Hdmi2Input`。
+
+### 3.1 电脑回切信号源
+
+在「ADB 设置...」中保存「电脑回切信号源」会写入 `PcSource`。旧版配置缺少该项时默认使用 `Auto`。
+
+| `PcSource` | 「切回电脑」的目标 | G Pro 27U 默认接口编号 |
+| :--- | :--- | :--- |
+| `Auto` | 最近使用的外接输入，无法识别时回到 DP | 按下方对应接口映射 |
+| `Dp` | 固定为 DP | `DpInput=29` |
+| `Hdmi1` | 固定为 HDMI 1 | `Hdmi1Input=23` |
+| `Hdmi2` | 固定为 HDMI 2 | `Hdmi2Input=24` |
+
+`Auto` 优先使用 `DeviceController` 在本次运行中记住的外接输入。状态查询识别出接口或切换外接输入的命令成功时，程序会更新这条记录。
+
+如果还没有记录，托盘菜单会先显示 DP。此时执行回切，后台线程会通过 `resolve_pc_source_or_query()` 查询电视的 `mitv.tvplayer.hdmi.last.source`。若读取失败或编号无法匹配，则默认使用 DP。
+
+电视记录的上一个输入也可能来自游戏机等设备。若电脑固定接在 HDMI 2，设为 `PcSource=Hdmi2` 即可。仅当其他机型的接口编号不同，才需逐个切到对应输入，用 `adb shell settings get global mitv.tvplayer.hdmi.last.source` 查出编号并修改相应的 `*Input` 项。
 
 ---
 
@@ -157,7 +179,7 @@ Key.Power=Ctrl+Alt+P
 
 ## 5. 发布检查清单
 
-1. 本地 `cargo test`（当前 48 项单测）全部通过，`cargo build --release` 保证 **0 error、0 warning**，并通过 `objdump -p` 确认仅依赖 Windows 系统内置 DLL。
+1. 在 Windows 上运行 `cargo test`，确认全部通过（v2.3.3 共 49 项）。运行 `cargo build --release`，确认无错误和警告，并通过 `objdump -p` 检查仅依赖 Windows 系统内置 DLL。CI 还会验证生成的可执行文件已嵌入 ComCtl32 v6 和 PerMonitorV2 清单。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
 4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.0.apk` 与 `SHA256SUMS.txt`。

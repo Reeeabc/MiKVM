@@ -67,7 +67,7 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # CI tests (48 unit tests), tag-driven Release Notes, 4-asset GitHub Release publisher
+│   └── workflows/release.yml      # Windows tests (49 in v2.3.3), manifest check, tag-driven Release Notes and 4 assets
 └── src/
     ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
     ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + panic hook
@@ -85,12 +85,12 @@ MiKVM/
     │   ├── state.rs               # Shared lock-free atomics, TakeoverMode, HELD_MODS, SWALLOWED_VKS bitset
     │   ├── hooks.rs               # WH_KEYBOARD_LL, WH_MOUSE_LL (with dead-channel bailout), WM_INPUT, SendInput flush, StickyKeysGuard
     │   ├── edge.rs                # PC elastic edge trigger (with ghost overlap guard), TvEdgeSensor (MiTVEdge), 3.0x primed alignment
-    │   └── dp_watcher.rs          # Persistent-shell adb DP return watcher
+    │   └── dp_watcher.rs          # Persistent adb shell watcher for DP / HDMI input changes
     ├── keymap.rs                  # KeyChord, KeyAction (12 actions incl. ToggleFocus), parser/formatter, presets 1/2
     ├── keymap_ui.rs               # Native Win32 click-to-record shortcut editor (multi-monitor & WM_DPICHANGED aware)
     ├── flyout.rs                  # Double-buffered GDI+ Win11 rounded flyout (Light/Dark theme auto-sync, MIN_BACKLIGHT=1 floor)
     ├── gdi.rs                     # GDI+ lifecycle guard, ThemePalette, custom vector icons, DWM dark titlebar, WM_DPICHANGED relayout helper
-    └── settings_ui.rs             # Native Win32 ADB, edge resistance, log toggle/viewer, version/update check & WM_DPICHANGED dialog
+    └── settings_ui.rs             # Native Win32 ADB, PC return source, edge resistance, logs, updates & WM_DPICHANGED dialog
 ```
 
 ---
@@ -133,13 +133,16 @@ MiKVM/
    - Redmi G Pro 27U keeps DP HPD continuously active even when switched to Android TV. Use `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` + Xiaomi EDID `0xA961` / `"Mi Monitor"` matching to separate `visible_pc_monitors` from `tv_ghost_monitor`, deduplicating Clone/Duplicate mode by `source_key`.
    - `DisplayTopology::seam_span` computes the actual shared overlap interval between the TV ghost screen and all adjacent PC monitors on that seam (handling staggered dual-screen, top/bottom, and 3-screen layouts); both `compute_pc_entry_ratio_10k` and `DisplayTopology::point_on_pc_edge` map strictly against `seam_span`.
    - `persist_detected_edge_side()` auto-saves Extend-mode `TvEdgeSide` to `config.ini` whenever it changes (at startup, on `WM_DISPLAYCHANGE`, and BEFORE `AutoInternalOnTv` collapses to single-screen).
-   - **Deferred lid-open Extend restore**: When `AutoInternalOnTv=True` and the user returns to DP while the laptop lid is closed, `SavedDisplayConfig::restore_or_defer(false)` preserves the Extend snapshot instead of discarding it, and `TakeoverSession` restores Extend via a debounced `TIMER_DEFERRED_DISPLAY_RESTORE` (650ms initial / 250ms post-`WM_DISPLAYCHANGE` / 1000ms fallback retry) after `LidChanged(true)`. Register `register_lid_notification()` only after `APP_HOST` is populated so closed-lid startup receives initial lid state.
+   - **Deferred lid-open Extend restore**: When `AutoInternalOnTv=True` and the user returns to DP or HDMI while the laptop lid is closed, `SavedDisplayConfig::restore_or_defer(false)` preserves the Extend snapshot instead of discarding it, and `TakeoverSession` restores Extend via a debounced `TIMER_DEFERRED_DISPLAY_RESTORE` (650ms initial / 250ms post-`WM_DISPLAYCHANGE` / 1000ms fallback retry) after `LidChanged(true)`. Register `register_lid_notification()` only after `APP_HOST` is populated so closed-lid startup receives initial lid state.
    - **Ghost trigger overlap guard**: `show_edge_trigger_window()` checks `rects_overlap()` and suppresses the invisible topmost ghost window (`LWA_ALPHA = 1`, non-click-through) if it ever intersects a visible PC monitor (prevents eating PC clicks during transient `SetDisplayConfig` races in `AutoInternalOnTv=True` mode).
    - Always position flyout / Settings / Keymap dialogs via `visible_work_area_for_cursor(...)` so UI never pops onto the invisible 27U primary ghost screen.
 
-8. **Persistent-Shell Fast DP Auto-Return Watcher, IP Auto-Rediscovery & `MiTVDaemon.jar` Lifecycle**
-   - `start_dp_return_watcher()` reuses a single persistent `adb shell` stream (falling back to one-shot `dev.shell` only if the pipe dies) to avoid spawning thousands of `adb.exe` processes during long multi-screen sessions.
-   - On `PBT_APMSUSPEND`, active TV hooks and sockets are torn down immediately so wake never freezes input; on `PBT_APMRESUMEAUTOMATIC`/`PBT_APMRESUMESUSPEND` (3s debounced) or unexpected `WM_CONTROL_EXITED` (Wi-Fi drop), bounded backoff recovery runs `DeviceController::reconnect_force()` (`adb disconnect` + `connect`) and, if all direct retries fail (e.g. router DHCP reassigned IP), falls back once to `lan_scan::rediscover_xiaomi_tv()` (strictly matching verified Xiaomi/Redmi devices), auto-updating `config.ini` and silently restoring into safe `TvStandby` (never stealing PC focus) or cleanly exiting via `WM_DP_RETURNED` if the TV already switched back to DP. Manual source clicks and explicit red-dot reconnect also invoke LAN rediscovery on failure.
+8. **PC Return Source, External Input Watcher, Device Rediscovery & `MiTVDaemon.jar` Lifecycle**
+   - `Key.ReturnDp` and the tray's return action both use `PcSource` (`Auto`, `Dp`, `Hdmi1`, `Hdmi2`). In `Auto`, the UI uses the last known external input or DP. If the cache is empty, the worker calls `resolve_pc_source_or_query()` to check the TV's last input before falling back to DP. Explicit flyout input buttons bypass this choice.
+   - `start_dp_return_watcher()` reuses a persistent `adb shell` stream to detect `ExternalSourceActivity` for any DP or HDMI input. It falls back to one-shot `dev.shell` calls if the pipe fails. `WM_DP_RETURNED` ends control and refreshes status without issuing another source switch.
+   - A failed first status refresh can trigger one automatic LAN scan per launch (`STARTUP_AUTO_SCAN_DONE`). `REDISCOVER_IN_PROGRESS` prevents overlapping scans from refresh and source-switch requests.
+   - On `PBT_APMSUSPEND`, release active TV hooks and sockets immediately. On resume (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`, debounced for 3 seconds) or unexpected `WM_CONTROL_EXITED`, active sessions retry `DeviceController::reconnect_force()` (`adb disconnect` + `connect`) with bounded backoff. If all retries fail, `lan_scan::rediscover_xiaomi_tv()` runs once, accepts only verified Xiaomi/Redmi devices and saves a changed address to `config.ini`. Manual source clicks and explicit red-dot reconnect also invoke LAN rediscovery on failure.
+   - A recovered TV session enters `TvStandby` when a PC screen is visible and `TvLocked` otherwise. If the TV is already on DP or HDMI, recovery exits via `WM_DP_RETURNED`.
    - `ActivityThread.systemMain()` spawns non-daemon binder threads inside `app_process`. Both `MiTVDaemon.java` and `MiTVEdge.java` MUST call `System.exit(0)` after `Q`/EOF!
    - `DeviceController` keeps `MiTVDaemon` warm ONLY while flyout is open or a TV session is active, and auto-shuts it down after 25s idle (`DAEMON_IDLE_SECS = 25`), plus explicit `stop_daemon_now()` on exit.
    - Keep `dxva2.dll` (`src/ddc.rs`), `iphlpapi.dll` (`src/lan_scan.rs`), and `winhttp.dll` (`src/update.rs`) dynamically loaded via `LoadLibraryW` + `GetProcAddress` so MinGW GNU and MSVC builds stay 100% warning-free with zero extra static link libraries. Note Redmi G Pro 27U MT9655 HyperOS firmware returns `ERROR_GEN_FAILURE` on DDC/CI, and hardware backlight control enforces `MIN_BACKLIGHT = 1` so the panel never blacks out at 0%.
