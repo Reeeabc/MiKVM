@@ -1,5 +1,6 @@
 use super::DeviceController;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const JARS: [&str; 4] = [
@@ -64,6 +65,13 @@ fn command_error(rc: i32, out: &str, err: &str) -> String {
     detail.trim().chars().take(240).collect()
 }
 
+fn staging_path(remote: &str) -> String {
+    // Recovery and manual connects can push the same server concurrently.
+    static NEXT_UPLOAD: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_UPLOAD.fetch_add(1, Ordering::Relaxed);
+    format!("{remote}.mikvm-{}-{id}.tmp", std::process::id())
+}
+
 impl DeviceController {
     // Only fixed application paths are used for remote names. Keep the previous
     // working file intact if sync disconnects halfway through a transfer.
@@ -71,7 +79,7 @@ impl DeviceController {
         &self, addr: &str, file: &Path, remote: &str, size: u64, deadline: Instant,
     ) -> Result<(), String> {
         let local = file.to_str().ok_or("无法读取本地文件路径")?;
-        let tmp = format!("{remote}.mikvm-{}.tmp", std::process::id());
+        let tmp = staging_path(remote);
         let install = format!(
             "chmod 644 {tmp} && ( [ \"$(wc -c < {tmp})\" -eq {size} ] || \
              {{ echo 'size mismatch'; exit 1; }} ) && mv -f {tmp} {remote} && echo OK"
@@ -162,6 +170,19 @@ fn remote_matches(out: &str, name: &str, size: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_uploads_to_the_same_target_have_private_staging_paths() {
+        let remote = "/data/local/tmp/scrcpy-server.jar";
+        let other = std::thread::spawn(move || staging_path(remote));
+        let first = staging_path(remote);
+        let second = other.join().unwrap();
+        assert_ne!(first, second);
+        for path in [first, second] {
+            assert!(path.starts_with(&format!("{remote}.mikvm-")));
+            assert!(path.ends_with(".tmp"));
+        }
+    }
 
     #[test]
     fn retries_only_transient_push_errors_with_a_deadline() {
