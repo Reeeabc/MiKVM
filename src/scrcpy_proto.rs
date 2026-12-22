@@ -345,22 +345,7 @@ impl ScrcpyControlClient {
         }
 
         // 1. Deploy scrcpy-server.jar only if missing or size differs
-        let local_size = std::fs::metadata(&server_jar_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let (_, size_out, _) = dev.shell(
-            &format!("stat -c %s {} 2>/dev/null || wc -c < {} 2>/dev/null", REMOTE_SERVER_PATH, REMOTE_SERVER_PATH),
-            2500,
-        );
-        let remote_size = size_out.trim().parse::<u64>().unwrap_or(0);
-        if remote_size != local_size || local_size == 0 {
-            if let Some(p_str) = server_jar_path.to_str() {
-                let (rc, _, err) = dev.run_adb(&["-s", &tv_addr, "push", p_str, REMOTE_SERVER_PATH], 8000);
-                if rc != 0 {
-                    return Err(format!("推送 scrcpy-server 失败: {}", err.trim()));
-                }
-            }
-        }
+        let local_size = dev.ensure_server_deployed(&tv_addr, &server_jar_path, REMOTE_SERVER_PATH)?;
 
         // 2. Pick a free ephemeral local TCP port and set up adb forward
         let local_port = TcpListener::bind("127.0.0.1:0")
@@ -401,7 +386,10 @@ impl ScrcpyControlClient {
                 .stderr(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
-                .map_err(|e| format!("无法启动 scrcpy-server: {}", e))?;
+                .map_err(|e| {
+                    let _ = dev.run_adb(&["-s", &tv_addr, "forward", "--remove", &local_spec], 1500);
+                    format!("无法启动 scrcpy-server: {}", e)
+                })?;
 
             // 4. Handshake: retry connecting until dummy byte 0x00 arrives from server
             let deadline = Instant::now() + Duration::from_millis(4500);
@@ -445,6 +433,7 @@ impl ScrcpyControlClient {
                     continue;
                 }
                 let _ = dev.run_adb(&["-s", &tv_addr, "forward", "--remove", &local_spec], 1500);
+                log_server_failure(dev);
                 return Err("scrcpy-server 异常退出，请确认电视 ADB 正常连接".to_string());
             }
             break;
@@ -452,6 +441,7 @@ impl ScrcpyControlClient {
 
         let (Some(mut stream), Some(child)) = (stream_opt, child_opt) else {
             let _ = dev.run_adb(&["-s", &tv_addr, "forward", "--remove", &local_spec], 1500);
+            log_server_failure(dev);
             return Err("连接 scrcpy-server 控制通道超时".to_string());
         };
 
@@ -646,6 +636,15 @@ impl ScrcpyControlClient {
                 }
             }
         });
+    }
+}
+
+fn log_server_failure(dev: &DeviceController) {
+    if crate::diag::is_enabled() {
+        let (_, out, _) = dev.shell("logcat -d -t 80 -s scrcpy:W AndroidRuntime:E", 1000);
+        for line in out.lines().rev().filter(|l| l.contains("scrcpy")).take(4) {
+            diag_log!("SCRCPY", "{}", line.chars().take(200).collect::<String>());
+        }
     }
 }
 

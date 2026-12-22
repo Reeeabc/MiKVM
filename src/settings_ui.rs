@@ -568,7 +568,10 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                             if let Ok(mut cfg) = st.cfg.lock() {
                                 if !addr.is_empty() && !addr.eq_ignore_ascii_case(&cfg.tv_address) {
                                     cfg.tv_address = addr;
-                                    st.dev.reset_jar_cache();
+                                    // A deployment worker may hold the daemon lock while reading
+                                    // the configuration. Never wait on it here on the UI thread.
+                                    let dev = Arc::clone(&st.dev);
+                                    std::thread::spawn(move || dev.reset_stale_connections());
                                 }
                                 cfg.auto_takeover_on_tv = auto_to;
                                 cfg.edge_switch = edge_sw;

@@ -1,3 +1,5 @@
+mod deploy;
+
 use crate::adb_proto::{self, AdbProtoErr};
 use crate::config::{AppConfig, DeviceStatus, PcSource, SignalSource};
 use std::io::{BufRead, BufReader, Write};
@@ -137,7 +139,8 @@ pub struct DeviceController {
     cfg: Arc<Mutex<AppConfig>>,
     shell: Mutex<Option<PersistentShell>>,
     daemon: Mutex<Option<DaemonProc>>,
-    jars_verified: Mutex<bool>,
+    jars_verified: Mutex<Option<String>>,
+    deploying_jars: Mutex<()>,
     keep_warm: AtomicBool,
     daemon_fail_logged: AtomicBool,
     cached_bl: AtomicI32,
@@ -186,7 +189,8 @@ impl DeviceController {
             cfg,
             shell: Mutex::new(None),
             daemon: Mutex::new(None),
-            jars_verified: Mutex::new(false),
+            jars_verified: Mutex::new(None),
+            deploying_jars: Mutex::new(()),
             keep_warm: AtomicBool::new(false),
             daemon_fail_logged: AtomicBool::new(false),
             cached_bl: AtomicI32::new(-1),
@@ -254,7 +258,7 @@ impl DeviceController {
 
     pub fn reset_jar_cache(&self) {
         if let Ok(mut g) = self.jars_verified.lock() {
-            *g = false;
+            *g = None;
         }
         self.daemon_fail_logged.store(false, Ordering::Relaxed);
         self.stop_daemon_now();
@@ -397,9 +401,12 @@ impl DeviceController {
     }
 
     pub fn shell(&self, cmd: &str, timeout_ms: u64) -> (i32, String, String) {
-        let addr = self.tv_address();
+        self.shell_at(&self.tv_address(), cmd, timeout_ms)
+    }
+
+    fn shell_at(&self, addr: &str, cmd: &str, timeout_ms: u64) -> (i32, String, String) {
         if !addr.is_empty() {
-            match adb_proto::shell_v2(&addr, cmd, timeout_ms) {
+            match adb_proto::shell_v2(addr, cmd, timeout_ms) {
                 Ok(res) => return res,
                 Err(AdbProtoErr::Fail(msg)) => {
                     let lower = msg.to_ascii_lowercase();
@@ -421,7 +428,7 @@ impl DeviceController {
                 }
             }
         }
-        self.run_adb(&["-s", &addr, "shell", cmd], timeout_ms)
+        self.run_adb(&["-s", addr, "shell", cmd], timeout_ms)
     }
 
     fn query_device_state(&self, addr: &str, timeout_ms: u64) -> String {
@@ -527,54 +534,6 @@ impl DeviceController {
     pub fn query_focus(&self) -> Option<Focus> {
         let (rc, out, _) = self.shell(FOCUS_PROBE, 2500);
         if rc == 0 { parse_focus(&out) } else { None }
-    }
-
-    pub fn ensure_jars_deployed(&self) {
-        if self.jars_verified.lock().map(|g| *g).unwrap_or(false) {
-            return;
-        }
-        let local_daemon_len = std::fs::metadata(self.assets_dir.join("MiTVDaemon.jar"))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let local_edge_len = std::fs::metadata(self.assets_dir.join("MiTVEdge.jar"))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let check_cmd = format!(
-            "test -f /data/local/tmp/MiTVDaemon.jar && test -f /data/local/tmp/MtkDirectTool.jar && test -f /data/local/tmp/VolDirectTool.jar && test -f /data/local/tmp/MiTVEdge.jar && [ \"$(wc -c < /data/local/tmp/MiTVDaemon.jar)\" -eq {} ] && [ \"$(wc -c < /data/local/tmp/MiTVEdge.jar)\" -eq {} ] && echo OK",
-            local_daemon_len, local_edge_len
-        );
-        let (_, out, _) = self.shell(&check_cmd, 2500);
-        if out.trim() == "OK" {
-            if let Ok(mut g) = self.jars_verified.lock() {
-                *g = true;
-            }
-            return;
-        }
-        let addr = self.tv_address();
-        for name in [
-            "MiTVDaemon.jar",
-            "MtkDirectTool.jar",
-            "VolDirectTool.jar",
-            "MiTVEdge.jar",
-        ] {
-            let p = self.assets_dir.join(name);
-            if p.exists() {
-                if let Some(s) = p.to_str() {
-                    let remote = format!("/data/local/tmp/{}", name);
-                    let (rc, _, err) = self.run_adb(&["-s", &addr, "push", s, &remote], 6000);
-                    if rc != 0 {
-                        diag_log!("ADB", "push {} failed rc={} err={}", name, rc, err.trim());
-                    }
-                }
-            }
-        }
-        let _ = self.shell(
-            "chmod 644 /data/local/tmp/MiTVDaemon.jar /data/local/tmp/MtkDirectTool.jar /data/local/tmp/VolDirectTool.jar /data/local/tmp/MiTVEdge.jar 2>/dev/null",
-            2500,
-        );
-        if let Ok(mut g) = self.jars_verified.lock() {
-            *g = true;
-        }
     }
 
     fn start_daemon_locked(&self, guard: &mut Option<DaemonProc>) -> bool {
