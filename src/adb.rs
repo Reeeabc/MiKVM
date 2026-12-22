@@ -349,6 +349,10 @@ impl DeviceController {
                     diag_log!("ADB", "5037 shell timed out ({}ms)", timeout_ms);
                     return (-1, String::new(), "timeout".to_string());
                 }
+                Err(AdbProtoErr::IncompleteShell(reason)) => {
+                    diag_log!("ADB", "5037 shell interrupted: {}", reason);
+                    return (-1, String::new(), reason);
+                }
                 Err(AdbProtoErr::ServerUnavailable) | Err(AdbProtoErr::Io(_)) => {
                     // ADB daemon not started yet or transient error -> fall back to adb.exe
                 }

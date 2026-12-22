@@ -25,6 +25,8 @@ pub enum AdbProtoErr {
     Timeout,
     /// Unexpected I/O or protocol framing error.
     Io(String),
+    /// The command may already have run. Replaying it through adb.exe is unsafe.
+    IncompleteShell(String),
 }
 
 fn default_addr() -> SocketAddr {
@@ -124,16 +126,10 @@ fn read_shell_v2_packets<R: Read>(
 ) -> Result<(i32, String, String), AdbProtoErr> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let mut exit_code: i32 = 0;
-
-    loop {
+    let exit_code = loop {
         before_read(stream)?;
         let mut hdr = [0u8; 5];
-        match stream.read_exact(&mut hdr) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(map_io_err(e)),
-        }
+        read_exact_or_err(stream, &mut hdr)?;
         let pkt_id = hdr[0];
         let pkt_len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
         if pkt_len > MAX_FRAME_BYTES {
@@ -147,14 +143,11 @@ fn read_shell_v2_packets<R: Read>(
         match pkt_id {
             ID_STDOUT => stdout.extend_from_slice(&payload),
             ID_STDERR => stderr.extend_from_slice(&payload),
-            ID_EXIT => {
-                if let Some(&code) = payload.first() {
-                    exit_code = code as i32;
-                }
-            }
+            ID_EXIT if payload.len() == 1 => break i32::from(payload[0]),
+            ID_EXIT => return Err(AdbProtoErr::Io("invalid shell,v2 exit packet".into())),
             _ => {}
         }
-    }
+    };
 
     Ok((
         exit_code,
@@ -180,8 +173,14 @@ fn shell_v2_at(
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
     let mut stream = connect_to(addr, deadline)?;
     send_request(&mut stream, &format!("host:transport:{}", serial), deadline)?;
-    send_request(&mut stream, &format!("shell,v2:{}", cmd), deadline)?;
-    read_shell_v2_packets(&mut stream, |s| apply_remaining_timeout(s, deadline))
+    // An explicit FAIL can mean shell v2 is unsupported. Lost ACK, truncated
+    // packets and EOF before EXIT leave the command outcome unknown.
+    send_request(&mut stream, &format!("shell,v2:{}", cmd), deadline)
+        .and_then(|()| read_shell_v2_packets(&mut stream, |s| apply_remaining_timeout(s, deadline)))
+        .map_err(|e| match e {
+            AdbProtoErr::Io(reason) => AdbProtoErr::IncompleteShell(reason),
+            other => other,
+        })
 }
 
 pub fn get_state(serial: &str, timeout_ms: u64) -> Result<String, AdbProtoErr> {
@@ -258,5 +257,40 @@ mod tests {
         assert_eq!(rc, 7);
         assert_eq!(out, "hi tv\n");
         assert_eq!(err, "warn\n");
+    }
+
+    #[test]
+    fn shell_v2_requires_a_complete_exit_packet() {
+        let mut wire = Vec::new();
+        push_v2_pkt(&mut wire, ID_STDOUT, b"partial output");
+        push_v2_pkt(&mut wire, ID_EXIT, &[0]);
+        for end in 0..wire.len() {
+            assert!(read_shell_v2_packets(&mut &wire[..end], |_| Ok(())).is_err(), "{end}");
+        }
+        assert_eq!(read_shell_v2_packets(&mut &wire[..], |_| Ok(())).unwrap().0, 0);
+        for invalid in [&[][..], &[0, 1]] {
+            let mut bad = Vec::new();
+            push_v2_pkt(&mut bad, ID_EXIT, invalid);
+            assert!(read_shell_v2_packets(&mut &bad[..], |_| Ok(())).is_err());
+        }
+    }
+
+    #[test]
+    fn shell_disconnect_after_request_is_not_safe_to_replay() {
+        for reply in [b"".as_slice(), b"OKAY", b"OKAY\x01\x03\0\0\0xx"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                assert_eq!(read_length_prefixed(&mut socket).unwrap(), "host:transport:tv");
+                socket.write_all(b"OKAY").unwrap();
+                assert_eq!(read_length_prefixed(&mut socket).unwrap(), "shell,v2:input keyevent 3");
+                socket.write_all(reply).unwrap();
+            });
+            let result = shell_v2_at(addr, "tv", "input keyevent 3", 2000);
+            server.join().unwrap();
+            assert!(matches!(result, Err(AdbProtoErr::IncompleteShell(_))));
+        }
     }
 }
