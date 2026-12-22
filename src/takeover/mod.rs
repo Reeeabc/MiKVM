@@ -243,14 +243,15 @@ impl TakeoverSession {
             .map_err(|_| "无法读取电视配置")?;
         let current = || params.recovery_gen.load(Ordering::Acquire) == params.generation
             && params.cfg.lock().is_ok_and(|c| c.tv_address == addr);
-        let already_running = params.client.lock().is_ok_and(|g|
-            g.as_ref().is_some_and(|c| c.is_alive() && c.controls(&addr))
-        );
         let prepare = || {
             if !current() {
                 return Err("接管已取消".into());
             }
-            if already_running {
+            // On a second screen HOME and its read-back can take several seconds.
+            // Only decide whether to reuse the socket when preparation actually runs.
+            if params.client.lock().is_ok_and(|g|
+                g.as_ref().is_some_and(|c| c.is_alive() && c.controls(&addr))
+            ) {
                 return Ok(None);
             }
             open_client(
@@ -336,9 +337,12 @@ impl TakeoverSession {
         if !self.mode().is_session_active() || self.recovering.load(Ordering::Acquire) {
             return;
         }
+        let Some(gen) = claim_disconnect(&self.client, &self.recovery_gen, |c| c.is_alive()) else {
+            return;
+        };
         diag_log!("RESIL", "control channel exited unexpectedly; starting backoff recovery");
         self.teardown_transport_keep_display();
-        self.spawn_recovery_worker(&[1000, 2000, 4000], true);
+        self.spawn_recovery_worker(gen, &[1000, 2000, 4000], true);
     }
 
     /// PC entering sleep/hibernation: cleanly release hooks and close live sockets so wake never hangs.
@@ -369,7 +373,8 @@ impl TakeoverSession {
 
         if self.suspended_was_active {
             self.suspended_was_active = false;
-            self.spawn_recovery_worker(&[2000, 3000, 4000], false);
+            let gen = self.recovery_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            self.spawn_recovery_worker(gen, &[2000, 3000, 4000], false);
             return false;
         }
         let dev = Arc::clone(&self.dev);
@@ -395,8 +400,7 @@ impl TakeoverSession {
         }
     }
 
-    fn spawn_recovery_worker(&self, backoffs_ms: &[u64], notify_on_fail: bool) {
-        let gen = self.recovery_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    fn spawn_recovery_worker(&self, gen: u32, backoffs_ms: &[u64], notify_on_fail: bool) {
         self.recovering.store(true, Ordering::Release);
 
         let gen_ref = Arc::clone(&self.recovery_gen);
@@ -1230,6 +1234,21 @@ fn open_client(
     )
 }
 
+// An EXITED message from the hooks or socket may outlive its client. Serialize
+// this decision with publish_client: either a live replacement already won, or
+// invalidate in-flight publications before releasing the slot for teardown.
+fn claim_disconnect<T>(
+    client_slot: &Mutex<Option<T>>,
+    generation: &AtomicU32,
+    is_alive: impl FnOnce(&T) -> bool,
+) -> Option<u32> {
+    let slot = client_slot.lock().ok()?;
+    if slot.as_ref().is_some_and(is_alive) {
+        return None;
+    }
+    Some(generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1))
+}
+
 fn publish_client(
     prepared: Option<Arc<ScrcpyControlClient>>,
     client_slot: &Arc<Mutex<Option<Arc<ScrcpyControlClient>>>>,
@@ -1290,6 +1309,24 @@ mod tests {
     use super::*;
     use crate::display::MonitorDesc;
     use windows_sys::Win32::Foundation::RECT;
+
+    #[test]
+    fn delayed_exit_leaves_a_live_replacement_and_its_ready_message_intact() {
+        let slot = Mutex::new(Some(true));
+        let generation = AtomicU32::new(7);
+        assert_eq!(claim_disconnect(&slot, &generation, |live| *live), None);
+        assert_eq!(generation.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn disconnect_cancels_unpublished_clients_before_teardown() {
+        for entry in [Some(false), None] {
+            let slot = Mutex::new(entry);
+            let generation = AtomicU32::new(7);
+            assert_eq!(claim_disconnect(&slot, &generation, |live| *live), Some(8));
+            assert_eq!(generation.load(Ordering::Acquire), 8);
+        }
+    }
 
     #[test]
     fn single_panel_never_switches_without_a_prepared_channel() {
