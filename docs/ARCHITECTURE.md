@@ -20,7 +20,7 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | `src/scrcpy_proto.rs` | 纯 Rust 直连 `scrcpy-server` 异步非阻塞控制通道（独立写线程 + 鼠标增量合并队列 + `1.2s` TCP 写超时 + 单次精确 `DisconnectNotifier` + 异步清理）、UHID 67 字节虚拟相对鼠标、VelocityControl 预激发单帧突发、按键注入与双向剪贴板 | **100% 跨平台** |
 | `src/display.rs` | `QueryDisplayConfig` 多屏拓扑与实际重叠接缝区间（`seam_span`）检测、小米/红米 EDID（`0xA961`）识别、合盖与系统休眠/唤醒事件（`WM_POWERBROADCAST`）、多屏防幽灵弹窗定位、可选临时切「仅电脑屏幕」与合盖延迟开盖自动还原 | 平台层（Windows） |
 | `src/clipboard.rs` | Win32 `CF_UNICODETEXT` 读写与密码管理器隐私剪贴板格式过滤（`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`） | 平台层（Windows） |
-| `src/keymap.rs` | 12 个可映射动作模型（含 `ToggleFocus` 焦点切换）、`KeyChord` 解析与格式化、预设 1/2、冲突与防误录校验 | **跨平台**（键码表抽象即可移植） |
+| `src/keymap.rs` | 12 个可映射动作、`KeyChord` 解析与格式化、预设和录制冲突检查。按修饰键精确匹配，Windows 高风险快捷键需确认，常用软件冲突提示仅针对多屏待命可用的动作 | **跨平台**（键码表抽象即可移植） |
 | `src/takeover/` | 模块化 4 态多屏 KVM 子系统：`mod.rs`（状态机总控、无锁 `StartControlParams` 连接、合盖开盖防抖还原扩展屏与休眠/断网/换 IP 自愈）、`state.rs`（共享原子态与修饰键/吞键位图）、`hooks.rs`（`WH_KEYBOARD_LL`/`WH_MOUSE_LL` 含死通道放行守卫、`WM_INPUT`、粘滞键抑制）、`edge.rs`（电脑阻力墙含幽灵屏防重叠保护 + `MiTVEdge` + `3.0x` 预激发对齐）、`dp_watcher.rs`（通过常驻 shell 监听 DP / HDMI 切换） | 平台层（Windows） |
 | `src/gdi.rs` / `src/flyout.rs` | 双缓冲 GDI+ Win11 圆角浮窗（自动跟随系统浅色/深色主题与任务栏配色）、矢量图标绘制、35ms 实时节流滑块、红点点击重连 | 平台层（Windows） |
 | `src/settings_ui.rs` / `src/keymap_ui.rs` | 原生 Win32 ComCtl32 v6 多屏设置窗口（含电脑回切信号源、深色标题栏、版本号、手动检查更新、诊断日志动态开关与「打开日志」按钮）与快捷键录制窗口，均支持 `WM_DPICHANGED` 动态缩放重排 | 平台层（Windows） |
@@ -73,7 +73,7 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
 
 - **零焦点/输入法闪烁**：不再创建任何抢焦点的 Windows 捕获窗，电脑端中文输入法（小狼毫 / 微软拼音）完全不受打扰，也省去 `scrcpy.exe` + SDL3 + FFmpeg 约 30 MB 内存开销。
 - **4 态拓扑自适应**：
-  - `Idle`：显示器在电脑 DP/HDMI，未建立电视控制通道，全部钩子与原始输入已卸载。
+  - `Idle` 表示没有接管键鼠，全部接管钩子与原始输入已卸载。关闭自动接管或多屏接管失败时，显示器仍可显示电视系统。
   - `TvLocked` 用于没有可见电脑屏幕的场景（如笔记本合盖或「仅第二屏幕」），由电视独占键鼠。切回 DP / HDMI 会结束控制，开盖后若出现可见电脑屏幕则转入 `TvFocused`。
   - `TvFocused`：多屏模式且当前键鼠焦点在电视；安装 `WH_KEYBOARD_LL` + `WH_MOUSE_LL` + `WM_INPUT` 原始鼠标增量（通过 `HELD_MODS` 独立追踪修饰键并临时禁用 5 连 Shift 粘滞键弹窗），同时将 Windows 光标隐身停泊至不可见区。
   - `TvStandby`：多屏模式且焦点切回电脑（显示器画面仍保持在电视系统）；卸载鼠标钩子与原始输入，仅保留 `ReturnDp` 与 `ToggleFocus` 两个待命全局热键，并在电脑接缝边启用可调阻力的跨屏触发墙。
@@ -83,6 +83,12 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
 - **对称位置记忆 & 按需剪贴板同步**：
   - 按 `ToggleFocus`（默认 `Ctrl+Alt+S`）在 PC 与电视间切换时，双方各自保留上次离开时的光标位置；进入电视前通过 `SendInput` 干净释放电脑端按住的组合修饰键，防止切屏卡键。
   - 每次切入电视按需将电脑新剪贴板推送至电视（跳过含密码管理器隐私标记的剪贴板），电视复制文本时通过 `DEV_TYPE_CLIPBOARD` 自动同步回电脑。
+- **切源确认与接管顺序**
+  - 开启自动接管时，若没有仍可使用的电脑屏幕，先准备控制通道再发 HOME。若另有可见电脑屏幕，先切到电视再连接，失败时可从托盘重试。新会话在确认切源后才启用输入捕获和显示布局变更。关闭自动接管时直接切源。
+  - [source.rs](../src/adb/source.rs) 只发一次切源命令，随后在限定时间内读回实际焦点。外接输入还要核对配置的输入编号。状态刷新、恢复和监听共用 [parse_focus](../src/adb.rs)，读取 `dumpsys window displays` 的默认屏幕，排除历史 ANR 和虚拟副屏。焦点为空或不明确时保留未知状态。
+  - `shell,v2` 必须收到完整退出包。若命令发出后连接中断，避免通过 `adb.exe` 重放。切源结果由读回确认。
+- **文件部署**
+  - [deploy.rs](../src/adb/deploy.rs) 按文件大小检查四个辅助 JAR 和 `scrcpy-server`。推送先写临时文件，核对字节数并设置权限后替换目标。仅对临时故障退避重试，每个文件最多尝试三次。四个辅助 JAR 全部核验成功后，才为该设备缓存结果。
 - **电脑回切与外接输入监听**
   - `Key.ReturnDp`（默认 `Ctrl+Alt+D`）与托盘「切回电脑」共用 `handle_return_pc_click()`，先结束键鼠控制，再由后台线程按 `PcSource` 选择接口。浮窗的 DP、HDMI 1、HDMI 2 按钮始终切换到所点的接口。
   - 使用遥控器切回任一外接输入时，`dp_watcher.rs` 通过常驻 `adb shell` 检测到 `ExternalSourceActivity`，发送 `WM_DP_RETURNED`。主线程结束控制并刷新状态，无需再次切源。若之前临时切成了「仅电脑屏幕」，程序会恢复扩展布局，合盖时则推迟到开盖后恢复。

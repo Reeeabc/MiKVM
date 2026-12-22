@@ -76,6 +76,8 @@ MiKVM/
     ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + prop ranking
     ├── adb_proto.rs               # Direct TCP client for local ADB server (127.0.0.1:5037: get-state, connect, disconnect, shell,v2)
     ├── adb.rs                     # ADB runner (5037 direct first + adb.exe fallback), status query, MiTVDaemon, MIN_BACKLIGHT=1 guard
+    ├── adb/deploy.rs              # Bounded, size-checked staging for helper JARs and scrcpy-server
+    ├── adb/source.rs              # One-shot input switch and bounded live focus verification
     ├── update.rs                  # On-demand update checker & self-updater via dynamic winhttp.dll (302 + releases.atom + SHA-256 verified lite.zip)
     ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier), UHID mouse
     ├── display.rs                 # QueryDisplayConfig topology, overlap seam_span, Xiaomi EDID 0xA961, lid/sleep/resume & deferred Extend restore
@@ -139,6 +141,7 @@ MiKVM/
 
 8. **PC Return Source, External Input Watcher, Device Rediscovery & `MiTVDaemon.jar` Lifecycle**
    - `Key.ReturnDp` and the tray's return action both use `PcSource` (`Auto`, `Dp`, `Hdmi1`, `Hdmi2`). In `Auto`, the UI uses the last known external input or DP. If the cache is empty, the worker calls `resolve_pc_source_or_query()` to check the TV's last input before falling back to DP. Explicit flyout input buttons bypass this choice.
+   - On a single panel, prepare control before HOME when auto-takeover is enabled. With a visible PC screen, switch first and allow a tray retry. Wait for live source confirmation before publishing a new capture session. Never replay shell commands on a lost acknowledgement or missing exit packet.
    - `start_dp_return_watcher()` reuses a persistent `adb shell` stream to detect `ExternalSourceActivity` for any DP or HDMI input. It falls back to one-shot `dev.shell` calls if the pipe fails. `WM_DP_RETURNED` ends control and refreshes status without issuing another source switch.
    - A failed first status refresh can trigger one automatic LAN scan per launch (`STARTUP_AUTO_SCAN_DONE`). `REDISCOVER_IN_PROGRESS` prevents overlapping scans from refresh and source-switch requests.
    - On `PBT_APMSUSPEND`, release active TV hooks and sockets immediately. On resume (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`, debounced for 3 seconds) or unexpected `WM_CONTROL_EXITED`, active sessions retry `DeviceController::reconnect_force()` (`adb disconnect` + `connect`) with bounded backoff. If all retries fail, `lan_scan::rediscover_xiaomi_tv()` runs once, accepts only verified Xiaomi/Redmi devices and saves a changed address to `config.ini`. Manual source clicks and explicit red-dot reconnect also invoke LAN rediscovery on failure.
@@ -162,7 +165,7 @@ MiKVM/
 | :--- | :--- | :---: |
 | **Switch to TV System** | `cmd input keyevent 3` (`KEYCODE_HOME`) | No |
 | **Switch to DP / HDMI 1 / HDMI 2** | `am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY -n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity --ei input <29\|23\|24> -f 0x10000000` | No |
-| **Query Active Source** | `settings get global mitv.tvplayer.hdmi.last.source` + `dumpsys window \| grep -E 'mCurrentFocus\|mFocusedApp'` (`ExternalSourceActivity` => external source, else TV system) | No |
+| **Query Active Source** | `settings get global mitv.tvplayer.hdmi.last.source` + `dumpsys window displays`. Use `adb::parse_focus` on display 0 to exclude historical ANR data. Missing focus means unknown. | No |
 | **Direct Control Channel (`scrcpy-server 3.0+`)** | `CLASSPATH=/data/local/tmp/scrcpy-server.jar app_process / com.genymobile.scrcpy.Server <auto-ver> scid=<hex> log_level=warn video=false audio=false control=true tunnel_forward=true send_device_meta=false send_dummy_byte=true cleanup=false clipboard_autosync=true` (`TYPE_INJECT_KEYCODE=0`, `TYPE_SET_CLIPBOARD=9`, `TYPE_UHID_CREATE=12`, `TYPE_UHID_INPUT=13`, `TYPE_UHID_DESTROY=14`; version auto-detected from sibling `scrcpy.exe --version` or on-device probe) | **No** |
 | **TV Edge Hover Sensor (`MiTVEdge.jar`)** | `appops set com.android.shell SYSTEM_ALERT_WINDOW allow` + `CLASSPATH=/data/local/tmp/MiTVEdge.jar /system/bin/app_process /data/local/tmp MiTVEdge RIGHT` (`1920x1080` logical overlay, 100% self-contained, `READY`/`H`/`L`/`S`/`Q`) | **No** |
 | **XiaoAi Far-Field Voice (Onboard Mic)** | `am start-service -n com.xiaomi.voicecontrol/.VoiceControlService -a com.xiaomi.mitv.voice.ONBOARD_MIC_START` (stop: `ONBOARD_MIC_STOP`) | **No** |
