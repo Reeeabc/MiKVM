@@ -496,6 +496,10 @@ impl ScrcpyControlClient {
         Ok(client)
     }
 
+    pub fn controls(&self, addr: &str) -> bool {
+        self.tv_addr == addr
+    }
+
     pub fn is_alive(&self) -> bool {
         self.notifier.is_alive()
     }

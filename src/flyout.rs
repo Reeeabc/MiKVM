@@ -464,7 +464,7 @@ pub fn update_flyout_status(ds: &DeviceStatus, addr: &str, mode: TakeoverMode) {
     }
 }
 
-pub fn set_flyout_optimistic_source(src: SignalSource, addr: &str, mode: TakeoverMode) {
+pub fn set_flyout_source(src: SignalSource, addr: &str, mode: TakeoverMode) {
     let hwnd = FLYOUT_STATE.with(|c| {
         let mut borrow = c.borrow_mut();
         if let Some(st) = borrow.as_mut() {

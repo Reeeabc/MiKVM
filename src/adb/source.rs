@@ -1,0 +1,112 @@
+use super::{parse_focus, DeviceController, Focus, SignalSource, FOCUS_PROBE};
+use std::time::{Duration, Instant};
+
+pub(super) fn source_probe() -> String {
+    format!("echo SRC=$(settings get global mitv.tvplayer.hdmi.last.source); {FOCUS_PROBE}")
+}
+
+pub(super) fn last_input(out: &str) -> Option<i32> {
+    out.lines().find_map(|line| line.trim().strip_prefix("SRC=")?.trim().parse().ok())
+}
+
+fn matches_target(out: &str, input: Option<i32>) -> bool {
+    match (parse_focus(out), input) {
+        (Some(Focus::TV), None) => true,
+        (Some(Focus::External), Some(id)) => last_input(out) == Some(id),
+        _ => false,
+    }
+}
+
+fn command_rejected(rc: i32, out: &str, err: &str) -> bool {
+    // am start can report an ActivityManager error even with a zero exit code.
+    // -1 and adb's 255 may mean a lost reply. Only a read-back can resolve it.
+    !matches!(rc, -1 | 0 | 255) || out.lines().chain(err.lines()).any(|line| {
+        let s = line.trim_start();
+        s.starts_with("Error:") || s.starts_with("Error type ")
+            || s.starts_with("Exception occurred") || s.contains("SecurityException")
+    })
+}
+
+impl DeviceController {
+    /// The caller has connected or rediscovered the TV. Issue the action once,
+    /// then check the actual input without blocking the UI or replaying HOME.
+    pub fn switch_source(&self, addr: &str, target: SignalSource) -> Result<(), String> {
+        let input = {
+            let cfg = self.cfg.lock().map_err(|_| "无法读取信号源配置")?;
+            if addr != cfg.tv_address {
+                return Err("电视地址已变更，请重新切换".into());
+            }
+            match target {
+                SignalSource::TvSystem => None,
+                SignalSource::Dp => Some(cfg.dp_input),
+                SignalSource::Hdmi1 => Some(cfg.hdmi1_input),
+                SignalSource::Hdmi2 => Some(cfg.hdmi2_input),
+                SignalSource::Unknown => return Err("未知信号源".into()),
+            }
+        };
+        let cmd = match input {
+            Some(id) => format!(
+                "am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY -n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity --ei input {id} -f 0x10000000"
+            ),
+            None => "cmd input keyevent 3".into(),
+        };
+        let (rc, out, err) = self.shell_at(addr, &cmd, 3500);
+        if command_rejected(rc, &out, &err) {
+            diag_log!("ADB", "switch {:?} rejected rc={} {} {}", target, rc, err.trim(), out.trim());
+            return Err(format!("切换到{}失败，请检查电视 ADB 权限和信号源设置", target.label()));
+        }
+        let probe = if input.is_some() { source_probe() } else { FOCUS_PROBE.into() };
+        let deadline = Instant::now() + Duration::from_millis(2400);
+        for delay in [0, 150, 350, 550] {
+            let wait = Duration::from_millis(delay);
+            if deadline.saturating_duration_since(Instant::now()) <= wait {
+                break;
+            }
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            let budget = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+            if budget < 100 || self.tv_address() != addr {
+                break;
+            }
+            let (status, live, _) = self.shell_at(addr, &probe, budget.min(1000));
+            if status == 0 && matches_target(&live, input) && self.tv_address() == addr {
+                if input.is_some() {
+                    self.remember_external_source(target);
+                }
+                diag_log!("ADB", "switch {:?} confirmed rc={}", target, rc);
+                return Ok(());
+            }
+        }
+        diag_log!("ADB", "switch {:?} unconfirmed rc={} {}", target, rc, err.trim());
+        Err(format!("未能确认已切换到{}，请检查电视当前画面", target.label()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switch_confirmation_requires_live_focus_and_exact_external_input() {
+        let tv = "SRC=23\nmCurrentFocus=Window{launcher}";
+        let hdmi = "SRC=23\nmFocusedApp=ActivityRecord{ExternalSourceActivity}";
+        assert!(matches_target(tv, None));
+        assert!(!matches_target(tv, Some(23)));
+        assert!(matches_target(hdmi, Some(23)));
+        assert!(!matches_target(hdmi, Some(29)));
+        assert!(!matches_target(hdmi, None));
+        assert!(!matches_target("SRC=23\nmCurrentFocus=null", None));
+        assert!(!matches_target("mCurrentFocus=Window{ExternalSourceActivity}", Some(29)));
+    }
+
+    #[test]
+    fn activity_errors_are_not_success_even_with_zero_exit_status() {
+        assert!(command_rejected(1, "", ""));
+        assert!(command_rejected(0, "Starting: Intent\nError type 3", ""));
+        assert!(command_rejected(0, "", "Error: Activity not started"));
+        assert!(!command_rejected(0, "", "Warning: Activity not started, intent delivered"));
+        assert!(!command_rejected(-1, "", "timeout"));
+        assert!(!command_rejected(255, "", "closed"));
+    }
+}

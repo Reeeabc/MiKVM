@@ -28,7 +28,7 @@ use crate::display::{
 };
 use crate::flyout::{
     create_flyout, hide_flyout, is_flyout_visible, refresh_flyout_theme,
-    set_flyout_optimistic_source, set_flyout_refreshing, show_flyout_near_tray,
+    set_flyout_source, set_flyout_refreshing, show_flyout_near_tray,
     update_flyout_status, was_just_hidden, FlyoutAction,
 };
 use crate::gdi::{create_tray_icon, GdipGuard};
@@ -72,7 +72,7 @@ const HOST_CLASS: &str = "MiKVMTrayHost";
 const TRAY_UID: u32 = 1;
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_STATUS_UPDATED: u32 = WM_APP + 2;
-const WM_SOURCE_OPTIMISTIC: u32 = WM_APP + 3;
+const WM_SOURCE_CONFIRMED: u32 = WM_APP + 3;
 const WM_SHOW_BALLOON: u32 = WM_APP + 4;
 const TIMER_TRAY_RETRY: usize = 2;
 const MAX_TRAY_RETRIES: u32 = 10;
@@ -89,6 +89,7 @@ const IDM_TOGGLE_CTRL: usize = 1005;
 const IDM_SETTINGS: usize = 1006;
 const IDM_EXIT: usize = 1007;
 
+static STATUS_REVISION: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STARTUP_AUTO_SCAN_DONE: AtomicBool = AtomicBool::new(false);
 static REDISCOVER_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -212,6 +213,7 @@ fn trigger_refresh(silent_if_connected: bool) {
     }) else {
         return;
     };
+    let revision = STATUS_REVISION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     set_flyout_refreshing(&addr, silent_if_connected);
     std::thread::spawn(move || {
         let mut st = dev.query_status();
@@ -241,7 +243,7 @@ fn trigger_refresh(silent_if_connected: bool) {
         }
         let boxed = Box::into_raw(Box::new(st)) as LPARAM;
         unsafe {
-            PostMessageW(hwnd as HWND, WM_STATUS_UPDATED, 0, boxed);
+            PostMessageW(hwnd as HWND, WM_STATUS_UPDATED, revision as WPARAM, boxed);
         }
     });
 }
@@ -282,74 +284,44 @@ fn handle_source_switch_inner(explicit_src: Option<SignalSource>) {
     }
 
     std::thread::spawn(move || {
-        let (addr, auto_to, dp, h1, h2) = cfg
-            .lock()
-            .map(|c| {
-                (
-                    c.tv_address.clone(),
-                    c.auto_takeover_on_tv,
-                    c.dp_input,
-                    c.hdmi1_input,
-                    c.hdmi2_input,
-                )
-            })
-            .unwrap_or_else(|_| (String::new(), true, 29, 23, 24));
-
-        if !ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr) {
-            diag_log!(
-                "ERR",
-                "switch {:?} aborted: cannot connect to {}",
-                explicit_src,
-                addr
-            );
-            let msg = Box::into_raw(Box::new(format!("无法连接到 {}", addr))) as LPARAM;
-            unsafe {
-                PostMessageW(hwnd as HWND, WM_SHOW_BALLOON, 0, msg);
+        let (addr, auto_to) = cfg.lock()
+            .map(|c| (c.tv_address.clone(), c.auto_takeover_on_tv))
+            .unwrap_or_default();
+        let mut confirmed = None;
+        let result = (|| {
+            if !ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr) {
+                return Err(format!("无法连接到 {}", addr));
             }
-            BUSY.store(false, Ordering::Release);
-            return;
-        }
-
-        let src = explicit_src.unwrap_or_else(|| dev.resolve_pc_source_or_query());
-
-        if src == SignalSource::TvSystem {
-            if auto_to {
-                let params = takeover.lock().ok().map(|to| to.start_control_params());
-                if let Some(p) = params {
-                    if let Err(err_msg) = TakeoverSession::run_start_control_blocking(p) {
-                        diag_log!("ERR", "start control failed: {}", err_msg);
-                        let msg = Box::into_raw(Box::new(err_msg)) as LPARAM;
-                        unsafe {
-                            PostMessageW(hwnd as HWND, WM_SHOW_BALLOON, 0, msg);
-                        }
-                        BUSY.store(false, Ordering::Release);
-                        return;
-                    }
-                }
-            }
-            let _ = dev.switch_to_tv_desktop();
-            unsafe {
-                PostMessageW(
-                    hwnd as HWND,
-                    WM_SOURCE_OPTIMISTIC,
-                    src as WPARAM,
-                    if auto_to { 1 } else { 0 },
-                );
-            }
-            if auto_to {
-                if let Ok(to) = takeover.lock() {
-                    to.start_dp_return_watcher();
-                }
-            }
-        } else {
-            let input_id = match src {
-                SignalSource::Hdmi1 => h1,
-                SignalSource::Hdmi2 => h2,
-                _ => dp,
+            let src = explicit_src.unwrap_or_else(|| dev.resolve_pc_source_or_query());
+            let mut switch = |device: &str| {
+                dev.switch_source(device, src)?;
+                confirmed = Some(src);
+                Ok(())
             };
-            let _ = dev.switch_to_external(input_id);
+            if src == SignalSource::TvSystem && auto_to {
+                let params = takeover.lock().map_err(|_| "无法准备键鼠接管")?.start_control_params();
+                TakeoverSession::run_start_control_blocking(params, Some(&mut switch))
+            } else {
+                switch(&dev.tv_address())
+            }
+        })();
+
+        if let Some(src) = confirmed {
+            let watch = src == SignalSource::TvSystem && auto_to && result.is_ok();
             unsafe {
-                PostMessageW(hwnd as HWND, WM_SOURCE_OPTIMISTIC, src as WPARAM, 0);
+                PostMessageW(hwnd as HWND, WM_SOURCE_CONFIRMED, src as WPARAM, watch as LPARAM);
+            }
+        }
+        if let Err(reason) = result {
+            diag_log!("ERR", "switch {:?}: {}", explicit_src, reason);
+            let text = if confirmed.is_some() {
+                format!("已切到电视，键鼠接管失败。可从托盘重试。{}", reason)
+            } else {
+                reason
+            };
+            let msg = Box::into_raw(Box::new(text)) as LPARAM;
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_SHOW_BALLOON, confirmed.is_none() as WPARAM, msg);
             }
         }
         BUSY.store(false, Ordering::Release);
@@ -378,7 +350,7 @@ fn start_control_only() {
         if ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr) {
             let params = takeover.lock().ok().map(|to| to.start_control_params());
             if let Some(p) = params {
-                if let Err(e) = TakeoverSession::run_start_control_blocking(p) {
+                if let Err(e) = TakeoverSession::run_start_control_blocking(p, None) {
                     diag_log!("ERR", "control-only start failed: {}", e);
                     let msg = Box::into_raw(Box::new(e)) as LPARAM;
                     unsafe {
@@ -781,7 +753,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let to_opt = with_host(|h| Arc::clone(&h.takeover));
             if let Some(to) = to_opt {
                 if let Ok(mut g) = to.lock() {
-                    g.on_control_ready_ui(prefer_standby);
+                    g.on_control_ready_ui(prefer_standby, lp as u32);
                 }
             }
             update_tray_visual();
@@ -819,17 +791,12 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_DP_RETURNED => {
-            let info = with_host(|h| {
-                let addr = h.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default();
-                let pc_src = h.dev.resolve_pc_source();
-                (Arc::clone(&h.takeover), addr, pc_src)
-            });
-            if let Some((to, addr, pc_src)) = info {
+            if let Some(to) = with_host(|h| Arc::clone(&h.takeover)) {
                 if let Ok(mut g) = to.lock() {
                     g.stop();
                 }
                 update_tray_visual();
-                set_flyout_optimistic_source(pc_src, &addr, TakeoverMode::Idle);
+                // A remote control may have selected a different HDMI input.
                 trigger_refresh(true);
             }
             0
@@ -837,6 +804,9 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_STATUS_UPDATED => {
             if lp != 0 {
                 let ds = Box::from_raw(lp as *mut DeviceStatus);
+                if wp as u32 != STATUS_REVISION.load(Ordering::Acquire) {
+                    return 0;
+                }
                 let info = with_host(|h| {
                     let addr = h.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default();
                     (addr, Arc::clone(&h.dev))
@@ -850,18 +820,20 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             0
         }
-        WM_SOURCE_OPTIMISTIC => {
+        WM_SOURCE_CONFIRMED => {
+            // Ignore status queries started before confirmation. The ready
+            // message, if any, was posted first by the same worker.
+            STATUS_REVISION.fetch_add(1, Ordering::AcqRel);
             let src = source_from_wparam(wp);
-            let active = lp != 0;
-            let addr = with_host(|h| h.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default())
-                .unwrap_or_default();
-            let mode = if active {
-                let cur = current_mode();
-                if cur.is_session_active() { cur } else { TakeoverMode::TvFocused }
-            } else {
-                TakeoverMode::Idle
-            };
-            set_flyout_optimistic_source(src, &addr, mode);
+            if let Some((dev, takeover)) = with_host(|h| (Arc::clone(&h.dev), Arc::clone(&h.takeover))) {
+                let mode = current_mode();
+                if lp != 0 && mode.is_session_active() {
+                    if let Ok(to) = takeover.lock() {
+                        to.start_dp_return_watcher();
+                    }
+                }
+                set_flyout_source(src, &dev.tv_address(), mode);
+            }
             0
         }
         WM_TV_IP_UPDATED => {
@@ -876,6 +848,9 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_SHOW_BALLOON => {
+            if wp != 0 && is_flyout_visible() {
+                trigger_refresh(true);
+            }
             if lp != 0 {
                 let text = Box::from_raw(lp as *mut String);
                 show_tray_balloon(hwnd, "MiKVM", &text);

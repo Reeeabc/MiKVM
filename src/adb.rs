@@ -1,4 +1,5 @@
 mod deploy;
+mod source;
 
 use crate::adb_proto::{self, AdbProtoErr};
 use crate::config::{AppConfig, DeviceStatus, PcSource, SignalSource};
@@ -321,7 +322,7 @@ impl DeviceController {
         self.cv.notify_one();
     }
 
-    fn tv_address(&self) -> String {
+    pub(crate) fn tv_address(&self) -> String {
         self.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default()
     }
 
@@ -847,7 +848,7 @@ impl DeviceController {
             }
         }
 
-        let mut cmd = format!("echo SRC=$(settings get global mitv.tvplayer.hdmi.last.source); {FOCUS_PROBE}");
+        let mut cmd = source::source_probe();
         if !got_fast {
             cmd.push_str("; \
              echo BL=$(su 1000 -c 'CLASSPATH=/data/local/tmp/MtkDirectTool.jar /system/bin/app_process /data/local/tmp MtkDirectTool get g_disp__disp_back_light' 2>/dev/null | grep -oE '[0-9]+$' | tail -n 1); \
@@ -858,15 +859,10 @@ impl DeviceController {
         if rc != 0 {
             return st;
         }
-        let mut last_src: i32 = -1;
 
         for raw in out.lines() {
             let line = raw.trim();
-            if let Some(v) = line.strip_prefix("SRC=") {
-                if let Ok(n) = v.trim().parse::<i32>() {
-                    last_src = n;
-                }
-            } else if let Some(v) = line.strip_prefix("BL=") {
+            if let Some(v) = line.strip_prefix("BL=") {
                 if let Ok(n) = v.trim().parse::<i32>() {
                     if (0..=100).contains(&n) {
                         st.backlight = Some(n);
@@ -889,7 +885,7 @@ impl DeviceController {
             .map(|c| (c.dp_input, c.hdmi1_input, c.hdmi2_input))
             .unwrap_or((29, 23, 24));
 
-        let last_ext = map_input_id_to_source(last_src, dp, h1, h2);
+        let last_ext = source::last_input(&out).and_then(|id| map_input_id_to_source(id, dp, h1, h2));
         if let Some(ext) = last_ext {
             self.remember_external_source(ext);
         }
@@ -910,46 +906,6 @@ impl DeviceController {
         }
 
         st
-    }
-
-    pub fn switch_to_tv_desktop(&self) -> bool {
-        if !self.ensure_connected() {
-            diag_log!("ADB", "switch_to_tv_desktop failed: disconnected");
-            return false;
-        }
-        let (rc, _, err) = self.shell("cmd input keyevent 3", 3500);
-        if rc != 0 {
-            diag_log!("ADB", "switch_to_tv_desktop rc={} err={}", rc, err.trim());
-        } else {
-            diag_log!("ADB", "switch_to_tv_desktop ok");
-        }
-        true
-    }
-
-    pub fn switch_to_external(&self, input_id: i32) -> bool {
-        if !self.ensure_connected() {
-            diag_log!("ADB", "switch_to_external({}) failed: disconnected", input_id);
-            return false;
-        }
-        let cmd = format!(
-            "am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY -n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity --ei input {} -f 0x10000000",
-            input_id
-        );
-        let (rc, _, err) = self.shell(&cmd, 3500);
-        if rc != 0 {
-            diag_log!("ADB", "switch_to_external({}) rc={} err={}", input_id, rc, err.trim());
-        } else {
-            let (dp, h1, h2) = self
-                .cfg
-                .lock()
-                .map(|c| (c.dp_input, c.hdmi1_input, c.hdmi2_input))
-                .unwrap_or((29, 23, 24));
-            if let Some(src) = map_input_id_to_source(input_id, dp, h1, h2) {
-                self.remember_external_source(src);
-            }
-            diag_log!("ADB", "switch_to_external({}) ok", input_id);
-        }
-        true
     }
 
     pub fn start_persistent_shell(&self) {

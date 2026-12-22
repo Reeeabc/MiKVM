@@ -82,7 +82,8 @@ pub struct StartControlParams {
     host_hwnd: usize,
     client: Arc<Mutex<Option<Arc<ScrcpyControlClient>>>>,
     recovery_gen: Arc<AtomicU32>,
-    recovering: Arc<AtomicBool>,
+    generation: u32,
+    lid_open: bool,
 }
 
 impl TakeoverSession {
@@ -216,6 +217,8 @@ impl TakeoverSession {
     /// Captures a lock-free parameter snapshot so background threads never hold `takeover.lock()`
     /// across blocking ADB/TCP handshakes.
     pub fn start_control_params(&self) -> StartControlParams {
+        let generation = self.recovery_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        self.recovering.store(false, Ordering::Release);
         StartControlParams {
             scrcpy_dir: self.scrcpy_dir.clone(),
             adb_path: self.adb_path.clone(),
@@ -224,46 +227,68 @@ impl TakeoverSession {
             host_hwnd: self.host_hwnd,
             client: Arc::clone(&self.client),
             recovery_gen: Arc::clone(&self.recovery_gen),
-            recovering: Arc::clone(&self.recovering),
+            generation,
+            lid_open: self.is_lid_open(),
         }
     }
 
-    /// Blocking connect called on background worker thread WITHOUT holding `TakeoverSession` lock;
-    /// posts `WM_CONTROL_READY` on success.
-    pub fn run_start_control_blocking(params: StartControlParams) -> Result<(), String> {
-        params.recovery_gen.fetch_add(1, Ordering::AcqRel);
-        params.recovering.store(false, Ordering::Release);
-        let already_running = params
-            .client
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|c| c.is_alive()))
-            .unwrap_or(false);
-        if already_running {
-            unsafe {
-                PostMessageW(params.host_hwnd as HWND, WM_CONTROL_READY, 0, 0);
+    /// Worker only. A prepared socket cannot capture input or change the PC
+    /// display layout until the TV actually reports the requested source.
+    pub fn run_start_control_blocking(
+        params: StartControlParams,
+        switch: Option<&mut dyn FnMut(&str) -> Result<(), String>>,
+    ) -> Result<(), String> {
+        let (addr, hint, side) = params.cfg.lock()
+            .map(|c| (c.tv_address.clone(), c.tv_monitor_hint.clone(), c.tv_edge_side))
+            .map_err(|_| "无法读取电视配置")?;
+        let current = || params.recovery_gen.load(Ordering::Acquire) == params.generation
+            && params.cfg.lock().is_ok_and(|c| c.tv_address == addr);
+        let already_running = params.client.lock().is_ok_and(|g|
+            g.as_ref().is_some_and(|c| c.is_alive() && c.controls(&addr))
+        );
+        let prepare = || {
+            if !current() {
+                return Err("接管已取消".into());
             }
-            return Ok(());
+            if already_running {
+                return Ok(None);
+            }
+            open_client(
+                &params.dev, &params.adb_path, params.scrcpy_dir.join("scrcpy-server"),
+                addr.clone(), params.host_hwnd,
+            ).map(Some)
+        };
+        let prepared = if let Some(switch) = switch {
+            let visible = query_display_topology(&hint, params.lid_open, side).has_visible_pc();
+            prepare_for_tv(visible, prepare, || {
+                if !current() {
+                    return Err("接管已取消".into());
+                }
+                switch(&addr)
+            }, |client| {
+                if let Some(c) = client { c.close(); }
+            })?
+        } else {
+            prepare()?
+        };
+        if !current() {
+            if let Some(c) = prepared { c.close(); }
+            return Err("接管已取消".into());
         }
-        let server_path = params.scrcpy_dir.join("scrcpy-server");
-        let addr = params
-            .cfg
-            .lock()
-            .map(|c| c.tv_address.clone())
-            .unwrap_or_default();
-
-        connect_and_install_client(
-            &params.dev,
-            &params.adb_path,
-            server_path,
-            addr,
-            params.host_hwnd,
-            &params.client,
-            false,
+        publish_client(
+            prepared, &params.client, params.host_hwnd, false,
+            &params.recovery_gen, params.generation,
         )
     }
 
-    pub fn on_control_ready_ui(&mut self, prefer_standby: bool) {
+    pub fn on_control_ready_ui(&mut self, prefer_standby: bool, generation: u32) {
+        if self.recovery_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if !self.is_running() {
+            self.stop();
+            return;
+        }
         self.recovering.store(false, Ordering::Release);
         self.suspended_was_active = false;
         self.cancel_deferred_display_restore_timer();
@@ -430,7 +455,7 @@ impl TakeoverSession {
                             addr.clone(),
                             host,
                             &client_slot,
-                            true,
+                            &gen_ref, gen,
                         )
                         .is_ok()
                         {
@@ -477,7 +502,7 @@ impl TakeoverSession {
                                     found.addr.clone(),
                                     host,
                                     &client_slot,
-                                    true,
+                                    &gen_ref, gen,
                                 )
                                 .is_ok()
                                 {
@@ -1144,6 +1169,26 @@ pub fn log_diag_snapshot_ui(payload: WPARAM) {
     }
 }
 
+/// On a single panel, stay on the PC when preparation fails. A second
+/// visible screen lets the user retry control from the tray after HOME.
+fn prepare_for_tv<T>(
+    visible_pc: bool,
+    prepare: impl FnOnce() -> Result<T, String>,
+    switch: impl FnOnce() -> Result<(), String>,
+    discard: impl FnOnce(T),
+) -> Result<T, String> {
+    if visible_pc {
+        switch()?;
+        return prepare();
+    }
+    let pending = prepare()?;
+    if let Err(err) = switch() {
+        discard(pending);
+        return Err(err);
+    }
+    Ok(pending)
+}
+
 fn connect_and_install_client(
     dev: &Arc<DeviceController>,
     adb_path: &PathBuf,
@@ -1151,12 +1196,24 @@ fn connect_and_install_client(
     addr: String,
     host_hwnd: usize,
     client_slot: &Arc<Mutex<Option<Arc<ScrcpyControlClient>>>>,
-    prefer_standby: bool,
+    gen_ref: &AtomicU32,
+    generation: u32,
 ) -> Result<(), String> {
+    let client = open_client(dev, adb_path, server_path, addr, host_hwnd)?;
+    publish_client(Some(client), client_slot, host_hwnd, true, gen_ref, generation)
+}
+
+fn open_client(
+    dev: &Arc<DeviceController>,
+    adb_path: &PathBuf,
+    server_path: PathBuf,
+    addr: String,
+    host_hwnd: usize,
+) -> Result<Arc<ScrcpyControlClient>, String> {
     let host_clip = host_hwnd;
     let host_exit = host_hwnd;
 
-    let client = ScrcpyControlClient::connect(
+    ScrcpyControlClient::connect(
         dev,
         adb_path.clone(),
         server_path,
@@ -1170,24 +1227,42 @@ fn connect_and_install_client(
         move || unsafe {
             PostMessageW(host_exit as HWND, WM_CONTROL_EXITED, 0, 0);
         },
-    )?;
+    )
+}
 
-    if let Ok(mut g) = client_slot.lock() {
-        *g = Some(Arc::clone(&client));
+fn publish_client(
+    prepared: Option<Arc<ScrcpyControlClient>>,
+    client_slot: &Arc<Mutex<Option<Arc<ScrcpyControlClient>>>>,
+    host_hwnd: usize,
+    prefer_standby: bool,
+    gen_ref: &AtomicU32,
+    generation: u32,
+) -> Result<(), String> {
+    let installed = (|| {
+        let mut slot = client_slot.lock().ok()?;
+        let mut global = GLOBAL_CLIENT.lock().ok()?;
+        let client = prepared.as_ref().or(slot.as_ref())?;
+        if gen_ref.load(Ordering::Acquire) != generation || !client.is_alive() {
+            return None;
+        }
+        if unsafe {
+            PostMessageW(host_hwnd as HWND, WM_CONTROL_READY, prefer_standby as WPARAM, generation as LPARAM)
+        } == 0 {
+            return None;
+        }
+        *global = Some(Arc::clone(client));
+        Some(prepared.as_ref().and_then(|new| slot.replace(Arc::clone(new))))
+    })();
+    match installed {
+        Some(old) => {
+            if let Some(c) = old { c.close(); }
+            Ok(())
+        }
+        None => {
+            if let Some(c) = prepared { c.close(); }
+            Err("控制通道已断开或接管已取消".into())
+        }
     }
-    if let Ok(mut gg) = GLOBAL_CLIENT.lock() {
-        *gg = Some(client);
-    }
-
-    unsafe {
-        PostMessageW(
-            host_hwnd as HWND,
-            WM_CONTROL_READY,
-            if prefer_standby { 1 } else { 0 } as WPARAM,
-            0,
-        );
-    }
-    Ok(())
 }
 
 /// Persists an Extend-mode auto-detected physical TV direction into `config.ini` whenever it
@@ -1215,6 +1290,30 @@ mod tests {
     use super::*;
     use crate::display::MonitorDesc;
     use windows_sys::Win32::Foundation::RECT;
+
+    #[test]
+    fn single_panel_never_switches_without_a_prepared_channel() {
+        let result = prepare_for_tv(false, || Err::<(), _>("no server".into()), || panic!(), |_| panic!());
+        assert_eq!(result.unwrap_err(), "no server");
+        let discarded = std::cell::Cell::new(false);
+        let result = prepare_for_tv(false, || Ok(42), || Err("HOME failed".into()), |id| {
+            assert_eq!(id, 42);
+            discarded.set(true);
+        });
+        assert!(result.is_err() && discarded.get());
+    }
+
+    #[test]
+    fn second_screen_allows_home_before_control_and_manual_retry() {
+        let switched = std::cell::Cell::new(false);
+        let result = prepare_for_tv(true, || {
+            assert!(switched.get());
+            Err::<(), _>("no server".into())
+        }, || { switched.set(true); Ok(()) }, |_| panic!());
+        assert!(result.is_err() && switched.get());
+        let failed = prepare_for_tv(true, || panic!(), || Err("HOME failed".into()), |_: ()| panic!());
+        assert!(failed.is_err());
+    }
 
     fn dummy_topo(is_ghost: bool, side: Option<EdgeSide>) -> DisplayTopology {
         let r = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
