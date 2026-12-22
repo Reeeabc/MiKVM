@@ -848,7 +848,7 @@ impl DeviceController {
             }
         }
 
-        let mut cmd = source::source_probe();
+        let mut cmd = source::status_probe();
         if !got_fast {
             cmd.push_str("; \
              echo BL=$(su 1000 -c 'CLASSPATH=/data/local/tmp/MtkDirectTool.jar /system/bin/app_process /data/local/tmp MtkDirectTool get g_disp__disp_back_light' 2>/dev/null | grep -oE '[0-9]+$' | tail -n 1); \

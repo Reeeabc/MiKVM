@@ -1,8 +1,19 @@
 use super::{parse_focus, DeviceController, Focus, SignalSource, FOCUS_PROBE};
 use std::time::{Duration, Instant};
 
-pub(super) fn source_probe() -> String {
-    format!("echo SRC=$(settings get global mitv.tvplayer.hdmi.last.source); {FOCUS_PROBE}")
+fn source_probe() -> String {
+    format!("src=$(settings get global mitv.tvplayer.hdmi.last.source) || exit $?; \
+             echo \"SRC=$src\"; {FOCUS_PROBE}")
+}
+
+pub(super) fn status_probe() -> String {
+    // Android's mksh exposes the first pipeline status in $PIPESTATUS.
+    // Save both before any other command. Only grep's 1 means "no focus lines".
+    let mut cmd = source_probe();
+    cmd.push_str("; grep_rc=$? dump_rc=${PIPESTATUS:-0}; \
+                  [ \"$dump_rc\" -eq 0 ] || exit \"$dump_rc\"; \
+                  [ \"$grep_rc\" -le 1 ] || exit \"$grep_rc\"");
+    cmd
 }
 
 pub(super) fn last_input(out: &str) -> Option<i32> {
@@ -86,6 +97,17 @@ impl DeviceController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_focus_keeps_the_last_input_but_cannot_confirm_a_switch() {
+        for focus in ["", "Display #0:", "mCurrentFocus=null\nmFocusedApp=null"] {
+            let out = format!("SRC=23\n{focus}");
+            assert_eq!(last_input(&out), Some(23));
+            assert_eq!(parse_focus(&out), None);
+            assert!(!matches_target(&out, Some(23)));
+            assert!(!matches_target(&out, None));
+        }
+    }
 
     #[test]
     fn switch_confirmation_requires_live_focus_and_exact_external_input() {
