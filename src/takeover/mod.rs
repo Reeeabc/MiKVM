@@ -10,7 +10,7 @@ pub use state::{
     WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
 };
 
-use crate::adb::DeviceController;
+use crate::adb::{DeviceController, Focus};
 use crate::clipboard::{clipboard_sequence, read_pc_clipboard_text, write_pc_clipboard_text};
 use crate::config::AppConfig;
 use crate::display::{
@@ -411,8 +411,8 @@ impl TakeoverSession {
                 if !dev.reconnect_force() || cancelled() {
                     continue;
                 }
-                match dev.is_tv_on_tv_system() {
-                    Some(false) => {
+                match dev.query_focus() {
+                    Some(Focus::External) => {
                         // Display already switched back to DP/HDMI while offline
                         recovering_ref.store(false, Ordering::Release);
                         if !cancelled() {
@@ -422,7 +422,7 @@ impl TakeoverSession {
                         }
                         return;
                     }
-                    Some(true) => {
+                    Some(Focus::TV) => {
                         if connect_and_install_client(
                             &dev,
                             &adb_path,
@@ -459,8 +459,8 @@ impl TakeoverSession {
                         unsafe {
                             PostMessageW(host as HWND, WM_TV_IP_UPDATED, 0, notice);
                         }
-                        match dev.is_tv_on_tv_system() {
-                            Some(false) => {
+                        match dev.query_focus() {
+                            Some(Focus::External) => {
                                 recovering_ref.store(false, Ordering::Release);
                                 if !cancelled() {
                                     unsafe {
@@ -469,7 +469,7 @@ impl TakeoverSession {
                                 }
                                 return;
                             }
-                            Some(true) => {
+                            Some(Focus::TV) => {
                                 if connect_and_install_client(
                                     &dev,
                                     &adb_path,

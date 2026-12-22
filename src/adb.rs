@@ -10,6 +10,69 @@ use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DAEMON_IDLE_SECS: u64 = 25;
+// Keep display boundaries. A full window dump also contains stale LAST ANR snapshots.
+pub(crate) const FOCUS_PROBE: &str = "dumpsys window displays | grep -E '^[[:space:]]*(Display:|Display #|mCurrentFocus=|mFocusedApp=|WINDOW MANAGER )'";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Focus {
+    TV,
+    External,
+}
+
+/// Use the TV panel (Android display 0), never a secondary/virtual display.
+/// Some firmwares omit the header. Accept a single unlabelled pair in that case.
+pub(crate) fn parse_focus(out: &str) -> Option<Focus> {
+    let mut labelled = false;
+    let mut primary = true;
+    let mut focus = None;
+    let mut fields = 0u8;
+    let mut historical = false;
+    for line in out.lines().map(str::trim) {
+        if line.starts_with("WINDOW MANAGER ") {
+            historical = line.contains("LAST ANR");
+            continue;
+        }
+        if historical {
+            continue;
+        }
+        if line.starts_with("Display:") || line.starts_with("Display #") {
+            if !labelled {
+                focus = None;
+                fields = 0;
+                labelled = true;
+            }
+            primary = line.split_once("mDisplayId=").map(|(_, id)| id)
+                .or_else(|| line.strip_prefix("Display #"))
+                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                == Some("0");
+            continue;
+        }
+        if !primary {
+            continue;
+        }
+        let (field, value) = if let Some(v) = line.strip_prefix("mCurrentFocus=") {
+            (1, v)
+        } else if let Some(v) = line.strip_prefix("mFocusedApp=") {
+            (2, v)
+        } else {
+            continue;
+        };
+        if fields & field != 0 {
+            return None;
+        }
+        fields |= field;
+        let value = value.trim();
+        if value.is_empty() || value.eq_ignore_ascii_case("null") {
+            continue;
+        }
+        if value.to_ascii_lowercase().contains("externalsourceactivity") {
+            focus = Some(Focus::External);
+        } else if focus.is_none() && (value.starts_with("Window{") || value.starts_with("ActivityRecord{")) {
+            focus = Some(Focus::TV);
+        }
+    }
+    focus
+}
 /// Minimum backlight floor (1%) so dragging the slider or stepping down never blacks out the panel.
 pub const MIN_BACKLIGHT: i32 = 1;
 
@@ -461,17 +524,9 @@ impl DeviceController {
         false
     }
 
-    /// Lightweight probe of whether the TV is currently displaying its built-in Android TV UI
-    /// (`Some(true)`), an external source like DP/HDMI (`Some(false)`), or unreachable (`None`).
-    pub fn is_tv_on_tv_system(&self) -> Option<bool> {
-        let (rc, out, _) = self.shell(
-            "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
-            2500,
-        );
-        if rc != 0 || out.trim().is_empty() {
-            return None;
-        }
-        Some(!out.to_ascii_lowercase().contains("externalsourceactivity"))
+    pub fn query_focus(&self) -> Option<Focus> {
+        let (rc, out, _) = self.shell(FOCUS_PROBE, 2500);
+        if rc == 0 { parse_focus(&out) } else { None }
     }
 
     pub fn ensure_jars_deployed(&self) {
@@ -833,18 +888,17 @@ impl DeviceController {
             }
         }
 
-        let cmd = if got_fast {
-            "echo SRC=$(settings get global mitv.tvplayer.hdmi.last.source); \
-             echo FOC=$(dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2 | tr '\\n' ' ')"
-        } else {
-            "echo SRC=$(settings get global mitv.tvplayer.hdmi.last.source); \
-             echo FOC=$(dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' | head -n 2 | tr '\\n' ' '); \
+        let mut cmd = format!("echo SRC=$(settings get global mitv.tvplayer.hdmi.last.source); {FOCUS_PROBE}");
+        if !got_fast {
+            cmd.push_str("; \
              echo BL=$(su 1000 -c 'CLASSPATH=/data/local/tmp/MtkDirectTool.jar /system/bin/app_process /data/local/tmp MtkDirectTool get g_disp__disp_back_light' 2>/dev/null | grep -oE '[0-9]+$' | tail -n 1); \
-             echo VOL=$(cmd media_session volume --stream 3 --get 2>/dev/null | grep -oE 'volume is [0-9]+' | grep -oE '[0-9]+')"
-        };
+             echo VOL=$(cmd media_session volume --stream 3 --get 2>/dev/null | grep -oE 'volume is [0-9]+' | grep -oE '[0-9]+')");
+        }
 
-        let (_, out, _) = self.shell(cmd, 4500);
-        let mut is_ext = false;
+        let (rc, out, _) = self.shell(&cmd, 4500);
+        if rc != 0 {
+            return st;
+        }
         let mut last_src: i32 = -1;
 
         for raw in out.lines() {
@@ -853,8 +907,6 @@ impl DeviceController {
                 if let Ok(n) = v.trim().parse::<i32>() {
                     last_src = n;
                 }
-            } else if let Some(v) = line.strip_prefix("FOC=") {
-                is_ext = v.to_ascii_lowercase().contains("externalsourceactivity");
             } else if let Some(v) = line.strip_prefix("BL=") {
                 if let Ok(n) = v.trim().parse::<i32>() {
                     if (0..=100).contains(&n) {
@@ -883,10 +935,10 @@ impl DeviceController {
             self.remember_external_source(ext);
         }
 
-        st.active_source = if !is_ext {
-            SignalSource::TvSystem
-        } else {
-            last_ext.unwrap_or(SignalSource::Dp)
+        st.active_source = match parse_focus(&out) {
+            Some(Focus::TV) => SignalSource::TvSystem,
+            Some(Focus::External) => last_ext.unwrap_or(SignalSource::Unknown),
+            None => SignalSource::Unknown,
         };
 
         // Rootless DDC/CI backlight readout fallback when TV is unrooted and displaying PC input

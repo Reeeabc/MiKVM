@@ -1,5 +1,5 @@
 use super::state::{current_mode, CREATE_NO_WINDOW, WM_DP_RETURNED};
-use crate::adb::DeviceController;
+use crate::adb::{parse_focus, DeviceController, Focus, FOCUS_PROBE};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -10,8 +10,20 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-pub(super) fn is_external_source_focus(dumpsys_out: &str) -> bool {
-    dumpsys_out.to_ascii_lowercase().contains("externalsourceactivity")
+#[derive(Default)]
+struct ReturnDetector {
+    saw_tv: bool,
+    previous_external: bool,
+}
+
+impl ReturnDetector {
+    fn returned(&mut self, focus: Option<Focus>) -> bool {
+        self.saw_tv |= focus == Some(Focus::TV);
+        let external = focus == Some(Focus::External);
+        let returned = external && (self.saw_tv || self.previous_external);
+        self.previous_external = external;
+        returned
+    }
 }
 
 /// Optimized DP Watcher: reuses a single persistent `adb shell` stream instead of spawning
@@ -25,8 +37,8 @@ pub(super) fn spawn_dp_return_watcher(
 ) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(500));
-        let mut saw_non_ext = false;
-        let mut consecutive_ext = 0;
+        let mut detector = ReturnDetector::default();
+        let probe = format!("{FOCUS_PROBE}; echo __MK_END__\n");
 
         let mut shell_child = Command::new(&adb_path)
             .args(["-s", &addr, "shell"])
@@ -48,8 +60,7 @@ pub(super) fn spawn_dp_return_watcher(
             let mut used_persistent = false;
 
             if let (Some(ref mut sin), Some(ref mut rdr)) = (&mut stdin_opt, &mut reader_opt) {
-                let probe = b"dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'; echo __MK_END__\n";
-                if sin.write_all(probe).is_ok() && sin.flush().is_ok() {
+                if sin.write_all(probe.as_bytes()).is_ok() && sin.flush().is_ok() {
                     let mut line = String::new();
                     loop {
                         line.clear();
@@ -69,7 +80,9 @@ pub(super) fn spawn_dp_return_watcher(
                 }
             }
 
-            if !used_persistent {
+            let focus = if used_persistent {
+                parse_focus(&out)
+            } else {
                 // Clean up dead pipe and fall back once to single adb call
                 stdin_opt = None;
                 reader_opt = None;
@@ -77,28 +90,20 @@ pub(super) fn spawn_dp_return_watcher(
                     let _ = ch.kill();
                     let _ = ch.wait();
                 }
-                let (_, fallback_out, _) = dev.shell(
-                    "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
-                    2500,
-                );
-                out = fallback_out;
-            }
+                dev.query_focus()
+            };
 
-            let is_ext = is_external_source_focus(&out);
-            if !is_ext && !out.trim().is_empty() {
-                saw_non_ext = true;
-                consecutive_ext = 0;
-            } else if is_ext {
-                consecutive_ext += 1;
-                if saw_non_ext || consecutive_ext >= 2 {
-                    unsafe {
-                        PostMessageW(host_hwnd as HWND, WM_DP_RETURNED, 0, 0);
-                    }
-                    break;
+            if stop.load(Ordering::Relaxed) || !current_mode().is_session_active() {
+                break;
+            }
+            if detector.returned(focus) {
+                unsafe {
+                    PostMessageW(host_hwnd as HWND, WM_DP_RETURNED, 0, 0);
                 }
+                break;
             }
 
-            let sleep_ms = if saw_non_ext { 1100 } else { 450 };
+            let sleep_ms = if detector.saw_tv { 1100 } else { 450 };
             // Sleep in small slices so stop() exits promptly
             let mut slept = 0;
             while slept < sleep_ms && !stop.load(Ordering::Relaxed) {
@@ -119,14 +124,45 @@ pub(super) fn spawn_dp_return_watcher(
 
 #[cfg(test)]
 mod tests {
-    use super::is_external_source_focus;
+    use super::*;
 
     #[test]
     fn external_source_focus_detection() {
         let dp_out = "  mCurrentFocus=Window{2872f13 u0 com.xiaomi.mitv.tvplayer/com.xiaomi.mitv.tvplayer.ExternalSourceActivity}\n";
-        assert!(is_external_source_focus(dp_out));
+        assert_eq!(parse_focus(dp_out), Some(Focus::External));
         let tv_out = "  mCurrentFocus=Window{1e2106e u0 app.orchard.tv/app.orchard.tv.MainActivity}\n";
-        assert!(!is_external_source_focus(tv_out));
-        assert!(!is_external_source_focus(""));
+        assert_eq!(parse_focus(tv_out), Some(Focus::TV));
+        assert_eq!(parse_focus("mCurrentFocus=null\nmFocusedApp=null"), None);
+        assert_eq!(parse_focus("mCurrentFocus=null\nmFocusedApp=ActivityRecord{u0 tv/Home}"), Some(Focus::TV));
+        assert_eq!(parse_focus(""), None);
+    }
+
+    #[test]
+    fn history_and_secondary_displays_cannot_trigger_a_return() {
+        let other = "Display: mDisplayId=7 rootTasks=1\nmFocusedApp=ActivityRecord{ExternalSourceActivity}";
+        let tv = "Display: mDisplayId=0 rootTasks=1\nmCurrentFocus=Window{tv/Home}";
+        let history = "WINDOW MANAGER LAST ANR (dumpsys window lastanr)\nmCurrentFocus=Window{ExternalSourceActivity}";
+        assert!(FOCUS_PROBE.starts_with("dumpsys window displays |"));
+        assert_eq!(parse_focus(history), None);
+        assert_eq!(parse_focus(&format!("{history}\nWINDOW MANAGER DISPLAY CONTENTS\n{tv}")), Some(Focus::TV));
+        for sample in [format!("{other}\n{tv}"), format!("SRC=29\n{tv}\n{other}\nBL=50")] {
+            assert_eq!(parse_focus(&sample), Some(Focus::TV));
+        }
+        assert_eq!(parse_focus(other), None);
+        assert_eq!(parse_focus("Display #0:\nmCurrentFocus=null\nmFocusedApp=ActivityRecord{ExternalSourceActivity}"), Some(Focus::External));
+        assert_eq!(parse_focus("mCurrentFocus=Window{A}\nmCurrentFocus=Window{ExternalSourceActivity}"), None);
+    }
+
+    #[test]
+    fn missing_focus_is_not_evidence_of_a_source_change() {
+        let mut detector = ReturnDetector::default();
+        assert!(!detector.returned(Some(Focus::External)));
+        assert!(!detector.returned(None));
+        assert!(!detector.returned(Some(Focus::External)));
+        assert!(detector.returned(Some(Focus::External)));
+        let mut detector = ReturnDetector::default();
+        assert!(!detector.returned(Some(Focus::TV)));
+        assert!(!detector.returned(None));
+        assert!(detector.returned(Some(Focus::External)));
     }
 }
