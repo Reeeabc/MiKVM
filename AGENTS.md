@@ -29,6 +29,7 @@ Copy-Item "target\release\MiKVM.exe" ".\MiKVM.exe" -Force
 objdump -p ".\MiKVM.exe" | Select-String "DLL Name"
 ```
 Expected DLL list ONLY (Windows system DLLs): `advapi32`, `api-ms-win-core-synch-l1-2-0`, `api-ms-win-shcore-scaling-l1-1-1`, `dwmapi`, `gdi32`, `gdiplus`, `KERNEL32`, `msvcrt`, `ntdll`, `ole32`, `shell32`, `user32`, `ws2_32`.
+MSVC builds use `+crt-static` in `.cargo/config.toml`. CI checks the actual MSVC binary with `dumpbin /dependents` before packaging. A clean GNU build alone cannot confirm the release DLL list.
 
 ### Rebuild `assets/MiTVDaemon.jar` or `assets/MiTVEdge.jar`
 Compile with Java 8 bytecode (`javac --release 8 -d target\dex_tmp\out assets\<Name>.java`; for `MiTVEdge.java`, pass `-sourcepath target\dex_tmp\stubs` with compile-only `android.content.{Context,ContextWrapper,ContentResolver,IContentProvider,AttributionSource}` stubs), then `Set-Location target\dex_tmp\out` and run `java -cp ..\dalvik-dx.jar com.android.dx.command.Main --dex --no-strict --output=...\assets\<Name>.jar <Name>*.class` (excluding `android/` stub classes; keep temporary `dalvik-dx-9.0.0_r3.jar` inside `target/dex_tmp/` and delete `target/dex_tmp/` immediately afterward). Note that `ensure_jars_deployed()` compares file size (`wc -c`) so changed jar sizes auto-push to the TV on connect.

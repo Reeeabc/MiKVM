@@ -39,6 +39,24 @@ jobs:
           }
           Write-Host "Verified embedded Win11 ComCtl32 v6 + PerMonitorV2 manifest ($($bytes.Length) bytes)."
 
+      - name: Verify MiKVM imports only Windows system DLLs
+        shell: pwsh
+        run: |
+          $output = dumpbin.exe /nologo /dependents target/release/MiKVM.exe
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed with exit code $LASTEXITCODE" }
+          $imports = @($output | ForEach-Object {
+            if ($_ -match '^\s*(\S+\.dll)\s*$') { $Matches[1] }
+          })
+          if ('kernel32.dll' -notin $imports) { throw 'Could not read MiKVM imports' }
+          $allowed = @(
+            'advapi32.dll', 'api-ms-win-core-synch-l1-2-0.dll', 'api-ms-win-shcore-scaling-l1-1-1.dll',
+            'dwmapi.dll', 'gdi32.dll', 'gdiplus.dll', 'kernel32.dll', 'msvcrt.dll',
+            'ntdll.dll', 'ole32.dll', 'shell32.dll', 'user32.dll', 'ws2_32.dll'
+          )
+          $unexpected = @($imports | Where-Object { $_ -notin $allowed })
+          if ($unexpected.Count) { throw "Unexpected DLL imports: $($unexpected -join ', ')" }
+          Write-Host "Verified MiKVM imports: $($imports -join ', ')"
+
       - name: Fetch latest official scrcpy (Windows 64-bit)
         shell: pwsh
         run: |
