@@ -187,7 +187,7 @@ Key.Power=Ctrl+Alt+P
 
 ## 5. 发布检查清单
 
-1. 在 Windows 上运行 `cargo test`，确认全部通过（v2.3.3 共 49 项）。运行 `cargo build --release`，确认无错误和警告，并通过 `objdump -p` 检查仅依赖 Windows 系统内置 DLL。CI 还会验证生成的可执行文件已嵌入 ComCtl32 v6 和 PerMonitorV2 清单。
+1. 在 Windows 上运行 `cargo test`，确认全部通过（v2.3.4 共 71 项）。运行 `cargo build --release`，确认无错误和警告，并通过 `objdump -p` 检查仅依赖 Windows 系统内置 DLL。CI 还会验证生成的可执行文件已嵌入 ComCtl32 v6 和 PerMonitorV2 清单。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
 4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.0.apk` 与 `SHA256SUMS.txt`。
