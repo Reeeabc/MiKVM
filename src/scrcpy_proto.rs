@@ -1,3 +1,5 @@
+mod server_log;
+
 use crate::adb::DeviceController;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -645,9 +647,9 @@ impl ScrcpyControlClient {
 
 fn log_server_failure(dev: &DeviceController) {
     if crate::diag::is_enabled() {
-        let (_, out, _) = dev.shell("logcat -d -t 80 -s scrcpy:W AndroidRuntime:E", 1000);
-        for line in out.lines().rev().filter(|l| l.contains("scrcpy")).take(4) {
-            diag_log!("SCRCPY", "{}", line.chars().take(200).collect::<String>());
+        let (_, out, _) = dev.shell("logcat -d -t 80 -v brief -s scrcpy:W AndroidRuntime:E", 1000);
+        for line in server_log::failure_lines(&out) {
+            diag_log!("SCRCPY", "{}", line);
         }
     }
 }
