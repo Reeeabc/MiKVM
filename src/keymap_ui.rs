@@ -5,8 +5,8 @@ use crate::gdi::{
     DpiControl, ThemePalette, WM_DPICHANGED_MSG,
 };
 use crate::keymap::{
-    is_modifier_vk, validate_chord, KeyAction, KeyChord, KeyMap, ACTION_COUNT, ALL_ACTIONS,
-    MOD_ALT, MOD_CTRL, MOD_SHIFT,
+    is_modifier_vk, KeyAction, KeyChord, KeyMap, ACTION_COUNT, ALL_ACTIONS,
+    MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN,
 };
 use crate::takeover::current_mode;
 use std::cell::RefCell;
@@ -19,7 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+    EnableWindow, GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -87,6 +87,9 @@ unsafe fn current_mod_mask() -> u8 {
     }
     if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
         m |= MOD_SHIFT;
+    }
+    if GetAsyncKeyState(VK_LWIN as i32) < 0 || GetAsyncKeyState(VK_RWIN as i32) < 0 {
+        m |= MOD_WIN;
     }
     m
 }
@@ -389,45 +392,32 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             let vk = wp as u16;
             let mods = (lp & 0xFF) as u8;
             let chord = KeyChord::new(mods, vk);
-            let result = KEYMAP_STATE.with(|c| {
+            let pending = KEYMAP_STATE.with(|c| {
                 let mut b = c.borrow_mut();
                 let st = b.as_mut()?;
-                let idx = st.recording?;
-                let act = ALL_ACTIONS[idx];
-                match validate_chord(chord) {
-                    Err(err_msg) => {
-                        st.recording = None;
-                        Some((st.draft.clone(), format!("无效按键（{}）：{}", chord.format(), err_msg)))
-                    }
-                    Ok(()) => {
-                        let msg = if let Some(conflict) = st.draft.find_conflict(act, chord) {
-                            if conflict.is_required() {
-                                st.recording = None;
-                                return Some((
-                                    st.draft.clone(),
-                                    format!("{} 已被必选项「{}」占用，请换一个键", chord.format(), conflict.label()),
-                                ));
-                            }
-                            st.draft.set(conflict, None);
-                            st.draft.set(act, Some(chord));
-                            st.recording = None;
-                            format!(
-                                "已绑定：{} → {}（原「{}」的绑定已自动清除）",
-                                act.label(),
-                                chord.format(),
-                                conflict.label()
-                            )
-                        } else {
-                            st.draft.set(act, Some(chord));
-                            st.recording = None;
-                            format!("已绑定：{} → {}", act.label(), chord.format())
-                        };
-                        Some((st.draft.clone(), msg))
-                    }
-                }
+                let idx = st.recording.take()?;
+                Some((ALL_ACTIONS[idx], st.draft.clone()))
             });
+            let Some((action, mut draft)) = pending else { return 0 };
             uninstall_recorder_hook();
-            if let Some((draft, status)) = result {
+            let status = draft.record(action, chord, |prompt| {
+                MessageBoxW(
+                    hwnd,
+                    to_wide(prompt).as_ptr(),
+                    to_wide("快捷键冲突提醒").as_ptr(),
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                ) == IDYES
+            });
+            let updated = KEYMAP_STATE.with(|c| {
+                let mut b = c.borrow_mut();
+                let Some(st) = b.as_mut() else { return false };
+                if st.hwnd != hwnd || st.recording.is_some() {
+                    return false;
+                }
+                st.draft = draft.clone();
+                true
+            });
+            if updated {
                 refresh_key_buttons(hwnd, &draft, None);
                 set_msg(hwnd, &status);
             }
@@ -449,7 +439,7 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                             return (
                                 Some(st.draft.clone()),
                                 Some(idx),
-                                format!("正在为「{}」录制快捷键，请直接按下目标按键或组合键...", act.label()),
+                                format!("正在为「{}」录制，请直接按键。\r\n不支持 Win 组合键和 Ctrl+Alt+Del。", act.label()),
                             );
                         }
                     }

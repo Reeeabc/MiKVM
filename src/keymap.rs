@@ -3,6 +3,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 pub const MOD_CTRL: u8 = 1 << 0;
 pub const MOD_ALT: u8 = 1 << 1;
 pub const MOD_SHIFT: u8 = 1 << 2;
+// Recorder only. Do not silently turn Win+F11 into F11.
+pub const MOD_WIN: u8 = 1 << 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyChord {
@@ -26,6 +28,9 @@ impl KeyChord {
         if (self.mods & MOD_SHIFT) != 0 {
             parts.push("Shift".to_string());
         }
+        if self.mods & MOD_WIN != 0 {
+            parts.push("Win".to_string());
+        }
         parts.push(vk_to_name(self.vk));
         parts.join("+")
     }
@@ -48,8 +53,13 @@ impl KeyChord {
                 mods |= MOD_ALT;
             } else if t.eq_ignore_ascii_case("shift") {
                 mods |= MOD_SHIFT;
+            } else if t.eq_ignore_ascii_case("win") {
+                mods |= MOD_WIN;
             } else {
-                vk = name_to_vk(t);
+                if vk.is_some() {
+                    return None;
+                }
+                vk = Some(name_to_vk(t)?);
             }
         }
         let vk = vk?;
@@ -234,6 +244,43 @@ impl KeyMap {
         None
     }
 
+    /// Operate on a detached draft. The confirmation dialog can re-enter Win32.
+    pub fn record(
+        &mut self, action: KeyAction, chord: KeyChord, confirm: impl FnOnce(&str) -> bool,
+    ) -> String {
+        let key = chord.format();
+        if let Err(reason) = validate_chord(chord) {
+            return format!("无法绑定 {key}，{reason}");
+        }
+        let conflict = self.find_conflict(action, chord);
+        if conflict.is_some_and(KeyAction::is_required) {
+            return format!("{key} 已用于切回电脑，请换一个键");
+        }
+        let mut hint = "";
+        match shortcut_warning(action, chord) {
+            Some(ShortcutWarning::Confirm(effect)) => {
+                let scope = if action.is_standby_global() { "电视待命或接管时" } else { "接管电视时" };
+                let prompt = format!("{key} 通常用于{effect}。{scope}，MiKVM 可能拦截这个快捷键。\n\n仍要用于「{}」吗？", action.label());
+                if !confirm(&prompt) {
+                    return "已取消，原快捷键保持不变".into();
+                }
+            }
+            Some(ShortcutWarning::Hint(text)) => hint = text,
+            None => {}
+        }
+        let mut msg = format!("已绑定 {key}");
+        if let Some(other) = conflict {
+            self.set(other, None);
+            msg.push_str(&format!("，已清除「{}」的原绑定", other.label()));
+        }
+        self.set(action, Some(chord));
+        if !hint.is_empty() {
+            msg.push_str("\r\n");
+            msg.push_str(hint);
+        }
+        msg
+    }
+
     pub fn match_event(&self, mods: u8, vk: u16) -> Option<KeyAction> {
         let target = KeyChord { mods, vk };
         for act in ALL_ACTIONS {
@@ -304,7 +351,54 @@ pub fn is_modifier_vk(vk: u16) -> bool {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ShortcutWarning {
+    Confirm(&'static str),
+    Hint(&'static str),
+}
+
+fn shortcut_warning(action: KeyAction, chord: KeyChord) -> Option<ShortcutWarning> {
+    use ShortcutWarning::*;
+    let KeyChord { mods, vk } = chord;
+    let system = match vk {
+        VK_ESCAPE if mods == (MOD_CTRL | MOD_SHIFT) => "打开任务管理器并触发 MiKVM 诊断",
+        VK_TAB if mods == MOD_ALT || mods == (MOD_ALT | MOD_SHIFT) || mods == (MOD_CTRL | MOD_ALT) => "切换窗口",
+        VK_ESCAPE if mods == MOD_ALT => "切换窗口",
+        VK_F4 if mods == MOD_ALT => "关闭活动窗口",
+        VK_SNAPSHOT if mods == 0 || mods == MOD_ALT => "截屏",
+        _ => "",
+    };
+    if !system.is_empty() {
+        return Some(Confirm(system));
+    }
+    // Ordinary remote actions never intercept PC input in standby.
+    if !action.is_standby_global() {
+        return None;
+    }
+    if mods == 0 {
+        return Some(Hint("电视待命时会拦截此单键，建议加 Ctrl 或 Alt。"));
+    }
+    if mods != MOD_CTRL {
+        return None;
+    }
+    match u8::try_from(vk).ok()? {
+        b'W' => Some(Hint("电视待命时可能影响关闭标签页。")),
+        b'T' => Some(Hint("电视待命时可能影响新建标签页。")),
+        b'N' => Some(Hint("电视待命时可能影响新建窗口。")),
+        b'P' => Some(Hint("电视待命时可能影响打印。")),
+        b'R' => Some(Hint("电视待命时可能影响刷新页面。")),
+        b'C' | b'V' | b'X' | b'A' | b'Z' | b'S' | b'F' => Some(Hint("电视待命时可能影响常用编辑快捷键。")),
+        _ => None,
+    }
+}
+
 pub fn validate_chord(chord: KeyChord) -> Result<(), &'static str> {
+    if chord.mods & MOD_WIN != 0 {
+        return Err("暂不支持 Win 组合键");
+    }
+    if chord.mods == (MOD_CTRL | MOD_ALT) && chord.vk == VK_DELETE {
+        return Err("这是 Windows 保留的安全组合键");
+    }
     if is_modifier_vk(chord.vk) {
         return Err("不能只绑定修饰键，请配合其他按键");
     }
@@ -475,6 +569,50 @@ mod tests {
         assert!(KeyChord::parse("A").is_none());
         assert!(KeyChord::parse("Shift+A").is_none());
         assert!(KeyChord::parse("Up").is_none());
+    }
+
+    #[test]
+    fn hard_conflicts_are_rejected_before_changing_any_binding() {
+        for bad in ["Ctrl+Alt+Delete", "Win+F11", "Ctrl+Win+W", "Alt+Ctrl", "Ctrl+Bad+F4"] {
+            assert!(KeyChord::parse(bad).is_none(), "{bad}");
+        }
+        let mut km = KeyMap::default();
+        let original = km.bindings;
+        let required = km.get(KeyAction::ReturnDp).unwrap();
+        for chord in [required, KeyChord::new(MOD_CTRL | MOD_ALT, VK_DELETE)] {
+            km.record(KeyAction::ToggleFocus, chord, |_| panic!());
+            assert_eq!(km.bindings, original);
+        }
+    }
+
+    #[test]
+    fn system_shortcuts_require_consent_and_exact_modifiers() {
+        let mut km = KeyMap::default();
+        for key in ["Alt+Tab", "Alt+Shift+Tab", "Alt+F4", "Ctrl+Shift+Esc", "PrtSc"] {
+            let chord = KeyChord::parse(key).unwrap();
+            let original = km.bindings;
+            km.record(KeyAction::ReturnDp, chord, |_| false);
+            assert_eq!(km.bindings, original, "{key}");
+            km.record(KeyAction::ReturnDp, chord, |_| true);
+            assert_eq!(km.get(KeyAction::ReturnDp), Some(chord));
+        }
+        for key in ["Ctrl+Alt+F4", "Ctrl+Shift+W", "Ctrl+Alt+P", "Ctrl+Alt+D"] {
+            assert_eq!(shortcut_warning(KeyAction::ToggleFocus, KeyChord::parse(key).unwrap()), None);
+        }
+    }
+
+    #[test]
+    fn standby_warnings_do_not_flag_tv_only_presets() {
+        for key in ["Esc", "F11", "F12", "Ctrl+W", "Ctrl+T", "Ctrl+N", "Ctrl+P", "Ctrl+R"] {
+            let chord = KeyChord::parse(key).unwrap();
+            assert_eq!(shortcut_warning(KeyAction::Back, chord), None);
+            assert!(matches!(shortcut_warning(KeyAction::ReturnDp, chord), Some(ShortcutWarning::Hint(_))));
+        }
+        let mut km = KeyMap::default();
+        let shortcut = KeyChord::parse("Ctrl+W").unwrap();
+        let message = km.record(KeyAction::ToggleFocus, shortcut, |_| panic!());
+        assert!(message.contains("关闭标签页"));
+        assert_eq!(km.get(KeyAction::ToggleFocus), Some(shortcut));
     }
 
     #[test]
