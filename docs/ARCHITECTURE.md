@@ -14,7 +14,7 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | `src/sys_dll.rs` | 统一的系统 DLL 安全动态加载封装（强制 `LOAD_LIBRARY_SEARCH_SYSTEM32` 防劫持，解析失败自动 `FreeLibrary` 防泄漏），供 `ddc` / `lan_scan` / `update` / `gdi` 复用 | 平台层（Windows） |
 | `src/diag.rs` | 默认开启的自动轮转诊断日志（`DebugLog=True` / `--debug-log`，写数据目录 `mikvm.log`，512 KB 自动轮转），支持设置页动态开关与无死锁 `panic` 崩溃强制落盘 | 平台层（Windows 时间戳） |
 | `src/ddc.rs` | 动态加载内置 `dxva2.dll`（VCP `0x10`），对支持 DDC/CI 的外接显示器免 Root 直调 DP/HDMI 背光（注：Redmi G Pro 27U MT9655 澎湃OS 固件不支持 DDC/CI） | 平台层（Windows） |
-| `src/lan_scan.rs` | 动态调用 `iphlpapi.dll` 枚举私网 `/24` 网段、32 线程并发扫描 5555 端口（内置代理/TUN 假开放网段熔断与探测后自动断开清理）并通过 `getprop` 优先识别小米/红米机型 | 平台层（Windows） |
+| `src/lan_scan.rs` | 动态调用 `iphlpapi.dll` 枚举私网 `/24` 网段、32 线程并发扫描 5555 端口并用 ADB `CNXN` 握手头过滤代理/TUN 假连通（失败/非目标主机自动断开），再通过 `getprop` 优先识别小米/红米机型 | 平台层（Windows） |
 | `src/adb_proto.rs` | 纯 Rust 直连本地 ADB Server（`127.0.0.1:5037`）TCP 协议客户端（`get-state` / `connect` / `disconnect` / `shell,v2`），免频繁拉起 `adb.exe` 子进程 | **100% 跨平台** |
 | `src/adb.rs` | ADB 命令执行（优先走 `adb_proto.rs` 5037 直连，守护未起时自动回退 `adb.exe`）、设备状态合并查询、自动校验并推送 `assets/*.jar`、异步常驻按键 shell 管道、`MiTVDaemon` 单队列合并与按需保活工作线程（背光内置最低下限 `1` 防黑屏） | **跨平台**（仅隐藏窗口 flag 为 Win32） |
 | `src/update.rs` | 按需检查更新与一键自更新模块：动态加载系统 `winhttp.dll`，通过 `302 Location` + `releases.atom` 探测新版与精简说明；便携可写目录下支持拉取 `lite.zip`、纯 Rust SHA-256 强制校验并无黑框热替换重启（保留 `config.ini` 与 `scrcpy/`） | 平台层（Windows） |

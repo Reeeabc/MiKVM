@@ -470,6 +470,10 @@ impl DeviceController {
         self.adb_disconnect_raw(addr, 1000);
     }
 
+    pub(crate) fn is_device_online(&self, addr: &str) -> bool {
+        !addr.trim().is_empty() && self.query_device_state(addr, 600).trim() == "device"
+    }
+
     /// Polls `get-state` briefly after `adb connect` so wireless ADB has time to finish
     /// its asynchronous handshake from `offline` -> `device` instead of failing at 0ms.
     fn wait_until_device(&self, addr: &str, max_wait_ms: u64) -> String {

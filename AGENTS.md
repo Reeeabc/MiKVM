@@ -76,7 +76,7 @@ MiKVM/
     ├── config.rs                  # config.ini atomic loader/saver, portable or %LOCALAPPDATA%\MiKVM read-only fallback, theme query, autostart
     ├── sys_dll.rs                 # Shared System32-only dynamic DLL loader (`LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` + RAII `FreeLibrary`)
     ├── ddc.rs                     # Optional DDC/CI VCP 0x10 fallback via dynamic dxva2.dll (DDC-capable monitors only; 27U MT9655 lacks DDC/CI)
-    ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + TUN subnet circuit breaker + prop ranking
+    ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + ADB CNXN banner check (TUN-safe) + prop ranking
     ├── adb_proto.rs               # Direct TCP client for local ADB server (127.0.0.1:5037: get-state, connect, disconnect, shell,v2)
     ├── adb.rs                     # ADB runner (5037 direct first + adb.exe fallback), status query, MiTVDaemon, MIN_BACKLIGHT=1 guard
     ├── adb/deploy.rs              # Bounded, size-checked staging for the 3 active helper JARs and scrcpy-server

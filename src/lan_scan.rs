@@ -2,18 +2,16 @@ use crate::adb::DeviceController;
 use crate::config::AppConfig;
 use crate::sys_dll::SystemDll;
 use std::ffi::c_void;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const WORKER_COUNT: usize = 32;
 const CONNECT_TIMEOUT_MS: u64 = 220;
+const BANNER_TIMEOUT_MS: u64 = 350;
 const MAX_SUBNETS: usize = 3;
-/// If a single `/24` subnet reports this many or more hosts with port 5555 "open",
-/// a transparent proxy / TUN adapter is synthesizing TCP SYN-ACKs; trip the circuit breaker
-/// immediately instead of flooding ADB server with hundreds of `offline` zombies.
-const MAX_OPEN_PER_SUBNET: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredDevice {
@@ -197,8 +195,47 @@ fn select_rediscovered_tv<'a>(
         .min_by(|a, b| a.addr.cmp(&b.addr))
 }
 
-fn is_tun_intercepted_count(open_count: usize) -> bool {
-    open_count >= MAX_OPEN_PER_SUBNET
+/// Builds a minimal 31-byte ADB `CNXN` handshake packet (`host::\0`).
+/// A genuine Android ADB daemon replies with a 24-byte `CNXN` or `AUTH` packet within milliseconds,
+/// whereas transparent proxy / TUN adapters synthesizing TCP SYN-ACKs return EOF or time out.
+fn build_adb_cnxn_probe() -> [u8; 31] {
+    const PAYLOAD: &[u8; 7] = b"host::\0";
+    let mut crc: u32 = 0;
+    for &b in PAYLOAD {
+        crc = crc.wrapping_add(b as u32);
+    }
+    let cmd = u32::from_le_bytes(*b"CNXN");
+    let mut pkt = [0u8; 31];
+    pkt[0..4].copy_from_slice(&cmd.to_le_bytes());
+    pkt[4..8].copy_from_slice(&0x0100_0000u32.to_le_bytes()); // A_VERSION
+    pkt[8..12].copy_from_slice(&4096u32.to_le_bytes()); // maxdata
+    pkt[12..16].copy_from_slice(&(PAYLOAD.len() as u32).to_le_bytes());
+    pkt[16..20].copy_from_slice(&crc.to_le_bytes());
+    pkt[20..24].copy_from_slice(&(!cmd).to_le_bytes()); // magic = cmd ^ 0xffffffff
+    pkt[24..31].copy_from_slice(PAYLOAD);
+    pkt
+}
+
+fn is_adb_banner_magic(magic: &[u8]) -> bool {
+    magic.len() >= 4 && (&magic[..4] == b"CNXN" || &magic[..4] == b"AUTH")
+}
+
+/// Returns `(tcp_connected, has_valid_adb_banner)`.
+fn probe_adb_banner_at(sa: SocketAddr) -> (bool, bool) {
+    let Ok(mut stream) = TcpStream::connect_timeout(&sa, Duration::from_millis(CONNECT_TIMEOUT_MS))
+    else {
+        return (false, false);
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(BANNER_TIMEOUT_MS)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(BANNER_TIMEOUT_MS)));
+    let probe = build_adb_cnxn_probe();
+    if stream.write_all(&probe).is_err() {
+        return (true, false);
+    }
+    let mut hdr = [0u8; 4];
+    let ok = stream.read_exact(&mut hdr).is_ok() && is_adb_banner_magic(&hdr);
+    (true, ok)
 }
 
 fn build_subnet_targets(
@@ -217,36 +254,34 @@ fn build_subnet_targets(
     targets
 }
 
-/// Probes one `/24` subnet for open `port` hosts. Returns `Err(open_count)` and trips early
-/// if a TUN / transparent proxy intercepts the subnet with fake TCP handshakes.
-fn probe_subnet_open_ports(
+/// Probes one `/24` subnet for genuine ADB daemons by verifying an ADB `CNXN`/`AUTH` banner
+/// after TCP connect. Penetrates transparent proxy / TUN fake SYN-ACKs without polluting ADB server.
+fn probe_subnet_adb_hosts(
     prefix: [u8; 3],
     self_ips: &[Ipv4Addr],
     skip_ip: Option<Ipv4Addr>,
     port: u16,
     is_cancelled: &Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Result<Vec<Ipv4Addr>, usize> {
+) -> Vec<Ipv4Addr> {
     let targets = build_subnet_targets(prefix, self_ips, skip_ip);
     if targets.is_empty() || is_cancelled() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let targets = Arc::new(targets);
     let next_idx = Arc::new(AtomicUsize::new(0));
-    let open_count = Arc::new(AtomicUsize::new(0));
-    let tripped = Arc::new(AtomicBool::new(false));
-    let open_ips = Arc::new(Mutex::new(Vec::<Ipv4Addr>::new()));
+    let tcp_fake_count = Arc::new(AtomicUsize::new(0));
+    let adb_ips = Arc::new(Mutex::new(Vec::<Ipv4Addr>::new()));
     let workers = WORKER_COUNT.min(targets.len());
 
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
         let t = Arc::clone(&targets);
         let idx = Arc::clone(&next_idx);
-        let cnt = Arc::clone(&open_count);
-        let trip = Arc::clone(&tripped);
-        let found = Arc::clone(&open_ips);
+        let fake_cnt = Arc::clone(&tcp_fake_count);
+        let found = Arc::clone(&adb_ips);
         let cancel = Arc::clone(is_cancelled);
         handles.push(std::thread::spawn(move || loop {
-            if cancel() || trip.load(Ordering::Acquire) {
+            if cancel() {
                 break;
             }
             let i = idx.fetch_add(1, Ordering::Relaxed);
@@ -255,15 +290,13 @@ fn probe_subnet_open_ports(
             }
             let ip = t[i];
             let sa = SocketAddr::V4(SocketAddrV4::new(ip, port));
-            if TcpStream::connect_timeout(&sa, Duration::from_millis(CONNECT_TIMEOUT_MS)).is_ok() {
-                let n = cnt.fetch_add(1, Ordering::AcqRel) + 1;
-                if is_tun_intercepted_count(n) {
-                    trip.store(true, Ordering::Release);
-                    break;
-                }
+            let (tcp_ok, adb_ok) = probe_adb_banner_at(sa);
+            if adb_ok {
                 if let Ok(mut g) = found.lock() {
                     g.push(ip);
                 }
+            } else if tcp_ok {
+                fake_cnt.fetch_add(1, Ordering::Relaxed);
             }
         }));
     }
@@ -271,20 +304,20 @@ fn probe_subnet_open_ports(
         let _ = h.join();
     }
 
-    let total = open_count.load(Ordering::Acquire);
-    if tripped.load(Ordering::Acquire) || is_tun_intercepted_count(total) {
+    let result = adb_ips.lock().map(|g| g.clone()).unwrap_or_default();
+    let fake_tcp = tcp_fake_count.load(Ordering::Relaxed);
+    if fake_tcp >= 16 {
         diag_log!(
             "SCAN",
-            "subnet {}.{}.{}.0/24 looks proxy/TUN-intercepted ({}+ open on port {}), skipped",
+            "subnet {}.{}.{}.0/24 filtered {} non-ADB/TUN TCP replies, verified {} ADB host(s)",
             prefix[0],
             prefix[1],
             prefix[2],
-            total,
-            port
+            fake_tcp,
+            result.len()
         );
-        return Err(total);
     }
-    Ok(open_ips.lock().map(|g| g.clone()).unwrap_or_default())
+    result
 }
 
 fn identify_adb_host(
@@ -346,11 +379,22 @@ pub fn scan_lan_adb_devices(dev: &Arc<DeviceController>, hint_addr: &str) -> Vec
     );
     let never_cancel: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| false);
     let mut results = Vec::new();
+    let mut skip_hint: Option<Ipv4Addr> = None;
+
+    // Fast-path: if the current hint IP is already online in ADB server, include it directly
+    // without opening a second CNXN probe socket against an active session.
+    if let Some(hip) = hint_ip {
+        let hint_full = format!("{}:{}", hip, port);
+        if dev.is_device_online(&hint_full) {
+            results.push(identify_adb_host(dev, hip, port, hint_addr));
+            skip_hint = Some(hip);
+        }
+    }
+
     for p in prefixes {
-        if let Ok(ips) = probe_subnet_open_ports(p, &locals, None, port, &never_cancel) {
-            for ip in ips {
-                results.push(identify_adb_host(dev, ip, port, hint_addr));
-            }
+        let ips = probe_subnet_adb_hosts(p, &locals, skip_hint, port, &never_cancel);
+        for ip in ips {
+            results.push(identify_adb_host(dev, ip, port, hint_addr));
         }
     }
 
@@ -359,7 +403,7 @@ pub fn scan_lan_adb_devices(dev: &Arc<DeviceController>, hint_addr: &str) -> Vec
 }
 
 /// Fast subnet-by-subnet auto-rediscovery when router DHCP reassigns the TV's IP.
-/// Probes the old address's `/24` subnet first (~1.7s) and stops as soon as a verified
+/// Probes the old address's `/24` subnet first and stops as soon as a verified
 /// Xiaomi/Redmi TV/monitor is found at a new IP.
 pub fn rediscover_xiaomi_tv<F>(
     dev: &Arc<DeviceController>,
@@ -388,9 +432,7 @@ where
         if cancel() {
             return None;
         }
-        let Ok(open_ips) = probe_subnet_open_ports(p, &locals, old_ip, port, &cancel) else {
-            continue;
-        };
+        let open_ips = probe_subnet_adb_hosts(p, &locals, old_ip, port, &cancel);
         if cancel() {
             return None;
         }
@@ -495,11 +537,39 @@ mod tests {
     }
 
     #[test]
-    fn tun_circuit_breaker_trips_at_threshold() {
-        assert!(!is_tun_intercepted_count(0));
-        assert!(!is_tun_intercepted_count(MAX_OPEN_PER_SUBNET - 1));
-        assert!(is_tun_intercepted_count(MAX_OPEN_PER_SUBNET));
-        assert!(is_tun_intercepted_count(254));
+    fn adb_cnxn_banner_probe_distinguishes_real_adb_from_tun_fake_tcp() {
+        use std::net::TcpListener;
+
+        let pkt = build_adb_cnxn_probe();
+        assert_eq!(&pkt[0..4], b"CNXN");
+        assert_eq!(&pkt[24..31], b"host::\0");
+        assert!(is_adb_banner_magic(b"CNXN"));
+        assert!(is_adb_banner_magic(b"AUTH"));
+        assert!(!is_adb_banner_magic(b"HTTP"));
+        assert!(!is_adb_banner_magic(b""));
+
+        // 1. Simulated real ADB daemon replying with AUTH
+        let listener_adb = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_adb = listener_adb.local_addr().unwrap();
+        let t1 = std::thread::spawn(move || {
+            let (mut s, _) = listener_adb.accept().unwrap();
+            let mut req = [0u8; 31];
+            s.read_exact(&mut req).unwrap();
+            assert_eq!(&req[0..4], b"CNXN");
+            s.write_all(b"AUTH\x01\x00\x00\x00").unwrap();
+        });
+        assert_eq!(probe_adb_banner_at(addr_adb), (true, true));
+        t1.join().unwrap();
+
+        // 2. Simulated TUN / proxy accepting TCP then closing without ADB banner
+        let listener_tun = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_tun = listener_tun.local_addr().unwrap();
+        let t2 = std::thread::spawn(move || {
+            let (_s, _) = listener_tun.accept().unwrap();
+            // Drop immediately without sending ADB banner
+        });
+        assert_eq!(probe_adb_banner_at(addr_tun), (true, false));
+        t2.join().unwrap();
     }
 
     #[test]
