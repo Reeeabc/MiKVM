@@ -3,13 +3,17 @@ use crate::config::AppConfig;
 use crate::sys_dll::SystemDll;
 use std::ffi::c_void;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const WORKER_COUNT: usize = 32;
 const CONNECT_TIMEOUT_MS: u64 = 220;
 const MAX_SUBNETS: usize = 3;
+/// If a single `/24` subnet reports this many or more hosts with port 5555 "open",
+/// a transparent proxy / TUN adapter is synthesizing TCP SYN-ACKs; trip the circuit breaker
+/// immediately instead of flooding ADB server with hundreds of `offline` zombies.
+const MAX_OPEN_PER_SUBNET: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredDevice {
@@ -140,27 +144,6 @@ fn build_subnet_prefixes(
     prefixes
 }
 
-fn build_scan_targets(
-    local_ips: &[Ipv4Addr],
-    hint_ip: Option<Ipv4Addr>,
-) -> Vec<Ipv4Addr> {
-    let mut self_ips: Vec<Ipv4Addr> = local_ips.to_vec();
-    self_ips.sort();
-    self_ips.dedup();
-
-    let prefixes = build_subnet_prefixes(local_ips, hint_ip);
-    let mut targets = Vec::with_capacity(prefixes.len() * 254);
-    for p in prefixes {
-        for host in 1u8..=254u8 {
-            let ip = Ipv4Addr::new(p[0], p[1], p[2], host);
-            if !self_ips.contains(&ip) {
-                targets.push(ip);
-            }
-        }
-    }
-    targets
-}
-
 fn classify_adb_props(raw: &str) -> (String, bool, bool) {
     let mut parts = raw.split('|').map(|s| s.trim());
     let model = parts.next().unwrap_or("");
@@ -214,16 +197,43 @@ fn select_rediscovered_tv<'a>(
         .min_by(|a, b| a.addr.cmp(&b.addr))
 }
 
-fn probe_open_ports(
-    targets: Vec<Ipv4Addr>,
+fn is_tun_intercepted_count(open_count: usize) -> bool {
+    open_count >= MAX_OPEN_PER_SUBNET
+}
+
+fn build_subnet_targets(
+    prefix: [u8; 3],
+    self_ips: &[Ipv4Addr],
+    skip_ip: Option<Ipv4Addr>,
+) -> Vec<Ipv4Addr> {
+    let mut targets = Vec::with_capacity(254);
+    for host in 1u8..=254u8 {
+        let ip = Ipv4Addr::new(prefix[0], prefix[1], prefix[2], host);
+        if skip_ip == Some(ip) || self_ips.contains(&ip) {
+            continue;
+        }
+        targets.push(ip);
+    }
+    targets
+}
+
+/// Probes one `/24` subnet for open `port` hosts. Returns `Err(open_count)` and trips early
+/// if a TUN / transparent proxy intercepts the subnet with fake TCP handshakes.
+fn probe_subnet_open_ports(
+    prefix: [u8; 3],
+    self_ips: &[Ipv4Addr],
+    skip_ip: Option<Ipv4Addr>,
     port: u16,
     is_cancelled: &Arc<dyn Fn() -> bool + Send + Sync>,
-) -> Vec<Ipv4Addr> {
+) -> Result<Vec<Ipv4Addr>, usize> {
+    let targets = build_subnet_targets(prefix, self_ips, skip_ip);
     if targets.is_empty() || is_cancelled() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let targets = Arc::new(targets);
     let next_idx = Arc::new(AtomicUsize::new(0));
+    let open_count = Arc::new(AtomicUsize::new(0));
+    let tripped = Arc::new(AtomicBool::new(false));
     let open_ips = Arc::new(Mutex::new(Vec::<Ipv4Addr>::new()));
     let workers = WORKER_COUNT.min(targets.len());
 
@@ -231,10 +241,12 @@ fn probe_open_ports(
     for _ in 0..workers {
         let t = Arc::clone(&targets);
         let idx = Arc::clone(&next_idx);
+        let cnt = Arc::clone(&open_count);
+        let trip = Arc::clone(&tripped);
         let found = Arc::clone(&open_ips);
         let cancel = Arc::clone(is_cancelled);
         handles.push(std::thread::spawn(move || loop {
-            if cancel() {
+            if cancel() || trip.load(Ordering::Acquire) {
                 break;
             }
             let i = idx.fetch_add(1, Ordering::Relaxed);
@@ -244,6 +256,11 @@ fn probe_open_ports(
             let ip = t[i];
             let sa = SocketAddr::V4(SocketAddrV4::new(ip, port));
             if TcpStream::connect_timeout(&sa, Duration::from_millis(CONNECT_TIMEOUT_MS)).is_ok() {
+                let n = cnt.fetch_add(1, Ordering::AcqRel) + 1;
+                if is_tun_intercepted_count(n) {
+                    trip.store(true, Ordering::Release);
+                    break;
+                }
                 if let Ok(mut g) = found.lock() {
                     g.push(ip);
                 }
@@ -254,12 +271,30 @@ fn probe_open_ports(
         let _ = h.join();
     }
 
-    open_ips.lock().map(|g| g.clone()).unwrap_or_default()
+    let total = open_count.load(Ordering::Acquire);
+    if tripped.load(Ordering::Acquire) || is_tun_intercepted_count(total) {
+        diag_log!(
+            "SCAN",
+            "subnet {}.{}.{}.0/24 looks proxy/TUN-intercepted ({}+ open on port {}), skipped",
+            prefix[0],
+            prefix[1],
+            prefix[2],
+            total,
+            port
+        );
+        return Err(total);
+    }
+    Ok(open_ips.lock().map(|g| g.clone()).unwrap_or_default())
 }
 
-fn identify_adb_host(dev: &Arc<DeviceController>, ip: Ipv4Addr, port: u16) -> DiscoveredDevice {
+fn identify_adb_host(
+    dev: &Arc<DeviceController>,
+    ip: Ipv4Addr,
+    port: u16,
+    keep_addr: &str,
+) -> DiscoveredDevice {
     let addr = format!("{}:{}", ip, port);
-    let adb_ready = dev.test_connect(&addr);
+    let adb_ready = dev.probe_adb_addr(&addr);
     let (label, is_xiaomi, is_tv_model) = if adb_ready {
         let (_, out, _) = dev.run_adb(
             &[
@@ -274,6 +309,10 @@ fn identify_adb_host(dev: &Arc<DeviceController>, ip: Ipv4Addr, port: u16) -> Di
     } else {
         ("端口开放 (待确认 ADB)".to_string(), false, false)
     };
+    // Avoid leaving unrelated ADB connections open in the local ADB server
+    if adb_ready && !is_tv_model && !addr.eq_ignore_ascii_case(keep_addr.trim()) {
+        dev.disconnect_addr(&addr);
+    }
     diag_log!(
         "SCAN",
         "candidate addr={} ready={} xiaomi={} tv={} label={}",
@@ -297,20 +336,22 @@ fn identify_adb_host(dev: &Arc<DeviceController>, ip: Ipv4Addr, port: u16) -> Di
 pub fn scan_lan_adb_devices(dev: &Arc<DeviceController>, hint_addr: &str) -> Vec<DiscoveredDevice> {
     let (hint_ip, port) = extract_hint_ipv4_and_port(hint_addr);
     let locals = enumerate_local_private_ipv4s();
-    let targets = build_scan_targets(&locals, hint_ip);
+    let prefixes = build_subnet_prefixes(&locals, hint_ip);
     diag_log!(
         "SCAN",
-        "start port={} local_ifaces={} targets={}",
+        "start port={} local_ifaces={} subnets={}",
         port,
         locals.len(),
-        targets.len()
+        prefixes.len()
     );
     let never_cancel: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| false);
-    let ips = probe_open_ports(targets, port, &never_cancel);
-
-    let mut results = Vec::with_capacity(ips.len());
-    for ip in ips {
-        results.push(identify_adb_host(dev, ip, port));
+    let mut results = Vec::new();
+    for p in prefixes {
+        if let Ok(ips) = probe_subnet_open_ports(p, &locals, None, port, &never_cancel) {
+            for ip in ips {
+                results.push(identify_adb_host(dev, ip, port, hint_addr));
+            }
+        }
     }
 
     sort_discovered_devices(&mut results);
@@ -347,15 +388,9 @@ where
         if cancel() {
             return None;
         }
-        let mut targets = Vec::with_capacity(254);
-        for host in 1u8..=254u8 {
-            let ip = Ipv4Addr::new(p[0], p[1], p[2], host);
-            if Some(ip) == old_ip || locals.contains(&ip) {
-                continue;
-            }
-            targets.push(ip);
-        }
-        let open_ips = probe_open_ports(targets, port, &cancel);
+        let Ok(open_ips) = probe_subnet_open_ports(p, &locals, old_ip, port, &cancel) else {
+            continue;
+        };
         if cancel() {
             return None;
         }
@@ -364,7 +399,7 @@ where
             if cancel() {
                 return None;
             }
-            found_in_subnet.push(identify_adb_host(dev, ip, port));
+            found_in_subnet.push(identify_adb_host(dev, ip, port, old_addr));
         }
         if let Some(best) = select_rediscovered_tv(&found_in_subnet, old_addr) {
             diag_log!(
@@ -445,13 +480,26 @@ mod tests {
     #[test]
     fn scan_targets_skip_self_and_prioritize_hint_subnet() {
         let locals = [Ipv4Addr::new(172, 20, 10, 2), Ipv4Addr::new(192, 168, 1, 10)];
-        let targets = build_scan_targets(&locals, Some(Ipv4Addr::new(192, 168, 1, 200)));
-        assert_eq!(targets.len(), 253 + 253);
-        // Hint subnet 192.168.1.x comes first
-        assert_eq!(targets[0], Ipv4Addr::new(192, 168, 1, 1));
-        assert!(!targets.contains(&Ipv4Addr::new(192, 168, 1, 10)));
-        assert!(!targets.contains(&Ipv4Addr::new(172, 20, 10, 2)));
-        assert!(targets.contains(&Ipv4Addr::new(192, 168, 1, 200)));
+        let prefixes = build_subnet_prefixes(&locals, Some(Ipv4Addr::new(192, 168, 1, 200)));
+        assert_eq!(prefixes, vec![[192, 168, 1], [172, 20, 10]]);
+
+        let first = build_subnet_targets(prefixes[0], &locals, None);
+        assert_eq!(first.len(), 253);
+        assert_eq!(first[0], Ipv4Addr::new(192, 168, 1, 1));
+        assert!(!first.contains(&Ipv4Addr::new(192, 168, 1, 10)));
+        assert!(first.contains(&Ipv4Addr::new(192, 168, 1, 200)));
+
+        let skipped = build_subnet_targets(prefixes[0], &locals, Some(Ipv4Addr::new(192, 168, 1, 200)));
+        assert_eq!(skipped.len(), 252);
+        assert!(!skipped.contains(&Ipv4Addr::new(192, 168, 1, 200)));
+    }
+
+    #[test]
+    fn tun_circuit_breaker_trips_at_threshold() {
+        assert!(!is_tun_intercepted_count(0));
+        assert!(!is_tun_intercepted_count(MAX_OPEN_PER_SUBNET - 1));
+        assert!(is_tun_intercepted_count(MAX_OPEN_PER_SUBNET));
+        assert!(is_tun_intercepted_count(254));
     }
 
     #[test]

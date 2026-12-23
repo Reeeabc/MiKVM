@@ -466,6 +466,45 @@ impl DeviceController {
         }
     }
 
+    pub(crate) fn disconnect_addr(&self, addr: &str) {
+        self.adb_disconnect_raw(addr, 1000);
+    }
+
+    /// Polls `get-state` briefly after `adb connect` so wireless ADB has time to finish
+    /// its asynchronous handshake from `offline` -> `device` instead of failing at 0ms.
+    fn wait_until_device(&self, addr: &str, max_wait_ms: u64) -> String {
+        let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+        loop {
+            let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+            let st = self.query_device_state(addr, rem_ms.clamp(250, 1000));
+            let trimmed = st.trim();
+            if trimmed == "device" || trimmed == "unauthorized" || Instant::now() >= deadline {
+                return st;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
+
+    /// Lightweight one-shot ADB probe used by LAN scanning: disconnects failed candidates so
+    /// unreachable or proxy-intercepted IPs never accumulate as `offline` zombies in ADB server.
+    pub(crate) fn probe_adb_addr(&self, addr: &str) -> bool {
+        if self.query_device_state(addr, 800).trim() == "device" {
+            return true;
+        }
+        let (out, err) = self.adb_connect_raw(addr, 2000);
+        let combined = format!("{} {}", out, err).to_ascii_lowercase();
+        if combined.contains("connected to") || combined.contains("already connected") {
+            let st = self.wait_until_device(addr, 450);
+            if st.trim() == "device" {
+                return true;
+            }
+            self.adb_disconnect_raw(addr, 800);
+            diag_log!("ADB", "probe {} post-state={} (disconnected)", addr, st.trim());
+            return false;
+        }
+        false
+    }
+
     pub fn test_connect(&self, addr: &str) -> bool {
         let st = self.query_device_state(addr, 1500);
         if st.trim() == "device" {
@@ -474,11 +513,31 @@ impl DeviceController {
         let (out, err) = self.adb_connect_raw(addr, 3500);
         let combined = format!("{} {}", out, err).to_ascii_lowercase();
         if combined.contains("connected to") || combined.contains("already connected") {
-            let st2 = self.query_device_state(addr, 2500);
+            let st2 = self.wait_until_device(addr, 800);
             if st2.trim() == "device" {
                 return true;
             }
-            diag_log!("ADB", "connect {} post-state={}", addr, st2.trim());
+            // Stale half-open / `offline` socket in ADB server: disconnect and retry once cleanly.
+            if st2.trim() != "unauthorized" {
+                diag_log!(
+                    "ADB",
+                    "connect {} post-state={}, retrying after disconnect",
+                    addr,
+                    st2.trim()
+                );
+                self.adb_disconnect_raw(addr, 1200);
+                let (out2, err2) = self.adb_connect_raw(addr, 3000);
+                let combined2 = format!("{} {}", out2, err2).to_ascii_lowercase();
+                if combined2.contains("connected to") || combined2.contains("already connected") {
+                    let st3 = self.wait_until_device(addr, 800);
+                    if st3.trim() == "device" {
+                        return true;
+                    }
+                    diag_log!("ADB", "connect {} retry post-state={}", addr, st3.trim());
+                }
+            } else {
+                diag_log!("ADB", "connect {} post-state=unauthorized", addr);
+            }
             return false;
         }
         diag_log!(

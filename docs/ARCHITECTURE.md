@@ -14,7 +14,7 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | `src/sys_dll.rs` | 统一的系统 DLL 安全动态加载封装（强制 `LOAD_LIBRARY_SEARCH_SYSTEM32` 防劫持，解析失败自动 `FreeLibrary` 防泄漏），供 `ddc` / `lan_scan` / `update` / `gdi` 复用 | 平台层（Windows） |
 | `src/diag.rs` | 默认开启的自动轮转诊断日志（`DebugLog=True` / `--debug-log`，写数据目录 `mikvm.log`，512 KB 自动轮转），支持设置页动态开关与无死锁 `panic` 崩溃强制落盘 | 平台层（Windows 时间戳） |
 | `src/ddc.rs` | 动态加载内置 `dxva2.dll`（VCP `0x10`），对支持 DDC/CI 的外接显示器免 Root 直调 DP/HDMI 背光（注：Redmi G Pro 27U MT9655 澎湃OS 固件不支持 DDC/CI） | 平台层（Windows） |
-| `src/lan_scan.rs` | 动态调用 `iphlpapi.dll` 枚举私网 `/24` 网段、32 线程并发扫描 5555 端口并通过 `getprop` 优先识别小米/红米机型 | 平台层（Windows） |
+| `src/lan_scan.rs` | 动态调用 `iphlpapi.dll` 枚举私网 `/24` 网段、32 线程并发扫描 5555 端口（内置代理/TUN 假开放网段熔断与探测后自动断开清理）并通过 `getprop` 优先识别小米/红米机型 | 平台层（Windows） |
 | `src/adb_proto.rs` | 纯 Rust 直连本地 ADB Server（`127.0.0.1:5037`）TCP 协议客户端（`get-state` / `connect` / `disconnect` / `shell,v2`），免频繁拉起 `adb.exe` 子进程 | **100% 跨平台** |
 | `src/adb.rs` | ADB 命令执行（优先走 `adb_proto.rs` 5037 直连，守护未起时自动回退 `adb.exe`）、设备状态合并查询、自动校验并推送 `assets/*.jar`、异步常驻按键 shell 管道、`MiTVDaemon` 单队列合并与按需保活工作线程（背光内置最低下限 `1` 防黑屏） | **跨平台**（仅隐藏窗口 flag 为 Win32） |
 | `src/update.rs` | 按需检查更新与一键自更新模块：动态加载系统 `winhttp.dll`，通过 `302 Location` + `releases.atom` 探测新版与精简说明；便携可写目录下支持拉取 `lite.zip`、纯 Rust SHA-256 强制校验并无黑框热替换重启（保留 `config.ini` 与 `scrcpy/`） | 平台层（Windows） |
@@ -189,7 +189,7 @@ Key.Power=Ctrl+Alt+P
 
 ## 5. 发布检查清单
 
-1. 在 Windows 上运行 `cargo test`，确认全部通过（共 74 项）。运行 `cargo build --release`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，并验证 ComCtl32 v6 和 PerMonitorV2 清单。
+1. 在 Windows 上运行 `cargo test`，确认全部通过（共 75 项）。运行 `cargo build --release`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，并验证 ComCtl32 v6 和 PerMonitorV2 清单。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
 4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.0.apk` 与 `SHA256SUMS.txt`。
