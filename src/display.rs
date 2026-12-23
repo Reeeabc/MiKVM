@@ -188,7 +188,7 @@ fn monitor_work_and_dpi(rect: RECT) -> (RECT, f32) {
     }
 }
 
-pub fn dpi_scale_for_monitor(hmon: HMONITOR) -> f32 {
+fn dpi_scale_for_monitor(hmon: HMONITOR) -> f32 {
     unsafe {
         if !hmon.is_null() {
             let mut dpix: u32 = 96;
@@ -219,31 +219,58 @@ struct RawTarget {
 
 fn query_active_targets() -> Vec<RawTarget> {
     unsafe {
-        let mut path_count: u32 = 0;
-        let mut mode_count: u32 = 0;
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) != 0
-            || path_count == 0
-        {
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+        let mut paths = Vec::new();
+        let mut modes = Vec::new();
+        let mut ok = false;
+        for _ in 0..3 {
+            let mut path_count: u32 = 0;
+            let mut mode_count: u32 = 0;
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) != 0
+                || path_count == 0
+            {
+                return Vec::new();
+            }
+            paths = vec![std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>(); path_count as usize];
+            modes = vec![std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>(); mode_count as usize];
+            let rc = QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                ptr::null_mut(),
+            );
+            if rc == 0 {
+                paths.truncate(path_count as usize);
+                modes.truncate(mode_count as usize);
+                ok = true;
+                break;
+            }
+            if rc != ERROR_INSUFFICIENT_BUFFER {
+                return Vec::new();
+            }
+        }
+        if !ok {
             return Vec::new();
         }
-        let mut paths = vec![std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>(); path_count as usize];
-        let mut modes = vec![std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>(); mode_count as usize];
-        if QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            ptr::null_mut(),
-        ) != 0
-        {
-            return Vec::new();
-        }
-        paths.truncate(path_count as usize);
-        modes.truncate(mode_count as usize);
 
         let mut out = Vec::with_capacity(paths.len());
         for p in &paths {
+            let mode_idx = p.sourceInfo.Anonymous.modeInfoIdx as usize;
+            if mode_idx >= modes.len()
+                || modes[mode_idx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            {
+                continue;
+            }
+            let sm = modes[mode_idx].Anonymous.sourceMode;
+            let rect = RECT {
+                left: sm.position.x,
+                top: sm.position.y,
+                right: sm.position.x + sm.width as i32,
+                bottom: sm.position.y + sm.height as i32,
+            };
+
             let mut tgt_name: DISPLAYCONFIG_TARGET_DEVICE_NAME = std::mem::zeroed();
             tgt_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
             tgt_name.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
@@ -251,18 +278,6 @@ fn query_active_targets() -> Vec<RawTarget> {
             tgt_name.header.id = p.targetInfo.id;
             let _ = DisplayConfigGetDeviceInfo(&mut tgt_name.header);
             let friendly_name = from_wide(&tgt_name.monitorFriendlyDeviceName);
-
-            let mode_idx = p.sourceInfo.Anonymous.modeInfoIdx as usize;
-            let mut rect = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-            if mode_idx < modes.len() && modes[mode_idx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                let sm = modes[mode_idx].Anonymous.sourceMode;
-                rect = RECT {
-                    left: sm.position.x,
-                    top: sm.position.y,
-                    right: sm.position.x + sm.width as i32,
-                    bottom: sm.position.y + sm.height as i32,
-                };
-            }
 
             let source_key = (
                 p.sourceInfo.adapterId.LowPart,
@@ -383,12 +398,11 @@ pub fn query_display_topology(
                 .find(|(idx, _)| is_tv_flags[*idx])
                 .copied()
                 .unwrap_or(members[0]);
-            let (work_area, dpi_scale) = monitor_work_and_dpi(rep.rect);
             tv_ghost_monitor = Some(MonitorDesc {
                 is_internal: false,
                 rect: rep.rect,
-                work_area,
-                dpi_scale,
+                work_area: rep.rect,
+                dpi_scale: 1.0,
             });
         }
     }
@@ -396,7 +410,7 @@ pub fn query_display_topology(
     build_display_topology(visible_pc_monitors, tv_ghost_monitor, fallback_side)
 }
 
-pub(crate) fn build_display_topology(
+fn build_display_topology(
     visible_pc_monitors: Vec<MonitorDesc>,
     tv_ghost_monitor: Option<MonitorDesc>,
     fallback_side: EdgeSide,
@@ -487,7 +501,13 @@ pub(crate) fn build_display_topology(
             // Cover the ENTIRE invisible ghost TV monitor so even ultra-fast mouse flicks can't jump over it!
             edge_trigger_rect = Some(tv.rect);
             edge_trigger_is_ghost = true;
-            pc_fence_rect = Some(adj_pc.rect);
+            // Only fence ClipCursor when there is a single visible PC monitor; on 3+ monitor setups
+            // fencing a single PC monitor would trap the user out of their other visible PC screens.
+            pc_fence_rect = if visible_pc_monitors.len() == 1 {
+                Some(adj_pc.rect)
+            } else {
+                None
+            };
 
             seam_coord = match side {
                 EdgeSide::Left => adj_pc.rect.left,
@@ -632,7 +652,7 @@ pub fn window_class_name(hwnd: HWND) -> String {
     }
 }
 
-pub fn is_shell_or_internal_class(name: &str) -> bool {
+fn is_shell_or_internal_class(name: &str) -> bool {
     matches!(
         name,
         "Progman"
@@ -681,25 +701,20 @@ pub fn is_valid_focusable_pc_window(hwnd: HWND, tv_ghost: Option<RECT>) -> bool 
 }
 
 /// Picks the topmost visible normal PC window that is NOT cloaked, shell/internal, or stranded on the invisible TV ghost monitor.
-pub fn pick_visible_pc_window(
-    exclude_hwnd: HWND,
-    tv_ghost: Option<RECT>,
-) -> Option<HWND> {
+pub fn pick_visible_pc_window(tv_ghost: Option<RECT>) -> Option<HWND> {
     struct Search {
-        exclude: HWND,
         tv_ghost: Option<RECT>,
         found: HWND,
     }
     unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let s = &mut *(lp as *mut Search);
-        if hwnd == s.exclude || !is_valid_focusable_pc_window(hwnd, s.tv_ghost) {
+        if !is_valid_focusable_pc_window(hwnd, s.tv_ghost) {
             return 1;
         }
         s.found = hwnd;
         0
     }
     let mut s = Search {
-        exclude: exclude_hwnd,
         tv_ghost,
         found: ptr::null_mut(),
     };
@@ -728,7 +743,7 @@ fn is_d3d_fullscreen() -> bool {
 /// Pure fullscreen classifier distinguishing true fullscreen (F11 / borderless game / D3D exclusive)
 /// from ordinary maximized desktop windows (including when Windows auto-hide taskbar makes a
 /// maximized window's outer DWM rect cover `rcMonitor`).
-pub fn is_window_true_fullscreen(wr: RECT, mr: RECT, style: u32, d3d_fullscreen: bool) -> bool {
+fn is_window_true_fullscreen(wr: RECT, mr: RECT, style: u32, d3d_fullscreen: bool) -> bool {
     if d3d_fullscreen {
         return true;
     }

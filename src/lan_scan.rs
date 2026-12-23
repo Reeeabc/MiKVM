@@ -1,11 +1,11 @@
 use crate::adb::DeviceController;
-use crate::config::{to_wide, AppConfig};
+use crate::config::AppConfig;
+use crate::sys_dll::SystemDll;
 use std::ffi::c_void;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 const WORKER_COUNT: usize = 32;
 const CONNECT_TIMEOUT_MS: u64 = 220;
@@ -15,9 +15,9 @@ const MAX_SUBNETS: usize = 3;
 pub struct DiscoveredDevice {
     pub addr: String,
     pub label: String,
-    pub is_xiaomi: bool,
-    pub is_tv_model: bool,
-    pub adb_ready: bool,
+    is_xiaomi: bool,
+    is_tv_model: bool,
+    adb_ready: bool,
 }
 
 #[repr(C)]
@@ -38,25 +38,21 @@ static GET_IP_ADDR_TABLE: OnceLock<Option<FnGetIpAddrTable>> = OnceLock::new();
 
 fn load_get_ip_addr_table() -> Option<FnGetIpAddrTable> {
     *GET_IP_ADDR_TABLE.get_or_init(|| unsafe {
-        let hmod = LoadLibraryW(to_wide("iphlpapi.dll").as_ptr());
-        if hmod.is_null() {
-            return None;
-        }
-        let proc = GetProcAddress(hmod, b"GetIpAddrTable\0".as_ptr())?;
-        Some(std::mem::transmute::<*const c_void, FnGetIpAddrTable>(
-            proc as *const c_void,
-        ))
+        let dll = SystemDll::load("iphlpapi.dll")?;
+        let proc = dll.symbol(b"GetIpAddrTable\0")?;
+        dll.leak();
+        Some(std::mem::transmute::<*const c_void, FnGetIpAddrTable>(proc))
     })
 }
 
-pub(crate) fn is_private_ipv4(ip: Ipv4Addr) -> bool {
+fn is_private_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 10
         || (o[0] == 172 && (16..=31).contains(&o[1]))
         || (o[0] == 192 && o[1] == 168)
 }
 
-pub(crate) fn extract_hint_ipv4_and_port(hint: &str) -> (Option<Ipv4Addr>, u16) {
+fn extract_hint_ipv4_and_port(hint: &str) -> (Option<Ipv4Addr>, u16) {
     let trimmed = hint.trim();
     if let Some((h, p)) = trimmed.rsplit_once(':') {
         let ip = h.trim().parse::<Ipv4Addr>().ok();
@@ -82,7 +78,7 @@ fn enumerate_local_private_ipv4s() -> Vec<Ipv4Addr> {
                     let n = count.min(max_rows);
                     let base = buf.as_ptr().add(4) as *const MibIpAddrRow;
                     for i in 0..n {
-                        let row = *base.add(i);
+                        let row = std::ptr::read_unaligned(base.add(i));
                         let ip = Ipv4Addr::from(row.dw_addr.to_ne_bytes());
                         if is_private_ipv4(ip) && !out.contains(&ip) {
                             out.push(ip);
@@ -93,9 +89,9 @@ fn enumerate_local_private_ipv4s() -> Vec<Ipv4Addr> {
         }
     }
     if out.is_empty() {
-        // Fallback: ask OS routing table which local IP reaches LAN/WAN
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-            for target in ["192.168.1.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
+        // Fallback: ask OS routing table which local IP reaches LAN/WAN (fresh socket per target)
+        for target in ["192.168.1.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
                 if sock.connect(target).is_ok() {
                     if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
                         let ip = *v4.ip();
@@ -110,7 +106,7 @@ fn enumerate_local_private_ipv4s() -> Vec<Ipv4Addr> {
     out
 }
 
-pub(crate) fn build_subnet_prefixes(
+fn build_subnet_prefixes(
     local_ips: &[Ipv4Addr],
     hint_ip: Option<Ipv4Addr>,
 ) -> Vec<[u8; 3]> {
@@ -144,7 +140,7 @@ pub(crate) fn build_subnet_prefixes(
     prefixes
 }
 
-pub(crate) fn build_scan_targets(
+fn build_scan_targets(
     local_ips: &[Ipv4Addr],
     hint_ip: Option<Ipv4Addr>,
 ) -> Vec<Ipv4Addr> {
@@ -165,7 +161,7 @@ pub(crate) fn build_scan_targets(
     targets
 }
 
-pub(crate) fn classify_adb_props(raw: &str) -> (String, bool, bool) {
+fn classify_adb_props(raw: &str) -> (String, bool, bool) {
     let mut parts = raw.split('|').map(|s| s.trim());
     let model = parts.next().unwrap_or("");
     let mfg = parts.next().unwrap_or("");
@@ -195,7 +191,7 @@ pub(crate) fn classify_adb_props(raw: &str) -> (String, bool, bool) {
     (label, is_xiaomi, is_tv_model)
 }
 
-pub(crate) fn sort_discovered_devices(devs: &mut [DiscoveredDevice]) {
+fn sort_discovered_devices(devs: &mut [DiscoveredDevice]) {
     devs.sort_by(|a, b| {
         b.is_tv_model
             .cmp(&a.is_tv_model)
@@ -207,19 +203,15 @@ pub(crate) fn sort_discovered_devices(devs: &mut [DiscoveredDevice]) {
 
 /// Strictly selects the best rediscovered Xiaomi/Redmi TV/monitor at a NEW address
 /// (never auto-adopts non-Xiaomi Android devices or the stale failed address).
-pub(crate) fn select_rediscovered_tv<'a>(
+fn select_rediscovered_tv<'a>(
     candidates: &'a [DiscoveredDevice],
     old_addr: &str,
 ) -> Option<&'a DiscoveredDevice> {
     let old = old_addr.trim();
     candidates
         .iter()
-        .filter(|d| d.is_xiaomi && d.adb_ready && !d.addr.eq_ignore_ascii_case(old))
-        .max_by(|a, b| {
-            a.is_tv_model
-                .cmp(&b.is_tv_model)
-                .then_with(|| b.addr.cmp(&a.addr))
-        })
+        .filter(|d| d.is_tv_model && d.adb_ready && !d.addr.eq_ignore_ascii_case(old))
+        .min_by(|a, b| a.addr.cmp(&b.addr))
 }
 
 fn probe_open_ports(
@@ -544,5 +536,15 @@ mod tests {
         // Skips old .200 and chooses TV model .208 ahead of Xiaomi phone .110
         let picked = select_rediscovered_tv(&mixed, "192.168.1.200:5555").unwrap();
         assert_eq!(picked.addr, "192.168.1.208:5555");
+
+        // Must never adopt a Xiaomi phone when no TV model is reachable
+        let phone_only = vec![DiscoveredDevice {
+            addr: "192.168.1.110:5555".into(),
+            label: "Xiaomi 14".into(),
+            is_xiaomi: true,
+            is_tv_model: false,
+            adb_ready: true,
+        }];
+        assert_eq!(select_rediscovered_tv(&phone_only, "192.168.1.200:5555"), None);
     }
 }

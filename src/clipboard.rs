@@ -1,11 +1,14 @@
 use crate::config::{from_wide, to_wide};
 use std::ptr;
 use std::sync::OnceLock;
+use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 
 const CF_UNICODETEXT_FMT: u32 = 13;
 
@@ -36,20 +39,17 @@ pub fn read_pc_clipboard_text() -> Option<String> {
             return None;
         }
         let ex_mon = exclude_monitor_format();
-        if ex_mon != 0 && IsClipboardFormatAvailable(ex_mon) != 0 {
-            return None;
-        }
         let ex_hist = exclude_history_format();
         if OpenClipboard(ptr::null_mut()) == 0 {
             return None;
         }
-        let mut sensitive = false;
-        if ex_hist != 0 && IsClipboardFormatAvailable(ex_hist) != 0 {
+        let mut sensitive = ex_mon != 0 && IsClipboardFormatAvailable(ex_mon) != 0;
+        if !sensitive && ex_hist != 0 && IsClipboardFormatAvailable(ex_hist) != 0 {
             let h = GetClipboardData(ex_hist);
-            if !h.is_null() {
+            if !h.is_null() && GlobalSize(h) >= std::mem::size_of::<u32>() {
                 let p = GlobalLock(h) as *const u32;
                 if !p.is_null() {
-                    if *p == 0 {
+                    if ptr::read_unaligned(p) == 0 {
                         sensitive = true;
                     }
                     GlobalUnlock(h);
@@ -60,18 +60,21 @@ pub fn read_pc_clipboard_text() -> Option<String> {
         if !sensitive {
             let h = GetClipboardData(CF_UNICODETEXT_FMT);
             if !h.is_null() {
-                let ptr_u16 = GlobalLock(h) as *const u16;
-                if !ptr_u16.is_null() {
-                    let mut len = 0usize;
-                    while len < 131_072 && *ptr_u16.add(len) != 0 {
-                        len += 1;
+                let max_u16 = (GlobalSize(h) / 2).min(131_072);
+                if max_u16 > 0 {
+                    let ptr_u16 = GlobalLock(h) as *const u16;
+                    if !ptr_u16.is_null() {
+                        let mut len = 0usize;
+                        while len < max_u16 && *ptr_u16.add(len) != 0 {
+                            len += 1;
+                        }
+                        let slice = std::slice::from_raw_parts(ptr_u16, len);
+                        let text = from_wide(slice);
+                        if !text.is_empty() {
+                            result = Some(text);
+                        }
+                        GlobalUnlock(h);
                     }
-                    let slice = std::slice::from_raw_parts(ptr_u16, len);
-                    let text = from_wide(slice);
-                    if !text.is_empty() {
-                        result = Some(text);
-                    }
-                    GlobalUnlock(h);
                 }
             }
         }
@@ -88,7 +91,10 @@ pub fn write_pc_clipboard_text(text: &str) -> Option<u32> {
         if OpenClipboard(ptr::null_mut()) == 0 {
             return None;
         }
-        EmptyClipboard();
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return None;
+        }
         let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
         if hmem.is_null() {
             CloseClipboard();
@@ -96,12 +102,14 @@ pub fn write_pc_clipboard_text(text: &str) -> Option<u32> {
         }
         let dst = GlobalLock(hmem) as *mut u16;
         if dst.is_null() {
+            GlobalFree(hmem);
             CloseClipboard();
             return None;
         }
         ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
         GlobalUnlock(hmem);
         if SetClipboardData(CF_UNICODETEXT_FMT, hmem).is_null() {
+            GlobalFree(hmem);
             CloseClipboard();
             return None;
         }

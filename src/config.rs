@@ -323,6 +323,25 @@ impl AppConfig {
             let val = self.keymap.get(act).map(|c| c.format()).unwrap_or_default();
             content.push_str(&format!("{}={}\r\n", act.ini_key(), val));
         }
+        // Write atomically via temp file + MoveFileExW(MOVEFILE_REPLACE_EXISTING) so crashes
+        // mid-write never leave a truncated config.ini.
+        let tmp_path = self.path.with_extension("ini.tmp");
+        if fs::write(&tmp_path, &content).is_ok() {
+            const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+            }
+            let src_w = to_wide(&tmp_path.to_string_lossy());
+            let dst_w = to_wide(&self.path.to_string_lossy());
+            let moved = unsafe {
+                MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) != 0
+            };
+            if moved {
+                return;
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
         let _ = fs::write(&self.path, content);
     }
 
@@ -331,8 +350,17 @@ impl AppConfig {
         if s.is_empty() {
             return String::new();
         }
-        if s.contains(':') {
-            s.to_string()
+        if let Some((host, port)) = s.rsplit_once(':') {
+            let h = host.trim();
+            let p = port.trim();
+            if h.is_empty() {
+                return String::new();
+            }
+            if p.is_empty() {
+                format!("{}:5555", h)
+            } else {
+                format!("{}:{}", h, p)
+            }
         } else {
             format!("{}:5555", s)
         }
@@ -356,10 +384,13 @@ pub fn exe_dir() -> PathBuf {
 }
 
 pub fn is_dir_writable(dir: &Path) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     if !dir.is_dir() {
         return false;
     }
-    let probe = dir.join(format!(".mikvm_write_probe_{}", std::process::id()));
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".mikvm_write_probe_{}_{}", std::process::id(), seq));
     match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(f) => {
             drop(f);
@@ -622,5 +653,14 @@ mod tests {
         assert!(fallback.is_dir());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_address_appends_default_port_including_trailing_colon() {
+        assert_eq!(AppConfig::normalize_address("192.168.1.200"), "192.168.1.200:5555");
+        assert_eq!(AppConfig::normalize_address("192.168.1.200:"), "192.168.1.200:5555");
+        assert_eq!(AppConfig::normalize_address("192.168.1.200:5556"), "192.168.1.200:5556");
+        assert_eq!(AppConfig::normalize_address("  "), "");
+        assert_eq!(AppConfig::normalize_address(":"), "");
     }
 }

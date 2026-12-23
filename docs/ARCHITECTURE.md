@@ -10,8 +10,9 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 
 | 模块 | 职责 | 平台相关性 |
 | :--- | :--- | :---: |
-| `src/config.rs` | `config.ini` 读写（兼容 UTF-8 BOM）、可写便携目录优先 / 只读目录自动回退 `%LOCALAPPDATA%\MiKVM\`、`assets/` 与 `scrcpy/`（含系统 `PATH`）路径解析、系统浅色/深色主题查询、开机自启注册表 | 主体跨平台（仅自启/主题为 Win32） |
-| `src/diag.rs` | 默认开启的自动轮转诊断日志（`DebugLog=True` / `--debug-log`，写数据目录 `mikvm.log`，512 KB 自动轮转），支持设置页动态开关与 `panic` 崩溃强制落盘 | 平台层（Windows 时间戳） |
+| `src/config.rs` | `config.ini` 原子读写（兼容 UTF-8 BOM）、可写便携目录优先 / 只读目录自动回退 `%LOCALAPPDATA%\MiKVM\`、`assets/` 与 `scrcpy/`（含系统 `PATH`）路径解析、系统浅色/深色主题查询、开机自启注册表 | 主体跨平台（仅自启/主题为 Win32） |
+| `src/sys_dll.rs` | 统一的系统 DLL 安全动态加载封装（强制 `LOAD_LIBRARY_SEARCH_SYSTEM32` 防劫持，解析失败自动 `FreeLibrary` 防泄漏），供 `ddc` / `lan_scan` / `update` / `gdi` 复用 | 平台层（Windows） |
+| `src/diag.rs` | 默认开启的自动轮转诊断日志（`DebugLog=True` / `--debug-log`，写数据目录 `mikvm.log`，512 KB 自动轮转），支持设置页动态开关与无死锁 `panic` 崩溃强制落盘 | 平台层（Windows 时间戳） |
 | `src/ddc.rs` | 动态加载内置 `dxva2.dll`（VCP `0x10`），对支持 DDC/CI 的外接显示器免 Root 直调 DP/HDMI 背光（注：Redmi G Pro 27U MT9655 澎湃OS 固件不支持 DDC/CI） | 平台层（Windows） |
 | `src/lan_scan.rs` | 动态调用 `iphlpapi.dll` 枚举私网 `/24` 网段、32 线程并发扫描 5555 端口并通过 `getprop` 优先识别小米/红米机型 | 平台层（Windows） |
 | `src/adb_proto.rs` | 纯 Rust 直连本地 ADB Server（`127.0.0.1:5037`）TCP 协议客户端（`get-state` / `connect` / `disconnect` / `shell,v2`），免频繁拉起 `adb.exe` 子进程 | **100% 跨平台** |
@@ -25,8 +26,8 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | `src/gdi.rs` / `src/flyout.rs` | 双缓冲 GDI+ Win11 圆角浮窗（自动跟随系统浅色/深色主题与任务栏配色）、矢量图标绘制、35ms 实时节流滑块、红点点击重连 | 平台层（Windows） |
 | `src/settings_ui.rs` / `src/keymap_ui.rs` | 原生 Win32 ComCtl32 v6 多屏设置窗口（含电脑回切信号源、深色标题栏、版本号、手动检查更新、诊断日志动态开关与「打开日志」按钮）与快捷键录制窗口，均支持 `WM_DPICHANGED` 动态缩放重排 | 平台层（Windows） |
 | `src/main.rs` | 单实例互斥锁与二次启动唤起、系统托盘消息循环（`TaskbarCreated` 图标自愈 / `WM_INPUT` / `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST` / `WM_SETTINGCHANGE`）与各子系统调度中枢 | 平台层（Windows） |
-| `assets/MiTVDaemon.java` | 电视端 3 KB 极轻常驻桥接进程，消除 `app_process` ART 虚拟机反复冷启动开销 | Android / MT9655 电视端 |
-| `assets/MiTVEdge.java` | 电视端 8.5 KB 完全自包含免 Root 3px 透明边沿悬浮传感器（内置 `SafeContentResolver` / `ShellContext`，零 `scrcpy-server` 类依赖），实现电视 → 电脑双向滑边与精确 `y` 坐标回传 | Android TV（免 Root） |
+| `assets/MiTVDaemon.java` | 电视端 3.2 KB 极轻常驻桥接进程，消除 `app_process` ART 虚拟机反复冷启动开销 | Android / MT9655 电视端 |
+| `assets/MiTVEdge.java` | 电视端 9.1 KB 完全自包含免 Root 3px 透明边沿悬浮传感器（内置 `SafeContentResolver` / `ShellContext`，零 `scrcpy-server` 类依赖），实现电视 → 电脑双向滑边与精确 `y` 坐标回传 | Android TV（免 Root） |
 | `extras/Fcitx5TvFix/` | 可选 Xposed / Vector 模块源码及预编译签名 `Fcitx5TvFix-v1.0.0.apk`（12.6 KB，CI 自动附带至每个 Release），修复 Fcitx5 在 HyperOS TV 非输入框界面的焦点与方向键拦截 | Android TV（仅 Root + Fcitx5） |
 
 ---
@@ -63,9 +64,10 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | :--- | :--- | :--- |
 | *(启动完成)* | `READY` | `TVNative` 与 `AudioManager` 反射初始化就绪 |
 | `B <0..100>` | `OK B <v>` / `ERR ...` | 调用 `TVNative.setConfigValue_native(0, "g_disp__disp_back_light", v, 3)`（客户端限幅 `1..=100` 防 0% 黑屏） |
-| `V <0..100>` | `OK V <v>` / `ERR ...` | 调用 `AudioManager.setStreamVolume(3, v, 0)` |
+| `V <0..max>` | `OK V <v>` / `ERR ...` | 调用 `AudioManager.setStreamVolume(3, v, 1)`（上限动态读取 `getStreamMaxVolume(3)`，默认 100） |
 | `G` | `G <bl> <vol>` | 一次读取当前硬件背光与媒体音量（失败项为 `-1`） |
 | `Q` | *(进程立即退出)* | 调用 `System.exit(0)` 立即终止 Binder 线程与进程 |
+| *(未知命令)* | `ERR UNKNOWN` | 始终回传单行响应，避免调用方 `read_line` 挂起 |
 
 ### 2.3 直连 `scrcpy-server` 多屏软 KVM 与 4 态机
 
@@ -89,7 +91,7 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
   - `shell,v2` 必须收到完整退出包。若命令发出后连接中断，避免通过 `adb.exe` 重放。切源结果由读回确认。
   - [接管模块](../src/takeover/mod.rs) 在同一把锁下处理控制通道的发布和断线判定。收到延迟的 `WM_CONTROL_EXITED` 时，若现有连接可用就忽略该消息。否则先取消尚未完成的接管任务，再释放输入并开始恢复。
 - **文件部署与启动诊断**
-  - [deploy.rs](../src/adb/deploy.rs) 按文件大小检查四个辅助 JAR 和 `scrcpy-server`。每次部署使用进程号和递增序号生成独立的临时文件，设置权限并核对字节数后替换目标。失败时只清理本次上传的临时文件。仅对临时故障退避重试，每个文件最多尝试三次。四个辅助 JAR 全部核验成功后，才为该设备缓存结果。
+  - [deploy.rs](../src/adb/deploy.rs) 按文件大小检查三个活跃辅助 JAR（`MiTVDaemon.jar`、`MtkDirectTool.jar`、`MiTVEdge.jar`）和 `scrcpy-server`。每次部署使用进程号和递增序号生成独立的临时文件，设置权限并核对字节数后替换目标。失败时只清理本次上传的临时文件。仅对临时故障退避重试，每个文件最多尝试三次。三个辅助 JAR 全部核验成功后，才为该设备缓存结果。
   - 启用诊断日志时，若 `scrcpy-server` 启动异常退出或控制通道握手超时，[日志解析器](../src/scrcpy_proto/server_log.rs) 按进程号关联近期的服务器日志与 Android 异常，优先保留异常类型、最深层原因和相关调用栈。每次最多记录 4 行，每行最多 200 个字符。
 - **电脑回切与外接输入监听**
   - `Key.ReturnDp`（默认 `Ctrl+Alt+D`）与托盘「切回电脑」共用 `handle_return_pc_click()`，先结束键鼠控制，再由后台线程按 `PcSource` 选择接口。浮窗的 DP、HDMI 1、HDMI 2 按钮始终切换到所点的接口。
@@ -187,7 +189,7 @@ Key.Power=Ctrl+Alt+P
 
 ## 5. 发布检查清单
 
-1. 在 Windows 上运行 `cargo test`，确认全部通过（v2.3.4 共 71 项）。运行 `cargo build --release`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，并验证 ComCtl32 v6 和 PerMonitorV2 清单。
+1. 在 Windows 上运行 `cargo test`，确认全部通过（共 74 项）。运行 `cargo build --release`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，并验证 ComCtl32 v6 和 PerMonitorV2 清单。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
 4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.0.apk` 与 `SHA256SUMS.txt`。

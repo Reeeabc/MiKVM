@@ -10,8 +10,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 const DAEMON_IDLE_SECS: u64 = 25;
 // Keep display boundaries. A full window dump also contains stale LAST ANR snapshots.
 pub(crate) const FOCUS_PROBE: &str = "dumpsys window displays | grep -E '^[[:space:]]*(Display:|Display #|mCurrentFocus=|mFocusedApp=|WINDOW MANAGER )'";
@@ -140,12 +140,12 @@ pub struct DeviceController {
     cfg: Arc<Mutex<AppConfig>>,
     shell: Mutex<Option<PersistentShell>>,
     daemon: Mutex<Option<DaemonProc>>,
+    daemon_alive: AtomicBool,
     jars_verified: Mutex<Option<String>>,
     deploying_jars: Mutex<()>,
     keep_warm: AtomicBool,
     daemon_fail_logged: AtomicBool,
     cached_bl: AtomicI32,
-    cached_vol: AtomicI32,
     last_ext_src: AtomicU8,
     queue: Mutex<SliderQueue>,
     cv: Condvar,
@@ -190,12 +190,12 @@ impl DeviceController {
             cfg,
             shell: Mutex::new(None),
             daemon: Mutex::new(None),
+            daemon_alive: AtomicBool::new(false),
             jars_verified: Mutex::new(None),
             deploying_jars: Mutex::new(()),
             keep_warm: AtomicBool::new(false),
             daemon_fail_logged: AtomicBool::new(false),
             cached_bl: AtomicI32::new(-1),
-            cached_vol: AtomicI32::new(-1),
             last_ext_src: AtomicU8::new(0),
             queue: Mutex::new(SliderQueue::default()),
             cv: Condvar::new(),
@@ -203,14 +203,14 @@ impl DeviceController {
         }
     }
 
-    pub fn remember_external_source(&self, src: SignalSource) {
+    fn remember_external_source(&self, src: SignalSource) {
         let code = encode_ext_source(src);
         if code != 0 {
             self.last_ext_src.store(code, Ordering::Release);
         }
     }
 
-    pub fn last_external_source(&self) -> Option<SignalSource> {
+    fn last_external_source(&self) -> Option<SignalSource> {
         decode_ext_source(self.last_ext_src.load(Ordering::Acquire))
     }
 
@@ -257,7 +257,7 @@ impl DeviceController {
         std::thread::spawn(move || dev.slider_worker_loop());
     }
 
-    pub fn reset_jar_cache(&self) {
+    fn reset_jar_cache(&self) {
         if let Ok(mut g) = self.jars_verified.lock() {
             *g = None;
         }
@@ -284,8 +284,11 @@ impl DeviceController {
             q.warm = false;
         }
         self.cv.notify_one();
-        if let Ok(mut g) = self.daemon.lock() {
+        // Never block the UI thread indefinitely if a background worker holds `self.daemon`
+        // across a slow ADB pipe; fall back to the queued stop signal on contention.
+        if let Ok(mut g) = self.daemon.try_lock() {
             if let Some(d) = g.take() {
+                self.daemon_alive.store(false, Ordering::Release);
                 d.shutdown();
             }
         }
@@ -306,7 +309,6 @@ impl DeviceController {
 
     pub fn queue_volume(self: &Arc<Self>, val: i32) {
         let v = val.clamp(0, 100);
-        self.cached_vol.store(v, Ordering::Relaxed);
         self.ensure_worker();
         if let Ok(mut q) = self.queue.lock() {
             q.volume = Some(v);
@@ -405,7 +407,7 @@ impl DeviceController {
         self.shell_at(&self.tv_address(), cmd, timeout_ms)
     }
 
-    fn shell_at(&self, addr: &str, cmd: &str, timeout_ms: u64) -> (i32, String, String) {
+    pub(crate) fn shell_at(&self, addr: &str, cmd: &str, timeout_ms: u64) -> (i32, String, String) {
         if !addr.is_empty() {
             match adb_proto::shell_v2(addr, cmd, timeout_ms) {
                 Ok(res) => return res,
@@ -582,6 +584,7 @@ impl DeviceController {
         if stdout.read_line(&mut ready_line).unwrap_or(0) > 0 && ready_line.trim() == "READY" {
             self.daemon_fail_logged.store(false, Ordering::Relaxed);
             *guard = Some(DaemonProc { child, stdin, stdout });
+            self.daemon_alive.store(true, Ordering::Release);
             true
         } else {
             let _ = child.kill();
@@ -609,6 +612,7 @@ impl DeviceController {
         }
         // Retry once after restarting dead pipe
         if let Some(d) = guard.take() {
+            self.daemon_alive.store(false, Ordering::Release);
             d.shutdown();
         }
         if self.start_daemon_locked(&mut guard) {
@@ -638,11 +642,7 @@ impl DeviceController {
                     || q.stop_daemon;
 
                 if !has_work {
-                    let daemon_alive = self
-                        .daemon
-                        .lock()
-                        .map(|g| g.is_some())
-                        .unwrap_or(false);
+                    let daemon_alive = self.daemon_alive.load(Ordering::Acquire);
 
                     let wait_dur = if let Some((_, at)) = pending_bl_sync {
                         let now = Instant::now();
@@ -676,6 +676,7 @@ impl DeviceController {
             if task.stop_daemon {
                 if let Ok(mut g) = self.daemon.lock() {
                     if let Some(d) = g.take() {
+                        self.daemon_alive.store(false, Ordering::Release);
                         d.shutdown();
                     }
                 }
@@ -759,6 +760,7 @@ impl DeviceController {
             {
                 if let Ok(mut g) = self.daemon.lock() {
                     if let Some(d) = g.take() {
+                        self.daemon_alive.store(false, Ordering::Release);
                         d.shutdown();
                     }
                 }
@@ -839,7 +841,6 @@ impl DeviceController {
                         if let Some(Ok(vol)) = parts.next().map(|s| s.parse::<i32>()) {
                             if (0..=100).contains(&vol) {
                                 st.volume = Some(vol);
-                                self.cached_vol.store(vol, Ordering::Relaxed);
                             }
                         }
                         got_fast = st.backlight.is_some() && st.volume.is_some();
@@ -873,7 +874,6 @@ impl DeviceController {
                 if let Ok(n) = v.trim().parse::<i32>() {
                     if (0..=100).contains(&n) {
                         st.volume = Some(n);
-                        self.cached_vol.store(n, Ordering::Relaxed);
                     }
                 }
             }
@@ -908,13 +908,9 @@ impl DeviceController {
         st
     }
 
-    pub fn start_persistent_shell(&self) {
-        let mut guard = match self.shell.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
+    fn ensure_persistent_shell_locked(&self, guard: &mut Option<PersistentShell>) {
         if let Some(ref mut ps) = *guard {
-            if let Ok(None) = ps.child.try_wait() {
+            if matches!(ps.child.try_wait(), Ok(None)) {
                 return;
             }
         }
@@ -930,7 +926,16 @@ impl DeviceController {
         {
             if let Some(stdin) = child.stdin.take() {
                 *guard = Some(PersistentShell { child, stdin });
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
             }
+        }
+    }
+
+    fn start_persistent_shell(&self) {
+        if let Ok(mut guard) = self.shell.lock() {
+            self.ensure_persistent_shell_locked(&mut guard);
         }
     }
 
@@ -939,7 +944,7 @@ impl DeviceController {
         std::thread::spawn(move || dev.start_persistent_shell());
     }
 
-    pub fn stop_persistent_shell(&self) {
+    fn stop_persistent_shell(&self) {
         if let Ok(mut guard) = self.shell.lock() {
             if let Some(mut ps) = guard.take() {
                 drop(ps.stdin);
@@ -954,38 +959,20 @@ impl DeviceController {
         std::thread::spawn(move || dev.stop_persistent_shell());
     }
 
-    pub fn send_shell_cmd_fast(self: &Arc<Self>, cmd: String) {
+    fn send_shell_cmd_fast(self: &Arc<Self>, cmd: String) {
         let dev = Arc::clone(self);
         std::thread::spawn(move || {
             let mut sent = false;
             if let Ok(mut guard) = dev.shell.lock() {
-                let alive = match guard.as_mut() {
-                    Some(ps) => matches!(ps.child.try_wait(), Ok(None)),
-                    None => false,
-                };
-                if !alive {
-                    *guard = None;
-                    let addr = dev.tv_address();
-                    if let Ok(mut child) = Command::new(&dev.adb_path)
-                        .args(["-s", &addr, "shell"])
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn()
-                    {
-                        if let Some(stdin) = child.stdin.take() {
-                            *guard = Some(PersistentShell { child, stdin });
-                        }
-                    }
-                }
+                dev.ensure_persistent_shell_locked(&mut guard);
                 if let Some(ps) = guard.as_mut() {
                     let line = format!("{}\n", cmd);
                     if ps.stdin.write_all(line.as_bytes()).is_ok() && ps.stdin.flush().is_ok() {
                         sent = true;
-                    } else {
-                        let _ = ps.child.kill();
-                        *guard = None;
+                    } else if let Some(mut failed) = guard.take() {
+                        drop(failed.stdin);
+                        let _ = failed.child.kill();
+                        let _ = failed.child.wait();
                     }
                 }
             }

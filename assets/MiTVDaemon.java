@@ -26,6 +26,7 @@ public class MiTVDaemon {
         Object audioMgr = null;
         Method setVol = null;
         Method getVol = null;
+        int maxVol = 100;
 
         try {
             Class<?> pcl = Class.forName("dalvik.system.PathClassLoader");
@@ -50,8 +51,22 @@ public class MiTVDaemon {
             if (audioMgr != null) {
                 setVol = audioMgr.getClass().getMethod("setStreamVolume", int.class, int.class, int.class);
                 getVol = audioMgr.getClass().getMethod("getStreamVolume", int.class);
+                try {
+                    Method getMaxVol = audioMgr.getClass().getMethod("getStreamMaxVolume", int.class);
+                    Object mv = getMaxVol.invoke(audioMgr, 3);
+                    if (mv instanceof Integer && ((Integer) mv) > 0) {
+                        maxVol = (Integer) mv;
+                    }
+                } catch (Throwable ignored) {
+                }
             }
         } catch (Throwable ignored) {
+        }
+
+        if (getConfig == null && setConfig == null && (audioMgr == null || setVol == null)) {
+            System.out.println("ERR INIT_FAILED");
+            System.out.flush();
+            System.exit(1);
         }
 
         System.out.println("READY");
@@ -105,7 +120,7 @@ public class MiTVDaemon {
                 }
                 if (trimmed.startsWith("V ")) {
                     try {
-                        int v = Math.max(0, Math.min(100, Integer.parseInt(trimmed.substring(2).trim())));
+                        int v = Math.max(0, Math.min(maxVol, Integer.parseInt(trimmed.substring(2).trim())));
                         if (audioMgr != null && setVol != null) {
                             setVol.invoke(audioMgr, 3, v, 1); // AudioManager.FLAG_SHOW_UI = 1
                             System.out.println("OK V " + v);
@@ -116,7 +131,10 @@ public class MiTVDaemon {
                         System.out.println("ERR " + t.getClass().getSimpleName());
                     }
                     System.out.flush();
+                    continue;
                 }
+                System.out.println("ERR UNKNOWN");
+                System.out.flush();
             }
         } catch (Throwable ignored) {
         }

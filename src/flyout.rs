@@ -4,6 +4,7 @@ use crate::gdi::*;
 use crate::takeover::TakeoverMode;
 use std::cell::RefCell;
 use std::ptr;
+use std::sync::Arc;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -198,7 +199,7 @@ struct FlyoutState {
     anim_target_x: i32,
     anim_target_y: i32,
     anim_offset_px: i32,
-    on_action: Option<Box<dyn Fn(FlyoutAction)>>,
+    on_action: Option<Arc<dyn Fn(FlyoutAction)>>,
 }
 
 thread_local! {
@@ -219,7 +220,7 @@ fn current_dpi_scale() -> f32 {
     }
 }
 
-pub fn create_flyout<F>(initial_block_edge_fs: bool, on_action: F) -> HWND
+pub fn create_flyout<F>(initial_block_edge_fs: bool, on_action: F)
 where
     F: Fn(FlyoutAction) + 'static,
 {
@@ -291,10 +292,9 @@ where
                 anim_target_x: 0,
                 anim_target_y: 0,
                 anim_offset_px: 0,
-                on_action: Some(Box::new(on_action)),
+                on_action: Some(Arc::new(on_action)),
             });
         });
-        hwnd
     }
 }
 
@@ -352,8 +352,8 @@ pub fn show_flyout_near_tray(avoid_tv_ghost: bool, tv_hint: &str, lid_open: bool
             apply_dwm_dark_titlebar(hwnd, pal.dark);
             apply_dwm_border_color(hwnd, pal.dwm_border_bgr);
             let margin = (12.0 * s).round() as i32;
-            let tx = wa.right - w - margin;
-            let ty = wa.bottom - h - margin;
+            let tx = (wa.right - w - margin).max(wa.left);
+            let ty = (wa.bottom - h - margin).max(wa.top);
             let off = (ANIM_OFFSET_DIP * s).round() as i32;
             SetLayeredWindowAttributes(hwnd, 0, 24, LWA_ALPHA);
             SetWindowPos(hwnd, HWND_TOPMOST, tx, ty + off, w, h, SWP_SHOWWINDOW);
@@ -378,22 +378,28 @@ pub fn show_flyout_near_tray(avoid_tv_ghost: bool, tv_hint: &str, lid_open: bool
 }
 
 pub fn hide_flyout() {
-    let hwnd_to_hide = FLYOUT_STATE.with(|c| {
+    let hide_info = FLYOUT_STATE.with(|c| {
         let mut borrow = c.borrow_mut();
         if let Some(st) = borrow.as_mut() {
             if st.visible {
+                let was_dragging = st.dragging_bl || st.dragging_vol;
                 st.visible = false;
                 st.hover = HitPart::None;
                 st.pressed = HitPart::None;
+                st.dragging_bl = false;
+                st.dragging_vol = false;
                 st.anim_start = None;
                 st.last_hidden = Some(Instant::now());
-                return Some(st.hwnd);
+                return Some((st.hwnd, was_dragging));
             }
         }
         None
     });
-    if let Some(hwnd) = hwnd_to_hide {
+    if let Some((hwnd, was_dragging)) = hide_info {
         unsafe {
+            if was_dragging {
+                ReleaseCapture();
+            }
             KillTimer(hwnd, TIMER_ANIM);
             ShowWindow(hwnd, SW_HIDE);
         }
@@ -482,14 +488,13 @@ pub fn set_flyout_source(src: SignalSource, addr: &str, mode: TakeoverMode) {
 }
 
 fn emit_action(act: FlyoutAction) {
-    let cb_ptr: *const dyn Fn(FlyoutAction) = FLYOUT_STATE.with(|c| {
+    let cb = FLYOUT_STATE.with(|c| {
         c.borrow()
             .as_ref()
-            .and_then(|s| s.on_action.as_deref().map(|f| f as *const _))
-            .unwrap_or(ptr::null::<fn(FlyoutAction)>() as *const _)
+            .and_then(|s| s.on_action.as_ref().map(Arc::clone))
     });
-    if !cb_ptr.is_null() {
-        unsafe { (*cb_ptr)(act); }
+    if let Some(f) = cb {
+        f(act);
     }
 }
 
@@ -857,6 +862,21 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             }
             0
         }
+        WM_SETCURSOR => {
+            if (lp & 0xFFFF) as u32 == HTCLIENT {
+                let use_hand = FLYOUT_STATE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .is_some_and(|st| st.hover != HitPart::None || st.dragging_bl || st.dragging_vol)
+                });
+                SetCursor(LoadCursorW(
+                    ptr::null_mut(),
+                    if use_hand { IDC_HAND } else { IDC_ARROW },
+                ));
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_MOUSELEAVE_MSG => {
             let need_repaint = FLYOUT_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
@@ -971,6 +991,22 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             }
             if let Some(a) = action {
                 emit_action(a);
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            let changed = FLYOUT_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    let was = st.dragging_bl || st.dragging_vol || st.pressed != HitPart::None;
+                    st.dragging_bl = false;
+                    st.dragging_vol = false;
+                    st.pressed = HitPart::None;
+                    return was;
+                }
+                false
+            });
+            if changed {
+                InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }

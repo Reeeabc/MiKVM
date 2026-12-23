@@ -235,7 +235,7 @@ impl KeyMap {
         self.bindings[action.index()] = chord;
     }
 
-    pub fn find_conflict(&self, exclude: KeyAction, chord: KeyChord) -> Option<KeyAction> {
+    fn find_conflict(&self, exclude: KeyAction, chord: KeyChord) -> Option<KeyAction> {
         for act in ALL_ACTIONS {
             if act != exclude && self.bindings[act.index()] == Some(chord) {
                 return Some(act);
@@ -304,10 +304,8 @@ impl KeyMap {
             .unwrap_or_else(|| "Ctrl+Alt+D".to_string())
     }
 
-    pub fn toggle_focus_label(&self) -> String {
-        self.get(KeyAction::ToggleFocus)
-            .map(|c| c.format())
-            .unwrap_or_else(|| "Ctrl+Alt+S".to_string())
+    pub fn toggle_focus_label(&self) -> Option<String> {
+        self.get(KeyAction::ToggleFocus).map(|c| c.format())
     }
 
     pub fn summary_text(&self) -> String {
@@ -392,7 +390,7 @@ fn shortcut_warning(action: KeyAction, chord: KeyChord) -> Option<ShortcutWarnin
     }
 }
 
-pub fn validate_chord(chord: KeyChord) -> Result<(), &'static str> {
+fn validate_chord(chord: KeyChord) -> Result<(), &'static str> {
     if chord.mods & MOD_WIN != 0 {
         return Err("暂不支持 Win 组合键");
     }
@@ -428,7 +426,7 @@ pub fn validate_chord(chord: KeyChord) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn vk_to_name(vk: u16) -> String {
+fn vk_to_name(vk: u16) -> String {
     if (b'A' as u16..=b'Z' as u16).contains(&vk) || (b'0' as u16..=b'9' as u16).contains(&vk) {
         return ((vk as u8) as char).to_string();
     }

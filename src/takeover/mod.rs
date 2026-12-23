@@ -155,7 +155,7 @@ impl TakeoverSession {
         }
     }
 
-    pub fn mode(&self) -> TakeoverMode {
+    fn mode(&self) -> TakeoverMode {
         current_mode()
     }
 
@@ -349,7 +349,7 @@ impl TakeoverSession {
     pub fn on_power_suspend_ui(&mut self) {
         let was_active = self.mode().is_session_active() || self.recovering.load(Ordering::Acquire);
         diag_log!("POWER", "suspend was_active={}", was_active);
-        self.suspended_was_active = was_active;
+        self.suspended_was_active |= was_active;
         self.recovery_gen.fetch_add(1, Ordering::AcqRel);
         self.recovering.store(false, Ordering::Release);
         if was_active {
@@ -357,6 +357,22 @@ impl TakeoverSession {
         }
         let dev = Arc::clone(&self.dev);
         std::thread::spawn(move || dev.reset_stale_connections());
+    }
+
+    pub fn on_recovery_failed_ui(&mut self, gen: u32) -> bool {
+        if self.recovery_gen.load(Ordering::Acquire) != gen {
+            return false;
+        }
+        self.stop();
+        true
+    }
+
+    pub fn on_dp_returned_ui(&mut self, gen: u32) -> bool {
+        if self.recovery_gen.load(Ordering::Acquire) != gen {
+            return false;
+        }
+        self.stop();
+        true
     }
 
     /// PC resumed from sleep: debounce duplicate resume events, reset stale ADB pipes,
@@ -446,7 +462,7 @@ impl TakeoverSession {
                         recovering_ref.store(false, Ordering::Release);
                         if !cancelled() {
                             unsafe {
-                                PostMessageW(host as HWND, WM_DP_RETURNED, 0, 0);
+                                PostMessageW(host as HWND, WM_DP_RETURNED, gen as WPARAM, 0);
                             }
                         }
                         return;
@@ -481,19 +497,24 @@ impl TakeoverSession {
                 ) {
                     if !cancelled() {
                         crate::lan_scan::apply_rediscovered_address(&cfg_ref, &dev, &found);
-                        let notice = Box::into_raw(Box::new(format!(
-                            "检测到电视 IP 变更为 {}（{}），已自动更新并重连",
-                            found.addr, found.label
-                        ))) as LPARAM;
-                        unsafe {
-                            PostMessageW(host as HWND, WM_TV_IP_UPDATED, 0, notice);
-                        }
+                        let notify_ip_updated = |verb: &str| {
+                            let raw = Box::into_raw(Box::new(format!(
+                                "检测到电视 IP 变更为 {}（{}），{}",
+                                found.addr, found.label, verb
+                            )));
+                            unsafe {
+                                if PostMessageW(host as HWND, WM_TV_IP_UPDATED, 0, raw as LPARAM) == 0 {
+                                    let _ = Box::from_raw(raw);
+                                }
+                            }
+                        };
                         match dev.query_focus() {
                             Some(Focus::External) => {
+                                notify_ip_updated("已自动更新地址");
                                 recovering_ref.store(false, Ordering::Release);
                                 if !cancelled() {
                                     unsafe {
-                                        PostMessageW(host as HWND, WM_DP_RETURNED, 0, 0);
+                                        PostMessageW(host as HWND, WM_DP_RETURNED, gen as WPARAM, 0);
                                     }
                                 }
                                 return;
@@ -506,10 +527,12 @@ impl TakeoverSession {
                                     found.addr.clone(),
                                     host,
                                     &client_slot,
-                                    &gen_ref, gen,
+                                    &gen_ref,
+                                    gen,
                                 )
                                 .is_ok()
                                 {
+                                    notify_ip_updated("已自动更新并重连");
                                     return;
                                 }
                             }
@@ -526,7 +549,7 @@ impl TakeoverSession {
                         host as HWND,
                         WM_RECOVERY_FAILED,
                         if notify_on_fail { 1 } else { 0 },
-                        0,
+                        gen as LPARAM,
                     );
                 }
             }
@@ -557,10 +580,6 @@ impl TakeoverSession {
                 SetCursorPos(pc.rect.right - 1, pc.rect.bottom - 1);
             }
         }
-    }
-
-    fn point_on_pc_edge(&self, ratio_10k: usize) -> POINT {
-        self.topo.point_on_pc_edge(ratio_10k)
     }
 
     fn desired_tv_edge_cmd(&self) -> (u8, &'static str) {
@@ -704,7 +723,7 @@ impl TakeoverSession {
         self.refresh_topology();
         self.capture_last_pc_window();
         // Save matching PC edge point in case the user later returns via hotkey
-        self.saved_pc_cursor = Some(self.point_on_pc_edge(entry_ratio_10k));
+        self.saved_pc_cursor = Some(self.topo.point_on_pc_edge(entry_ratio_10k));
         if self.topo.has_visible_pc() {
             self.enter_mode(TakeoverMode::TvFocused);
             if let Some(client) = self.client.lock().ok().and_then(|g| g.clone()) {
@@ -726,7 +745,7 @@ impl TakeoverSession {
             return;
         }
         TV_LAST_EXITED_BY_EDGE.store(true, Ordering::Release);
-        let pt = self.point_on_pc_edge(y_ratio_10k);
+        let pt = self.topo.point_on_pc_edge(y_ratio_10k);
         self.saved_pc_cursor = Some(pt);
         self.enter_mode(TakeoverMode::TvStandby);
     }
@@ -857,7 +876,7 @@ impl TakeoverSession {
         // When entering TV capture from PC (Idle/TvStandby), flush any held Windows modifiers
         // BEFORE switching MODE_ATOMIC so Windows never gets stuck with Ctrl/Shift/Alt held!
         if next.is_tv_capturing() && !prev.is_tv_capturing() {
-            release_pc_modifiers_and_swallow(true);
+            release_pc_modifiers_and_swallow();
         }
 
         MODE_ATOMIC.store(next as u8, Ordering::Release);
@@ -1010,7 +1029,7 @@ impl TakeoverSession {
                 && IsWindow(target) != 0
                 && is_valid_focusable_pc_window(target, ghost);
             if !valid {
-                target = pick_visible_pc_window(self.edge_hwnd as HWND, ghost)
+                target = pick_visible_pc_window(ghost)
                     .unwrap_or(ptr::null_mut());
             }
             if !target.is_null() {
@@ -1087,10 +1106,11 @@ impl TakeoverSession {
             .lock()
             .map(|c| c.tv_address.clone())
             .unwrap_or_default();
-        spawn_dp_return_watcher(dev, adb_path, addr, self.host_hwnd, stop);
+        let gen = self.recovery_gen.load(Ordering::Acquire);
+        spawn_dp_return_watcher(dev, adb_path, addr, self.host_hwnd, gen, stop);
     }
 
-    pub fn stop_dp_return_watcher(&self) {
+    fn stop_dp_return_watcher(&self) {
         if let Ok(mut g) = self.watch_stop.lock() {
             if let Some(flag) = g.take() {
                 flag.store(true, Ordering::Relaxed);
@@ -1114,6 +1134,13 @@ impl TakeoverSession {
         self.cancel_deferred_display_restore_timer();
         self.teardown_transport_keep_display();
         self.saved_display.restore_if_needed();
+        if self.edge_hwnd != 0 {
+            let h = self.edge_hwnd as HWND;
+            self.edge_hwnd = 0;
+            unsafe {
+                DestroyWindow(h);
+            }
+        }
     }
 
     fn set_raw_input(&mut self, enable: bool) {

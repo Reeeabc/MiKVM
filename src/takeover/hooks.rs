@@ -96,7 +96,7 @@ impl Drop for StickyKeysGuard {
 /// Releases any modifier keys currently down in Windows before entering TV capture,
 /// so switching PC -> TV via a combo hotkey (e.g. Ctrl+Shift+S / Ctrl+Alt+S) never leaves
 /// Windows with stuck Ctrl/Shift/Alt when the user releases the keys seconds later!
-pub(super) fn release_pc_modifiers_and_swallow(record_swallow: bool) {
+pub(super) fn release_pc_modifiers_and_swallow() {
     const MOD_KEYS: [(u16, bool); 8] = [
         (VK_LCONTROL, false),
         (VK_RCONTROL, true),
@@ -117,9 +117,7 @@ pub(super) fn release_pc_modifiers_and_swallow(record_swallow: bool) {
                 if matches!(vk, VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN) {
                     need_menu_mask = true;
                 }
-                if record_swallow {
-                    swallowed_test_and_set(vk);
-                }
+                swallowed_test_and_set(vk);
                 let mut flags = KEYEVENTF_KEYUP;
                 if extended {
                     flags |= KEYEVENTF_EXTENDEDKEY;
@@ -521,8 +519,9 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) 
                 // Capture EVERY physical key for TV -> zero Windows focus / IME disturbance!
                 let hmod_bit = vk_to_hmod(vk);
                 if is_down {
-                    // Ignore auto-repeat of a modifier that was still held down from PC->TV switch
-                    if hmod_bit != 0 && swallowed_is_set(vk) {
+                    // Ignore auto-repeat of any key (modifier or hotkey) still held from PC->TV switch,
+                    // otherwise repeat sends ACTION_DOWN to TV while key-up gets swallowed by swallowed_clear().
+                    if swallowed_is_set(vk) {
                         return 1;
                     }
                     if hmod_bit != 0 {

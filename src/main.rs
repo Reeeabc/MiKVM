@@ -15,6 +15,7 @@ mod keymap_ui;
 mod lan_scan;
 mod scrcpy_proto;
 mod settings_ui;
+mod sys_dll;
 mod takeover;
 mod update;
 
@@ -78,6 +79,16 @@ const TIMER_TRAY_RETRY: usize = 2;
 const MAX_TRAY_RETRIES: u32 = 10;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+fn post_boxed_msg<T>(hwnd: HWND, msg: u32, wp: WPARAM, val: T) {
+    let raw = Box::into_raw(Box::new(val));
+    unsafe {
+        if PostMessageW(hwnd, msg, wp, raw as LPARAM) == 0 {
+            let _ = Box::from_raw(raw);
+        }
+    }
+}
 static ACTIVATE_EXISTING_MSG: AtomicU32 = AtomicU32::new(0);
 static TRAY_RETRY_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -350,16 +361,29 @@ fn start_control_only() {
         if ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr) {
             let params = takeover.lock().ok().map(|to| to.start_control_params());
             if let Some(p) = params {
-                if let Err(e) = TakeoverSession::run_start_control_blocking(p, None) {
-                    diag_log!("ERR", "control-only start failed: {}", e);
-                    let msg = Box::into_raw(Box::new(e)) as LPARAM;
-                    unsafe {
-                        PostMessageW(hwnd as HWND, WM_SHOW_BALLOON, 0, msg);
+                match TakeoverSession::run_start_control_blocking(p, None) {
+                    Ok(()) => unsafe {
+                        PostMessageW(
+                            hwnd as HWND,
+                            WM_SOURCE_CONFIRMED,
+                            SignalSource::TvSystem as WPARAM,
+                            1,
+                        );
+                    },
+                    Err(e) => {
+                        diag_log!("ERR", "control-only start failed: {}", e);
+                        post_boxed_msg(hwnd as HWND, WM_SHOW_BALLOON, 0, e);
                     }
                 }
             }
         } else {
             diag_log!("ERR", "control-only aborted: cannot connect to {}", addr);
+            post_boxed_msg(
+                hwnd as HWND,
+                WM_SHOW_BALLOON,
+                0,
+                format!("无法连接电视 {}，请检查局域网和无线 ADB", addr),
+            );
         }
         BUSY.store(false, Ordering::Release);
     });
@@ -380,7 +404,7 @@ fn sync_tray_visual(force_add: bool) -> bool {
             .cfg
             .lock()
             .map(|c| (c.keymap.return_dp_label(), c.keymap.toggle_focus_label()))
-            .unwrap_or_else(|_| ("Ctrl+Alt+D".to_string(), "Ctrl+Alt+S".to_string()));
+            .unwrap_or_else(|_| ("Ctrl+Alt+D".to_string(), Some("Ctrl+Alt+S".to_string())));
         let recovering = h
             .takeover
             .lock()
@@ -399,15 +423,19 @@ fn sync_tray_visual(force_add: bool) -> bool {
             "MiKVM 网络波动，正在后台静默重连电视...".to_string()
         } else {
             match mode {
-                TakeoverMode::TvFocused => {
-                    format!("MiKVM 控制电视中 ({} 切电脑 / {} 回{})", focus_key, dp_key, pc_lbl)
-                }
+                TakeoverMode::TvFocused => match focus_key.as_deref() {
+                    Some(fk) => {
+                        format!("MiKVM 控制电视中 ({} 切电脑 / {} 回{})", fk, dp_key, pc_lbl)
+                    }
+                    None => format!("MiKVM 控制电视中 ({} 回{})", dp_key, pc_lbl),
+                },
                 TakeoverMode::TvLocked => {
                     format!("MiKVM 单屏独占电视 ({} 切回电脑 {})", dp_key, pc_lbl)
                 }
-                TakeoverMode::TvStandby => {
-                    format!("MiKVM 电视待命 · 焦点在电脑 (滑边或 {} 切入)", focus_key)
-                }
+                TakeoverMode::TvStandby => match focus_key.as_deref() {
+                    Some(fk) => format!("MiKVM 电视待命 · 焦点在电脑 (滑边或 {} 切入)", fk),
+                    None => "MiKVM 电视待命 · 焦点在电脑 (滑边切入)".to_string(),
+                },
                 TakeoverMode::Idle => "MiKVM — 信号源 / 背光 / 多屏键鼠控制".to_string(),
             }
         };
@@ -461,26 +489,20 @@ fn open_settings() {
 }
 
 fn exit_app() {
-    let info = with_host(|h| {
-        (
-            h.hwnd,
-            h.idle_icon,
-            h.active_icon,
-            h.lid_notify,
-            Arc::clone(&h.takeover),
-            Arc::clone(&h.dev),
-        )
-    });
-    if let Some((hwnd, idle_icon, active_icon, lid_notify, takeover, dev)) = info {
-        if let Ok(mut to) = takeover.lock() {
+    if EXITING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let host = APP_HOST.with(|cell| cell.borrow_mut().take());
+    if let Some(h) = host {
+        if let Ok(mut to) = h.takeover.lock() {
             to.stop_for_exit();
         }
-        dev.stop_daemon_now();
-        unregister_lid_notification(lid_notify);
+        h.dev.stop_daemon_now();
+        unregister_lid_notification(h.lid_notify);
         unsafe {
-            remove_tray_icon(hwnd);
-            DestroyIcon(idle_icon);
-            DestroyIcon(active_icon);
+            remove_tray_icon(h.hwnd);
+            DestroyIcon(h.idle_icon);
+            DestroyIcon(h.active_icon);
             PostQuitMessage(0);
         }
     }
@@ -525,6 +547,7 @@ unsafe fn show_right_click_menu(hwnd: HWND) {
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
     TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, ptr::null());
+    PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
 }
 
@@ -771,11 +794,12 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_RECOVERY_FAILED => {
             let notify = wp != 0;
-            let to_opt = with_host(|h| Arc::clone(&h.takeover));
-            if let Some(to) = to_opt {
-                if let Ok(mut g) = to.lock() {
-                    g.stop();
-                }
+            let gen = lp as u32;
+            let matched = with_host(|h| Arc::clone(&h.takeover))
+                .and_then(|to| to.lock().ok().map(|mut g| g.on_recovery_failed_ui(gen)))
+                .unwrap_or(false);
+            if !matched {
+                return 0;
             }
             update_tray_visual();
             if notify {
@@ -791,10 +815,11 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_DP_RETURNED => {
-            if let Some(to) = with_host(|h| Arc::clone(&h.takeover)) {
-                if let Ok(mut g) = to.lock() {
-                    g.stop();
-                }
+            let gen = wp as u32;
+            let matched = with_host(|h| Arc::clone(&h.takeover))
+                .and_then(|to| to.lock().ok().map(|mut g| g.on_dp_returned_ui(gen)))
+                .unwrap_or(false);
+            if matched {
                 update_tray_visual();
                 // A remote control may have selected a different HDMI input.
                 trigger_refresh(true);
@@ -972,7 +997,7 @@ fn main() {
     let cfg_for_flyout = Arc::clone(&cfg);
     let dev_for_flyout = Arc::clone(&dev);
     let takeover_for_flyout = Arc::clone(&takeover);
-    let _flyout_hwnd = create_flyout(initial_block_edge_fs, move |act| match act {
+    create_flyout(initial_block_edge_fs, move |act| match act {
         FlyoutAction::SwitchSource(src) => handle_source_click(src),
         FlyoutAction::SetBacklight(v, commit) => dev_for_flyout.queue_backlight(v, commit),
         FlyoutAction::SetVolume(v) => dev_for_flyout.queue_volume(v),

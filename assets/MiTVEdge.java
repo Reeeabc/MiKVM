@@ -56,6 +56,9 @@ public class MiTVEdge {
                                 Class<?> rt = method.getReturnType();
                                 if (rt == bundleCls) return bundleCtor.newInstance();
                                 if (rt == boolean.class) return Boolean.FALSE;
+                                if (rt == byte.class) return (byte) 0;
+                                if (rt == short.class) return (short) 0;
+                                if (rt == char.class) return (char) 0;
                                 if (rt == int.class) return 0;
                                 if (rt == long.class) return 0L;
                                 if (rt == float.class) return 0.0f;
@@ -194,9 +197,19 @@ public class MiTVEdge {
     private static Method evGetRawX;
     private static Method evGetRawY;
 
+    private static String normalizeSide(String raw) {
+        if (raw == null) return "RIGHT";
+        String up = raw.trim().toUpperCase(java.util.Locale.ROOT);
+        if ("LEFT".equals(up) || "RIGHT".equals(up) || "TOP".equals(up)
+                || "BOTTOM".equals(up) || "HIDE".equals(up)) {
+            return up;
+        }
+        return "RIGHT";
+    }
+
     public static void main(String[] args) {
         if (args != null && args.length > 0 && args[0] != null && !args[0].trim().isEmpty()) {
-            currentSide = args[0].trim().toUpperCase();
+            currentSide = normalizeSide(args[0]);
         }
 
         try {
@@ -268,7 +281,7 @@ public class MiTVEdge {
                             }
                             if ("toString".equals(mName)) return "MiTVEdgeHover";
                             if ("hashCode".equals(mName)) return 0;
-                            if ("equals".equals(mName)) return Boolean.FALSE;
+                            if ("equals".equals(mName)) return Boolean.valueOf(proxy == (mArgs != null && mArgs.length > 0 ? mArgs[0] : null));
                             return Boolean.FALSE;
                         }
                     }
@@ -279,10 +292,11 @@ public class MiTVEdge {
             Class<?> vgLpCls = Class.forName("android.view.ViewGroup$LayoutParams");
             layoutParams = lpCls.getConstructor().newInstance();
             lpCls.getField("type").setInt(layoutParams, TYPE_APPLICATION_OVERLAY);
-            lpCls.getField("flags").setInt(
-                    layoutParams,
-                    FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS
-            );
+            int initFlags = FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS;
+            if ("HIDE".equals(currentSide)) {
+                initFlags |= FLAG_NOT_TOUCHABLE;
+            }
+            lpCls.getField("flags").setInt(layoutParams, initFlags);
             lpCls.getField("format").setInt(layoutParams, PIXEL_FORMAT_TRANSLUCENT);
             lpCls.getField("packageName").set(layoutParams, pkgName);
             try {
@@ -325,7 +339,7 @@ public class MiTVEdge {
                                 break;
                             }
                             if (cmd.startsWith("S ")) {
-                                final String side = cmd.substring(2).trim().toUpperCase();
+                                final String side = normalizeSide(cmd.substring(2));
                                 try {
                                     handlerPost.invoke(mainHandler, new Runnable() {
                                         @Override
@@ -443,6 +457,7 @@ public class MiTVEdge {
     }
 
     private static void patchShellContext(Object ctx, int uid, String pkgName) {
+        boolean patchedAttr = false;
         Class<?> c = ctx.getClass();
         while (c != null) {
             for (String fieldName : new String[]{"mBasePackageName", "mOpPackageName"}) {
@@ -453,15 +468,18 @@ public class MiTVEdge {
                 } catch (Throwable ignored) {
                 }
             }
-            try {
-                java.lang.reflect.Field af = c.getDeclaredField("mAttributionSource");
-                af.setAccessible(true);
-                Class<?> builderCls = Class.forName("android.content.AttributionSource$Builder");
-                Object builder = builderCls.getConstructor(int.class).newInstance(uid);
-                builderCls.getMethod("setPackageName", String.class).invoke(builder, pkgName);
-                Object attrSrc = builderCls.getMethod("build").invoke(builder);
-                af.set(ctx, attrSrc);
-            } catch (Throwable ignored) {
+            if (!patchedAttr) {
+                try {
+                    java.lang.reflect.Field af = c.getDeclaredField("mAttributionSource");
+                    af.setAccessible(true);
+                    Class<?> builderCls = Class.forName("android.content.AttributionSource$Builder");
+                    Object builder = builderCls.getConstructor(int.class).newInstance(uid);
+                    builderCls.getMethod("setPackageName", String.class).invoke(builder, pkgName);
+                    Object attrSrc = builderCls.getMethod("build").invoke(builder);
+                    af.set(ctx, attrSrc);
+                    patchedAttr = true;
+                } catch (Throwable ignored) {
+                }
             }
             c = c.getSuperclass();
         }
@@ -554,6 +572,10 @@ public class MiTVEdge {
 
     private static void handleHoverEvent(Object ev) {
         try {
+            String side = currentSide;
+            if ("HIDE".equals(side)) {
+                return;
+            }
             int action = (Integer) evGetActionMasked.invoke(ev);
             if (action == ACTION_HOVER_EXIT) {
                 lastEmittedR10k = -1;
@@ -564,7 +586,6 @@ public class MiTVEdge {
                 return;
             }
             if (action == ACTION_HOVER_ENTER || action == ACTION_HOVER_MOVE) {
-                String side = currentSide;
                 float ratio;
                 if ("TOP".equals(side) || "BOTTOM".equals(side)) {
                     float rx = (Float) evGetRawX.invoke(ev);

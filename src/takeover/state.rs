@@ -11,10 +11,11 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW as WIN32_CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
 
-pub(super) const CREATE_NO_WINDOW: u32 = 0x08000000;
+pub(super) const CREATE_NO_WINDOW: u32 = WIN32_CREATE_NO_WINDOW;
 
 pub const WM_CONTROL_READY: u32 = WM_APP + 10;
 pub const WM_CONTROL_EXITED: u32 = WM_APP + 11;

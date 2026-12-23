@@ -3,10 +3,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const JARS: [&str; 4] = [
+const JARS: [&str; 3] = [
     "MiTVDaemon.jar",
     "MtkDirectTool.jar",
-    "VolDirectTool.jar",
     "MiTVEdge.jar",
 ];
 
@@ -205,7 +204,7 @@ mod tests {
         let sample = "MiTVEdge.jar= 123\r\nMiTVDaemon.jar=15\n";
         assert!(remote_matches(sample, "MiTVEdge.jar", 123));
         assert!(!remote_matches(sample, "MiTVEdge.jar", 12));
-        assert!(!remote_matches(sample, "VolDirectTool.jar", 15));
+        assert!(!remote_matches(sample, "MtkDirectTool.jar", 15));
         assert!(!remote_matches(sample, "Edge.jar", 123));
     }
 }

@@ -8,6 +8,7 @@ const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -73,7 +74,10 @@ pub fn set_enabled(enabled: bool) {
 }
 
 pub fn log_path() -> Option<PathBuf> {
-    LOG_PATH.lock().ok().and_then(|g| g.clone())
+    LOG_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 #[inline]
@@ -104,20 +108,25 @@ pub fn log_line(tag: &str, msg: &str) {
     if !is_enabled() {
         return;
     }
-    if let Ok(g) = LOG_PATH.lock() {
-        if let Some(ref path) = *g {
-            append_line_to(path, tag, msg, MAX_LOG_BYTES);
-        }
-    }
+    let Some(path) = log_path() else {
+        return;
+    };
+    let _write_guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    append_line_to(&path, tag, msg, MAX_LOG_BYTES);
 }
 
 /// Writes critical diagnostics (such as fatal panics) even when `DebugLog=False`.
-pub fn log_error_always(tag: &str, msg: &str) {
-    if let Ok(g) = LOG_PATH.lock() {
-        if let Some(ref path) = *g {
-            append_line_to(path, tag, msg, MAX_LOG_BYTES);
-        }
-    }
+/// Uses `try_lock` on the write mutex so a panic during logging never self-deadlocks.
+fn log_error_always(tag: &str, msg: &str) {
+    let Some(path) = LOG_PATH
+        .try_lock()
+        .ok()
+        .and_then(|g| g.clone())
+    else {
+        return;
+    };
+    let _write_guard = LOG_WRITE_LOCK.try_lock().ok();
+    append_line_to(&path, tag, msg, MAX_LOG_BYTES);
 }
 
 /// Installs a panic hook that persists crash location and message to `mikvm.log`
@@ -150,13 +159,6 @@ macro_rules! diag_log {
         if $crate::diag::is_enabled() {
             $crate::diag::log_line($tag, &format!($($arg)*));
         }
-    };
-}
-
-#[macro_export]
-macro_rules! diag_err {
-    ($tag:expr, $($arg:tt)*) => {
-        $crate::diag::log_error_always($tag, &format!($($arg)*));
     };
 }
 

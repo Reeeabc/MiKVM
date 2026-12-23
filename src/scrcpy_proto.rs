@@ -7,16 +7,17 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 const FALLBACK_SCRCPY_VERSION: &str = "3.3.1";
 const REMOTE_SERVER_PATH: &str = "/data/local/tmp/scrcpy-server.jar";
 const TCP_WRITE_TIMEOUT_MS: u64 = 1200;
 const MAX_WRITE_QUEUE_LEN: usize = 256;
+const MAX_MOTION_STEPS_PER_CMD: usize = 128;
 
 // Cached `(server_jar_path, file_size, detected_version)` so repeated connects have 0ms overhead.
 static CACHED_SERVER_VER: Mutex<Option<(PathBuf, u64, String)>> = Mutex::new(None);
@@ -56,17 +57,18 @@ fn parse_server_mismatch_version(out: &str) -> Option<String> {
     }
 }
 
-fn probe_scrcpy_version_on_device(dev: &Arc<DeviceController>) -> Option<String> {
+fn probe_scrcpy_version_on_device(dev: &Arc<DeviceController>, tv_addr: &str) -> Option<String> {
     let cmd = format!(
         "CLASSPATH={} app_process / com.genymobile.scrcpy.Server 0.0.0 2>&1",
         REMOTE_SERVER_PATH
     );
-    let (_, out, err) = dev.shell(&cmd, 2500);
+    let (_, out, err) = dev.shell_at(tv_addr, &cmd, 2500);
     parse_server_mismatch_version(&out).or_else(|| parse_server_mismatch_version(&err))
 }
 
 fn detect_scrcpy_server_version(
     dev: &Arc<DeviceController>,
+    tv_addr: &str,
     server_jar_path: &PathBuf,
     local_size: u64,
     force_device_probe: bool,
@@ -104,7 +106,7 @@ fn detect_scrcpy_server_version(
     }
 
     // Universal fallback: ask deployed `scrcpy-server.jar` directly (works even without scrcpy.exe!)
-    if let Some(ver) = probe_scrcpy_version_on_device(dev) {
+    if let Some(ver) = probe_scrcpy_version_on_device(dev, tv_addr) {
         if let Ok(mut g) = CACHED_SERVER_VER.lock() {
             *g = Some((server_jar_path.clone(), local_size, ver.clone()));
         }
@@ -157,20 +159,20 @@ pub const HMOD_LWIN: u16 = 1 << 6;
 pub const HMOD_RWIN: u16 = 1 << 7;
 
 // Android KeyEvent.META_* masks
-pub const AMETA_SHIFT_ON: i32 = 0x0000_0001;
-pub const AMETA_ALT_ON: i32 = 0x0000_0002;
-pub const AMETA_ALT_LEFT_ON: i32 = 0x0000_0010;
-pub const AMETA_ALT_RIGHT_ON: i32 = 0x0000_0020;
-pub const AMETA_SHIFT_LEFT_ON: i32 = 0x0000_0040;
-pub const AMETA_SHIFT_RIGHT_ON: i32 = 0x0000_0080;
-pub const AMETA_CTRL_ON: i32 = 0x0000_1000;
-pub const AMETA_CTRL_LEFT_ON: i32 = 0x0000_2000;
-pub const AMETA_CTRL_RIGHT_ON: i32 = 0x0000_4000;
-pub const AMETA_META_ON: i32 = 0x0001_0000;
-pub const AMETA_META_LEFT_ON: i32 = 0x0002_0000;
-pub const AMETA_META_RIGHT_ON: i32 = 0x0004_0000;
-pub const AMETA_CAPS_LOCK_ON: i32 = 0x0010_0000;
-pub const AMETA_NUM_LOCK_ON: i32 = 0x0020_0000;
+const AMETA_SHIFT_ON: i32 = 0x0000_0001;
+const AMETA_ALT_ON: i32 = 0x0000_0002;
+const AMETA_ALT_LEFT_ON: i32 = 0x0000_0010;
+const AMETA_ALT_RIGHT_ON: i32 = 0x0000_0020;
+const AMETA_SHIFT_LEFT_ON: i32 = 0x0000_0040;
+const AMETA_SHIFT_RIGHT_ON: i32 = 0x0000_0080;
+const AMETA_CTRL_ON: i32 = 0x0000_1000;
+const AMETA_CTRL_LEFT_ON: i32 = 0x0000_2000;
+const AMETA_CTRL_RIGHT_ON: i32 = 0x0000_4000;
+const AMETA_META_ON: i32 = 0x0001_0000;
+const AMETA_META_LEFT_ON: i32 = 0x0002_0000;
+const AMETA_META_RIGHT_ON: i32 = 0x0004_0000;
+const AMETA_CAPS_LOCK_ON: i32 = 0x0010_0000;
+const AMETA_NUM_LOCK_ON: i32 = 0x0020_0000;
 
 enum WriteCmd {
     MouseMove(i32, i32),
@@ -222,8 +224,21 @@ impl WriteQueue {
         }
     }
 
+    fn is_release_event(cmd: &WriteCmd) -> bool {
+        matches!(
+            cmd,
+            WriteCmd::ReleaseAllInputs
+                | WriteCmd::MouseButton { down: false, .. }
+                | WriteCmd::Keycode {
+                    action: ACTION_UP,
+                    ..
+                }
+        )
+    }
+
     /// Enqueues a write command without EVER blocking on TCP I/O.
     /// Consecutive `MouseMove` deltas coalesce in place to keep latency ultra-low.
+    /// Critical release events evict an older motion command rather than dropping and sticking inputs.
     fn push(&self, cmd: WriteCmd) -> bool {
         let Ok(mut st) = self.state.lock() else {
             return false;
@@ -239,7 +254,18 @@ impl WriteQueue {
             }
         }
         if st.items.len() >= MAX_WRITE_QUEUE_LEN {
-            return false;
+            if Self::is_release_event(&cmd) {
+                if let Some(pos) = st
+                    .items
+                    .iter()
+                    .position(|c| matches!(c, WriteCmd::MouseMove(_, _)))
+                {
+                    st.items.remove(pos);
+                }
+                // Always retain release events even if the queue is saturated with non-motion cmds.
+            } else {
+                return false;
+            }
         }
         st.items.push_back(cmd);
         self.cv.notify_one();
@@ -321,6 +347,7 @@ pub struct ScrcpyControlClient {
     socket: Arc<TcpStream>,
     queue: Arc<WriteQueue>,
     notifier: Arc<DisconnectNotifier>,
+    writer_done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl ScrcpyControlClient {
@@ -371,7 +398,8 @@ impl ScrcpyControlClient {
 
         // 3. Auto-detect exact scrcpy-server version and launch control-only server (retry once via
         //    on-device version probe if sibling scrcpy.exe version ever disagrees with scrcpy-server)
-        let mut server_ver = detect_scrcpy_server_version(dev, &server_jar_path, local_size, false);
+        let mut server_ver =
+            detect_scrcpy_server_version(dev, &tv_addr, &server_jar_path, local_size, false);
         diag_log!("SCRCPY", "connect addr={} ver={} port={}", tv_addr, server_ver, local_port);
         let mut stream_opt: Option<TcpStream> = None;
         let mut child_opt: Option<Child> = None;
@@ -429,13 +457,14 @@ impl ScrcpyControlClient {
             let _ = child.wait();
 
             if exited_early && attempt == 0 {
-                let probed = detect_scrcpy_server_version(dev, &server_jar_path, local_size, true);
+                let probed =
+                    detect_scrcpy_server_version(dev, &tv_addr, &server_jar_path, local_size, true);
                 if probed != server_ver {
                     server_ver = probed;
                     continue;
                 }
                 let _ = dev.run_adb(&["-s", &tv_addr, "forward", "--remove", &local_spec], 1500);
-                log_server_failure(dev);
+                log_server_failure(dev, &tv_addr);
                 return Err("scrcpy-server 异常退出，请确认电视 ADB 正常连接".to_string());
             }
             break;
@@ -443,7 +472,7 @@ impl ScrcpyControlClient {
 
         let (Some(mut stream), Some(child)) = (stream_opt, child_opt) else {
             let _ = dev.run_adb(&["-s", &tv_addr, "forward", "--remove", &local_spec], 1500);
-            log_server_failure(dev);
+            log_server_failure(dev, &tv_addr);
             return Err("连接 scrcpy-server 控制通道超时".to_string());
         };
 
@@ -464,6 +493,7 @@ impl ScrcpyControlClient {
         let queue = Arc::new(WriteQueue::new());
         let notifier = Arc::new(DisconnectNotifier::new(on_disconnect));
         let server_child = Arc::new(Mutex::new(Some(child)));
+        let writer_done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let client = Arc::new(Self {
             adb_path,
@@ -473,6 +503,7 @@ impl ScrcpyControlClient {
             socket: Arc::clone(&socket),
             queue: Arc::clone(&queue),
             notifier: Arc::clone(&notifier),
+            writer_done: Arc::clone(&writer_done),
         });
 
         // 6. Spawn dedicated non-blocking TCP writer thread (keeps WH_KEYBOARD_LL / WH_MOUSE_LL 100% I/O-free!)
@@ -480,8 +511,14 @@ impl ScrcpyControlClient {
             let sock_w = Arc::clone(&socket);
             let q_w = Arc::clone(&queue);
             let notif_w = Arc::clone(&notifier);
+            let done_w = Arc::clone(&writer_done);
             std::thread::spawn(move || {
                 device_writer_loop(sock_w, q_w, notif_w);
+                let (lock, cv) = &*done_w;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cv.notify_all();
+                }
             });
         }
 
@@ -599,14 +636,28 @@ impl ScrcpyControlClient {
 
         let socket = Arc::clone(&self.socket);
         let child_slot = Arc::clone(&self.server_child);
+        let writer_done = Arc::clone(&self.writer_done);
         let adb_path = self.adb_path.clone();
         let tv_addr = self.tv_addr.clone();
         let local_port = self.local_port;
 
         std::thread::spawn(move || {
             if was_alive {
-                // Give the writer thread a brief window to flush release + UHID_DESTROY cleanly
-                std::thread::sleep(Duration::from_millis(45));
+                // Wait up to 180ms for the writer thread to finish flushing release + UHID_DESTROY
+                let (lock, cv) = &*writer_done;
+                let deadline = Instant::now() + Duration::from_millis(180);
+                if let Ok(mut done) = lock.lock() {
+                    while !*done {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        match cv.wait_timeout(done, rem) {
+                            Ok((g, _)) => done = g,
+                            Err(_) => break,
+                        }
+                    }
+                }
             }
             let _ = socket.shutdown(Shutdown::Both);
 
@@ -645,12 +696,36 @@ impl ScrcpyControlClient {
     }
 }
 
-fn log_server_failure(dev: &DeviceController) {
+fn log_server_failure(dev: &DeviceController, tv_addr: &str) {
     if crate::diag::is_enabled() {
-        let (_, out, _) = dev.shell("logcat -d -t 80 -v brief -s scrcpy:W AndroidRuntime:E", 1000);
+        let (_, out, _) = dev.shell_at(
+            tv_addr,
+            "logcat -d -t 80 -v brief -s scrcpy:W AndroidRuntime:E",
+            1000,
+        );
         for line in server_log::failure_lines(&out) {
             diag_log!("SCRCPY", "{}", line);
         }
+    }
+}
+
+/// Appends bounded 127-step UHID relative mouse packets without integer overflow on extreme deltas.
+fn append_uhid_mouse_motion(buf: &mut Vec<u8>, buttons: u8, mut dx: i32, mut dy: i32) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    let max_delta = (dx.unsigned_abs() as u64).max(dy.unsigned_abs() as u64);
+    let steps = (max_delta.div_ceil(127) as usize).clamp(1, MAX_MOTION_STEPS_PER_CMD);
+    buf.reserve(steps * 10);
+    for _ in 0..steps {
+        if dx == 0 && dy == 0 {
+            break;
+        }
+        let sx = dx.clamp(-127, 127) as i8;
+        let sy = dy.clamp(-127, 127) as i8;
+        dx -= sx as i32;
+        dy -= sy as i32;
+        buf.extend_from_slice(&build_uhid_mouse_packet(buttons, sx, sy, 0, 0));
     }
 }
 
@@ -675,7 +750,7 @@ fn device_writer_loop(
 ) {
     let mut buttons: u8 = 0;
     let mut pressed_keys: Vec<i32> = Vec::with_capacity(16);
-    let clip_seq = AtomicU64::new(1);
+    let mut clip_seq: u64 = 1;
 
     let write_bytes = |data: &[u8]| -> bool {
         if data.is_empty() {
@@ -696,36 +771,12 @@ fn device_writer_loop(
 
     while let Some(cmd) = queue.pop_blocking() {
         match cmd {
-            WriteCmd::MouseMove(mut dx, mut dy) => {
+            WriteCmd::MouseMove(dx, dy) | WriteCmd::MouseBurst(dx, dy) => {
                 if !notifier.is_alive() {
                     continue;
                 }
-                let steps = ((dx.abs().max(dy.abs()) + 126) / 127).max(1) as usize;
-                let mut buf = Vec::with_capacity(steps * 10);
-                while dx != 0 || dy != 0 {
-                    let sx = dx.clamp(-127, 127) as i8;
-                    let sy = dy.clamp(-127, 127) as i8;
-                    dx -= sx as i32;
-                    dy -= sy as i32;
-                    buf.extend_from_slice(&build_uhid_mouse_packet(buttons, sx, sy, 0, 0));
-                }
-                if !write_bytes(&buf) {
-                    break;
-                }
-            }
-            WriteCmd::MouseBurst(mut dx, mut dy) => {
-                if !notifier.is_alive() {
-                    continue;
-                }
-                let steps = ((dx.abs().max(dy.abs()) + 126) / 127).max(1) as usize;
-                let mut buf = Vec::with_capacity(steps * 10);
-                while dx != 0 || dy != 0 {
-                    let sx = dx.clamp(-127, 127) as i8;
-                    let sy = dy.clamp(-127, 127) as i8;
-                    dx -= sx as i32;
-                    dy -= sy as i32;
-                    buf.extend_from_slice(&build_uhid_mouse_packet(buttons, sx, sy, 0, 0));
-                }
+                let mut buf = Vec::new();
+                append_uhid_mouse_motion(&mut buf, buttons, dx, dy);
                 if !write_bytes(&buf) {
                     break;
                 }
@@ -733,31 +784,15 @@ fn device_writer_loop(
             WriteCmd::PrimedMouseBurst {
                 prime_dx,
                 prime_dy,
-                mut dx,
-                mut dy,
+                dx,
+                dy,
             } => {
                 if !notifier.is_alive() {
                     continue;
                 }
-                let p_steps = ((prime_dx.abs().max(prime_dy.abs()) + 126) / 127).max(1) as usize;
-                let m_steps = ((dx.abs().max(dy.abs()) + 126) / 127) as usize;
-                let mut buf = Vec::with_capacity((p_steps + m_steps) * 10);
-                let mut pdx = prime_dx;
-                let mut pdy = prime_dy;
-                while pdx != 0 || pdy != 0 {
-                    let sx = pdx.clamp(-127, 127) as i8;
-                    let sy = pdy.clamp(-127, 127) as i8;
-                    pdx -= sx as i32;
-                    pdy -= sy as i32;
-                    buf.extend_from_slice(&build_uhid_mouse_packet(buttons, sx, sy, 0, 0));
-                }
-                while dx != 0 || dy != 0 {
-                    let sx = dx.clamp(-127, 127) as i8;
-                    let sy = dy.clamp(-127, 127) as i8;
-                    dx -= sx as i32;
-                    dy -= sy as i32;
-                    buf.extend_from_slice(&build_uhid_mouse_packet(buttons, sx, sy, 0, 0));
-                }
+                let mut buf = Vec::new();
+                append_uhid_mouse_motion(&mut buf, buttons, prime_dx, prime_dy);
+                append_uhid_mouse_motion(&mut buf, buttons, dx, dy);
                 if !write_bytes(&buf) {
                     break;
                 }
@@ -835,7 +870,8 @@ fn device_writer_loop(
                     cut -= 1;
                 }
                 let bytes = &text.as_bytes()[..cut];
-                let seq = clip_seq.fetch_add(1, Ordering::Relaxed);
+                let seq = clip_seq;
+                clip_seq = clip_seq.wrapping_add(1);
                 let mut buf = Vec::with_capacity(1 + 8 + 1 + 4 + bytes.len());
                 buf.push(TYPE_SET_CLIPBOARD);
                 buf.extend_from_slice(&seq.to_be_bytes());
@@ -1038,7 +1074,7 @@ pub fn vk_to_android_keycode(vk: u16, extended: bool) -> Option<i32> {
 
 /// Computes Android KeyEvent metastate bitmask strictly from our own tracked held-modifier bits
 /// (isolated from Windows GetAsyncKeyState so a modifier held during PC->TV switch never leaks!).
-pub unsafe fn android_metastate_from_held(held: u16) -> i32 {
+pub fn android_metastate_from_held(held: u16) -> i32 {
     let mut m = 0i32;
     if (held & HMOD_LSHIFT) != 0 {
         m |= AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON;
@@ -1064,11 +1100,13 @@ pub unsafe fn android_metastate_from_held(held: u16) -> i32 {
     if (held & HMOD_RWIN) != 0 {
         m |= AMETA_META_ON | AMETA_META_RIGHT_ON;
     }
-    if (GetKeyState(VK_CAPITAL as i32) & 1) != 0 {
-        m |= AMETA_CAPS_LOCK_ON;
-    }
-    if (GetKeyState(VK_NUMLOCK as i32) & 1) != 0 {
-        m |= AMETA_NUM_LOCK_ON;
+    unsafe {
+        if (GetKeyState(VK_CAPITAL as i32) & 1) != 0 {
+            m |= AMETA_CAPS_LOCK_ON;
+        }
+        if (GetKeyState(VK_NUMLOCK as i32) & 1) != 0 {
+            m |= AMETA_NUM_LOCK_ON;
+        }
     }
     m
 }
@@ -1179,8 +1217,33 @@ mod tests {
             assert!(q.push(WriteCmd::TapKeycode(3)));
         }
         assert!(!q.push(WriteCmd::TapKeycode(3)));
+        // Release events must never be dropped even when the queue is full
+        assert!(q.push(WriteCmd::Keycode {
+            action: ACTION_UP,
+            keycode: 29,
+            repeat: 0,
+            metastate: 0,
+        }));
+        assert!(q.push(WriteCmd::MouseButton {
+            mask: MOUSE_BTN_LEFT,
+            down: false,
+        }));
+        assert!(q.push(WriteCmd::ReleaseAllInputs));
         q.request_shutdown();
         assert!(matches!(q.pop_blocking(), Some(WriteCmd::Shutdown)));
         assert!(q.pop_blocking().is_none());
+    }
+
+    #[test]
+    fn uhid_mouse_motion_handles_extreme_deltas_without_overflow() {
+        let mut buf = Vec::new();
+        append_uhid_mouse_motion(&mut buf, MOUSE_BTN_LEFT, 255, -128);
+        assert_eq!(buf.len(), 3 * 10);
+        assert_eq!(buf[6] as i8, 127);
+        assert_eq!(buf[7] as i8, -127);
+
+        let mut extreme = Vec::new();
+        append_uhid_mouse_motion(&mut extreme, 0, i32::MIN, i32::MAX);
+        assert_eq!(extreme.len(), MAX_MOTION_STEPS_PER_CMD * 10);
     }
 }

@@ -1,11 +1,10 @@
-use crate::config::to_wide;
 use crate::display::find_tv_monitor_rect;
+use crate::sys_dll::SystemDll;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{BOOL, HANDLE, POINT};
-use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTONEAREST};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTONULL};
 
 // MCCS VCP code 0x10 = Luminance / Backlight Brightness
 const VCP_BRIGHTNESS: u8 = 0x10;
@@ -36,28 +35,26 @@ static CACHED_MAX_VCP: AtomicU32 = AtomicU32::new(100);
 fn load_dxva2() -> Option<&'static Dxva2Api> {
     DXVA2
         .get_or_init(|| unsafe {
-            let hmod = LoadLibraryW(to_wide("dxva2.dll").as_ptr());
-            if hmod.is_null() {
-                return None;
-            }
-            let get_num = GetProcAddress(hmod, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0".as_ptr())?;
-            let get_phys = GetProcAddress(hmod, b"GetPhysicalMonitorsFromHMONITOR\0".as_ptr())?;
-            let destroy_phys = GetProcAddress(hmod, b"DestroyPhysicalMonitors\0".as_ptr())?;
-            let get_vcp = GetProcAddress(hmod, b"GetVCPFeatureAndVCPFeatureReply\0".as_ptr())?;
-            let set_vcp = GetProcAddress(hmod, b"SetVCPFeature\0".as_ptr())?;
+            let dll = SystemDll::load("dxva2.dll")?;
+            let get_num = dll.symbol(b"GetNumberOfPhysicalMonitorsFromHMONITOR\0")?;
+            let get_phys = dll.symbol(b"GetPhysicalMonitorsFromHMONITOR\0")?;
+            let destroy_phys = dll.symbol(b"DestroyPhysicalMonitors\0")?;
+            let get_vcp = dll.symbol(b"GetVCPFeatureAndVCPFeatureReply\0")?;
+            let set_vcp = dll.symbol(b"SetVCPFeature\0")?;
+            dll.leak();
 
             Some(Dxva2Api {
-                get_num: std::mem::transmute::<*const c_void, FnGetNumPhys>(get_num as *const c_void),
-                get_phys: std::mem::transmute::<*const c_void, FnGetPhys>(get_phys as *const c_void),
-                destroy_phys: std::mem::transmute::<*const c_void, FnDestroyPhys>(destroy_phys as *const c_void),
-                get_vcp: std::mem::transmute::<*const c_void, FnGetVcp>(get_vcp as *const c_void),
-                set_vcp: std::mem::transmute::<*const c_void, FnSetVcp>(set_vcp as *const c_void),
+                get_num: std::mem::transmute::<*const c_void, FnGetNumPhys>(get_num),
+                get_phys: std::mem::transmute::<*const c_void, FnGetPhys>(get_phys),
+                destroy_phys: std::mem::transmute::<*const c_void, FnDestroyPhys>(destroy_phys),
+                get_vcp: std::mem::transmute::<*const c_void, FnGetVcp>(get_vcp),
+                set_vcp: std::mem::transmute::<*const c_void, FnSetVcp>(set_vcp),
             })
         })
         .as_ref()
 }
 
-pub(crate) fn vcp_to_percent(cur: u32, max: u32) -> Option<i32> {
+fn vcp_to_percent(cur: u32, max: u32) -> Option<i32> {
     if max == 0 {
         return None;
     }
@@ -66,7 +63,7 @@ pub(crate) fn vcp_to_percent(cur: u32, max: u32) -> Option<i32> {
     Some(((clamped * 100 + m / 2) / m).clamp(0, 100) as i32)
 }
 
-pub(crate) fn percent_to_vcp(pct: i32, max: u32) -> u32 {
+fn percent_to_vcp(pct: i32, max: u32) -> u32 {
     let p = pct.clamp(0, 100) as u64;
     let m = if max == 0 { 100 } else { max as u64 };
     ((p * m + 50) / 100).min(m) as u32
@@ -94,7 +91,7 @@ fn open_tv_physical_monitors<'a>(api: &'a Dxva2Api, tv_hint: &str) -> Option<Phy
         y: rect.top + (rect.bottom - rect.top) / 2,
     };
     unsafe {
-        let hmon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        let hmon = MonitorFromPoint(center, MONITOR_DEFAULTTONULL);
         if hmon.is_null() {
             return None;
         }

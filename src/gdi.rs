@@ -52,7 +52,7 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    pub const fn light() -> Self {
+    const fn light() -> Self {
         Self {
             dark: false,
             surface_bg: 0xFFF6F7FA,
@@ -87,7 +87,7 @@ impl ThemePalette {
         }
     }
 
-    pub const fn dark() -> Self {
+    const fn dark() -> Self {
         Self {
             dark: true,
             surface_bg: 0xFF202225,
@@ -152,52 +152,25 @@ pub unsafe fn apply_dwm_border_color(hwnd: HWND, bgr: u32) {
 
 type FnSetWindowTheme = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
-    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+fn load_set_window_theme() -> Option<FnSetWindowTheme> {
+    static FN_PTR: std::sync::OnceLock<Option<FnSetWindowTheme>> = std::sync::OnceLock::new();
+    *FN_PTR.get_or_init(|| unsafe {
+        let dll = crate::sys_dll::SystemDll::load("uxtheme.dll")?;
+        let proc = dll.symbol(b"SetWindowTheme\0")?;
+        dll.leak();
+        Some(std::mem::transmute::<*const c_void, FnSetWindowTheme>(proc))
+    })
 }
 
 pub unsafe fn apply_dark_control_theme(ctrl: HWND, dark: bool) {
-    static FN_PTR: std::sync::OnceLock<Option<FnSetWindowTheme>> = std::sync::OnceLock::new();
-    let f = *FN_PTR.get_or_init(|| {
-        let dll = to_wide("uxtheme.dll");
-        let hmod = LoadLibraryW(dll.as_ptr());
-        if hmod.is_null() {
-            return None;
-        }
-        let proc = GetProcAddress(hmod, b"SetWindowTheme\0".as_ptr());
-        if proc.is_null() {
-            return None;
-        }
-        Some(std::mem::transmute::<*const c_void, FnSetWindowTheme>(proc))
-    });
-    if let Some(set_theme) = f {
-        if dark {
-            let dark_name = to_wide("DarkMode_Explorer");
-            let _ = set_theme(ctrl, dark_name.as_ptr(), ptr::null());
-        } else {
-            let light_name = to_wide("Explorer");
-            let _ = set_theme(ctrl, light_name.as_ptr(), ptr::null());
-        }
+    if let Some(set_theme) = load_set_window_theme() {
+        let name = to_wide(if dark { "DarkMode_Explorer" } else { "Explorer" });
+        let _ = set_theme(ctrl, name.as_ptr(), ptr::null());
     }
 }
 
 pub unsafe fn apply_dark_combobox_theme(ctrl: HWND, dark: bool) {
-    static FN_PTR: std::sync::OnceLock<Option<FnSetWindowTheme>> = std::sync::OnceLock::new();
-    let f = *FN_PTR.get_or_init(|| {
-        let dll = to_wide("uxtheme.dll");
-        let hmod = LoadLibraryW(dll.as_ptr());
-        if hmod.is_null() {
-            return None;
-        }
-        let proc = GetProcAddress(hmod, b"SetWindowTheme\0".as_ptr());
-        if proc.is_null() {
-            return None;
-        }
-        Some(std::mem::transmute::<*const c_void, FnSetWindowTheme>(proc))
-    });
-    if let Some(set_theme) = f {
+    if let Some(set_theme) = load_set_window_theme() {
         if dark {
             let theme_name = to_wide("DarkMode_CFD");
             let _ = set_theme(ctrl, theme_name.as_ptr(), ptr::null());

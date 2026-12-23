@@ -54,12 +54,13 @@ Compile with Java 8 bytecode (`javac --release 8 -d target\dex_tmp\out assets\<N
 MiKVM/
 ├── Cargo.toml                     # Package config; windows-sys scoped under [target.'cfg(windows)'.dependencies]
 ├── build.rs                       # Embeds assets/app.manifest (ComCtl32 v6 + PerMonitorV2)
+├── .agents/skills/                # Project-level engineering skills (tdd, codebase-design, diagnosing-bugs, code-review)
 ├── assets/
 │   ├── app.manifest               # Win11 visual styles + PerMonitorV2 DPI manifest
-│   ├── MiTVDaemon.java / .jar     # 3 KB on-demand stdin/stdout TV daemon (6–9ms backlight/volume)
-│   ├── MiTVEdge.java / .jar       # 8.5 KB self-contained rootless 3px TV edge hover sensor (Phase 2)
+│   ├── MiTVDaemon.java / .jar     # 3.2 KB on-demand stdin/stdout TV daemon (6–9ms backlight/volume)
+│   ├── MiTVEdge.java / .jar       # 9.1 KB self-contained rootless 3px TV edge hover sensor (Phase 2)
 │   ├── MtkDirectTool.jar          # Fallback MTK hardware backlight tool (MIT, Mimonitor_Toolbox)
-│   └── VolDirectTool.jar          # Fallback AudioManager volume tool (MIT, redmi-g-pro-27u-monitorswitch)
+│   └── VolDirectTool.jar          # Legacy archived volume tool (MIT; no longer deployed, replaced by `cmd media_session volume`)
 ├── docs/
 │   ├── ARCHITECTURE.md            # Detailed human-facing architecture & macOS porting guide
 │   └── screenshots/               # README showcase media (demo.gif, flyout.jpg, settings-v2.3.jpg, keymap.jpg)
@@ -68,16 +69,17 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # Windows tests (71 in v2.3.4), manifest check, tag-driven Release Notes and 4 assets
+│   └── workflows/release.yml      # Windows tests (74), manifest check, tag-driven Release Notes and 4 assets
 └── src/
     ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
-    ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + panic hook
-    ├── config.rs                  # config.ini loader/saver, portable or %LOCALAPPDATA%\MiKVM read-only fallback, theme query, autostart
+    ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + lock-free panic hook
+    ├── config.rs                  # config.ini atomic loader/saver, portable or %LOCALAPPDATA%\MiKVM read-only fallback, theme query, autostart
+    ├── sys_dll.rs                 # Shared System32-only dynamic DLL loader (`LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` + RAII `FreeLibrary`)
     ├── ddc.rs                     # Optional DDC/CI VCP 0x10 fallback via dynamic dxva2.dll (DDC-capable monitors only; 27U MT9655 lacks DDC/CI)
     ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + prop ranking
     ├── adb_proto.rs               # Direct TCP client for local ADB server (127.0.0.1:5037: get-state, connect, disconnect, shell,v2)
     ├── adb.rs                     # ADB runner (5037 direct first + adb.exe fallback), status query, MiTVDaemon, MIN_BACKLIGHT=1 guard
-    ├── adb/deploy.rs              # Bounded, size-checked staging for helper JARs and scrcpy-server
+    ├── adb/deploy.rs              # Bounded, size-checked staging for the 3 active helper JARs and scrcpy-server
     ├── adb/source.rs              # One-shot input switch and bounded live focus verification
     ├── update.rs                  # On-demand update checker & self-updater via dynamic winhttp.dll (302 + releases.atom + SHA-256 verified lite.zip)
     ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier), UHID mouse
@@ -88,7 +90,7 @@ MiKVM/
     │   ├── state.rs               # Shared lock-free atomics, TakeoverMode, HELD_MODS, SWALLOWED_VKS bitset
     │   ├── hooks.rs               # WH_KEYBOARD_LL, WH_MOUSE_LL (with dead-channel bailout), WM_INPUT, SendInput flush, StickyKeysGuard
     │   ├── edge.rs                # PC elastic edge trigger (with ghost overlap guard), TvEdgeSensor (MiTVEdge), 3.0x primed alignment
-    │   └── dp_watcher.rs          # Persistent adb shell watcher for DP / HDMI input changes
+    │   └── dp_watcher.rs          # Persistent adb shell watcher (with auto-respawn) for DP / HDMI input changes
     ├── keymap.rs                  # KeyChord, KeyAction (12 actions incl. ToggleFocus), parser/formatter, presets 1/2
     ├── keymap_ui.rs               # Native Win32 click-to-record shortcut editor (multi-monitor & WM_DPICHANGED aware)
     ├── flyout.rs                  # Double-buffered GDI+ Win11 rounded flyout (Light/Dark theme auto-sync, MIN_BACKLIGHT=1 floor)
@@ -149,7 +151,7 @@ MiKVM/
    - A recovered TV session enters `TvStandby` when a PC screen is visible and `TvLocked` otherwise. If the TV is already on DP or HDMI, recovery exits via `WM_DP_RETURNED`.
    - `ActivityThread.systemMain()` spawns non-daemon binder threads inside `app_process`. Both `MiTVDaemon.java` and `MiTVEdge.java` MUST call `System.exit(0)` after `Q`/EOF!
    - `DeviceController` keeps `MiTVDaemon` warm ONLY while flyout is open or a TV session is active, and auto-shuts it down after 25s idle (`DAEMON_IDLE_SECS = 25`), plus explicit `stop_daemon_now()` on exit.
-   - Keep `dxva2.dll` (`src/ddc.rs`), `iphlpapi.dll` (`src/lan_scan.rs`), and `winhttp.dll` (`src/update.rs`) dynamically loaded via `LoadLibraryW` + `GetProcAddress` so MinGW GNU and MSVC builds stay 100% warning-free with zero extra static link libraries. Note Redmi G Pro 27U MT9655 HyperOS firmware returns `ERROR_GEN_FAILURE` on DDC/CI, and hardware backlight control enforces `MIN_BACKLIGHT = 1` so the panel never blacks out at 0%.
+   - Keep `dxva2.dll` (`src/ddc.rs`), `iphlpapi.dll` (`src/lan_scan.rs`), `winhttp.dll` (`src/update.rs`), and `uxtheme.dll` (`src/gdi.rs`) dynamically loaded through `src/sys_dll.rs` (`LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32` + RAII `FreeLibrary`) so MinGW GNU and MSVC builds stay 100% warning-free with zero DLL sideloading risk or extra static link libraries. Note Redmi G Pro 27U MT9655 HyperOS firmware returns `ERROR_GEN_FAILURE` on DDC/CI, and hardware backlight control enforces `MIN_BACKLIGHT = 1` so the panel never blacks out at 0%.
 
 9. **Agent Hidden-Desktop Constraint (Windows)**
    - Automated shell commands run on an isolated Windows desktop where `Shell_TrayWnd = 0`.

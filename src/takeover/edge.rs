@@ -190,7 +190,7 @@ impl TvEdgeSensor {
 
 /// Computes rounded UHID counts for a primed burst given ratio delta (`-10000..=10000`),
 /// TV logical span in pixels, and primed acceleration multiplier x100 (`100..=500`).
-pub(super) fn compute_primed_counts(err_r10k: i32, tv_span: i32, accel_x100: i32) -> i32 {
+fn compute_primed_counts(err_r10k: i32, tv_span: i32, accel_x100: i32) -> i32 {
     let accel = accel_x100.clamp(100, 500) as i64;
     let span = tv_span.max(1) as i64;
     let want_px = (err_r10k as i64 * span) / 10000;
@@ -335,7 +335,9 @@ pub(super) fn spawn_tv_cursor_edge_align(client: Arc<ScrcpyControlClient>, targe
         // Closed-loop safety net (runs 0 iterations on normal primed hits; up to 2 if residual > 2.2%)
         for _ in 0..2 {
             if aborted() {
-                TV_ALIGNING.store(false, Ordering::Release);
+                if TV_ALIGN_GEN.load(Ordering::Acquire) == gen {
+                    TV_ALIGNING.store(false, Ordering::Release);
+                }
                 return;
             }
             let cur = TV_EDGE_RATIO.load(Ordering::Relaxed) as i32;
@@ -360,13 +362,15 @@ pub(super) fn spawn_tv_cursor_edge_align(client: Arc<ScrcpyControlClient>, targe
         }
 
         // Step 3: Release alignment lock & apply inward nudge + buffered user swipe momentum
-        TV_EDGE_PUSH_ACCUM.store(0, Ordering::Relaxed);
-        TV_ENTER_GRACE_UNTIL.store(get_tick_count().wrapping_add(160), Ordering::Release);
-        TV_ALIGNING.store(false, Ordering::Release);
-        if !aborted() {
-            let udx = ALIGN_USER_DX.swap(0, Ordering::Relaxed);
-            let udy = ALIGN_USER_DY.swap(0, Ordering::Relaxed);
-            client.send_mouse_burst(nudge_dx + udx, nudge_dy + udy);
+        if TV_ALIGN_GEN.load(Ordering::Acquire) == gen {
+            TV_EDGE_PUSH_ACCUM.store(0, Ordering::Relaxed);
+            TV_ENTER_GRACE_UNTIL.store(get_tick_count().wrapping_add(160), Ordering::Release);
+            TV_ALIGNING.store(false, Ordering::Release);
+            if !aborted() {
+                let udx = ALIGN_USER_DX.swap(0, Ordering::Relaxed);
+                let udy = ALIGN_USER_DY.swap(0, Ordering::Relaxed);
+                client.send_mouse_burst(nudge_dx + udx, nudge_dy + udy);
+            }
         }
     });
 }
@@ -407,7 +411,7 @@ pub(super) fn create_edge_trigger_window() -> HWND {
     }
 }
 
-pub(super) fn rects_overlap(a: &RECT, b: &RECT) -> bool {
+fn rects_overlap(a: &RECT, b: &RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
@@ -542,7 +546,7 @@ fn should_suppress_edge_crossing(tv_ghost_rect: Option<RECT>) -> bool {
     }
 }
 
-pub(super) fn clamp_seam_bounce_point(
+fn clamp_seam_bounce_point(
     side: EdgeSide,
     seam: i32,
     seam_span: (i32, i32),
@@ -556,7 +560,7 @@ pub(super) fn clamp_seam_bounce_point(
     }
 }
 
-pub(super) fn compute_pc_entry_ratio_10k(
+fn compute_pc_entry_ratio_10k(
     side: EdgeSide,
     seam_span: (i32, i32),
     pt: POINT,

@@ -18,6 +18,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, FillRect, SetBkColor, SetTextColor, HBRUSH, HFONT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN,
 };
@@ -25,8 +26,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const KEYMAP_CLASS: &str = "MiKVMKeymapWnd";
 const KEYMAP_FONT_DIP: f32 = 14.0;
-const ID_BTN_PRESET_75: i32 = 301;
-const ID_BTN_PRESET_60: i32 = 302;
+const ID_BTN_PRESET_1: i32 = 301;
+const ID_BTN_PRESET_2: i32 = 302;
 const ID_BTN_RESET: i32 = 303;
 const ID_LBL_MSG: i32 = 304;
 const ID_BTN_SAVE: i32 = 305;
@@ -57,13 +58,18 @@ thread_local! {
     static KEYMAP_STATE: RefCell<Option<KeymapUiState>> = const { RefCell::new(None) };
 }
 
-fn install_recorder_hook(hwnd: HWND) {
+fn install_recorder_hook(hwnd: HWND) -> bool {
     uninstall_recorder_hook();
     REC_HWND.store(hwnd as usize, Ordering::Release);
     unsafe {
         let hmod = GetModuleHandleW(ptr::null());
         let hk = SetWindowsHookExW(WH_KEYBOARD_LL, Some(record_hook_proc), hmod, 0);
+        if hk.is_null() {
+            REC_HWND.store(0, Ordering::Release);
+            return false;
+        }
         REC_HOOK.store(hk as isize, Ordering::Release);
+        true
     }
 }
 
@@ -159,8 +165,11 @@ where
         let cw = sc(cw_dip);
         let ch = sc(ch_dip);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let dpi = (s * 96.0).round().max(96.0) as u32;
         let mut wr = RECT { left: 0, top: 0, right: cw, bottom: ch };
-        AdjustWindowRectEx(&mut wr, style, 0, 0);
+        if AdjustWindowRectExForDpi(&mut wr, style, 0, 0, dpi) == 0 {
+            AdjustWindowRectEx(&mut wr, style, 0, 0);
+        }
         let ww = wr.right - wr.left;
         let wh = wr.bottom - wr.top;
         let wx = wa.left + ((wa.right - wa.left) - ww) / 2;
@@ -217,8 +226,8 @@ where
         let inner = cw_dip - pad * 2.0;
 
         // Top presets row
-        make_ctrl("BUTTON", "预设 1", 0, WS_TABSTOP, pad, 14.0, 92.0, 28.0, ID_BTN_PRESET_75);
-        make_ctrl("BUTTON", "预设 2", 0, WS_TABSTOP, pad + 100.0, 14.0, 92.0, 28.0, ID_BTN_PRESET_60);
+        make_ctrl("BUTTON", "预设 1", 0, WS_TABSTOP, pad, 14.0, 92.0, 28.0, ID_BTN_PRESET_1);
+        make_ctrl("BUTTON", "预设 2", 0, WS_TABSTOP, pad + 100.0, 14.0, 92.0, 28.0, ID_BTN_PRESET_2);
         make_ctrl("BUTTON", "恢复默认", 0, WS_TABSTOP, cw_dip - pad - 86.0, 14.0, 86.0, 28.0, ID_BTN_RESET);
 
         make_ctrl(
@@ -425,9 +434,13 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         }
         WM_COMMAND => {
             let id = (wp & 0xFFFF) as i32;
+            let code = ((wp >> 16) & 0xFFFF) as u32;
+            if code != 0 {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             if (ID_BTN_KEY_BASE..ID_BTN_KEY_BASE + ACTION_COUNT as i32).contains(&id) {
                 let idx = (id - ID_BTN_KEY_BASE) as usize;
-                let (draft, new_rec, status) = KEYMAP_STATE.with(|c| {
+                let (draft, mut new_rec, mut status) = KEYMAP_STATE.with(|c| {
                     let mut b = c.borrow_mut();
                     if let Some(st) = b.as_mut() {
                         if st.recording == Some(idx) {
@@ -446,7 +459,15 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     (None, None, String::new())
                 });
                 if new_rec.is_some() {
-                    install_recorder_hook(hwnd);
+                    if !install_recorder_hook(hwnd) {
+                        new_rec = None;
+                        status = "无法安装键盘录制钩子，请重试".to_string();
+                        KEYMAP_STATE.with(|c| {
+                            if let Some(st) = c.borrow_mut().as_mut() {
+                                st.recording = None;
+                            }
+                        });
+                    }
                 } else {
                     uninstall_recorder_hook();
                 }
@@ -478,7 +499,7 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 return 0;
             }
             match id {
-                ID_BTN_PRESET_75 | ID_BTN_RESET => {
+                ID_BTN_PRESET_1 | ID_BTN_RESET => {
                     uninstall_recorder_hook();
                     let draft = KEYMAP_STATE.with(|c| {
                         let mut b = c.borrow_mut();
@@ -491,11 +512,16 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     });
                     if let Some(d) = draft {
                         refresh_key_buttons(hwnd, &d, None);
-                        set_msg(hwnd, "已切换为「预设 1」（点「保存」生效）");
+                        let msg = if id == ID_BTN_RESET {
+                            "已恢复默认快捷键（点「保存」生效）"
+                        } else {
+                            "已切换为「预设 1」（点「保存」生效）"
+                        };
+                        set_msg(hwnd, msg);
                     }
                     0
                 }
-                ID_BTN_PRESET_60 => {
+                ID_BTN_PRESET_2 => {
                     uninstall_recorder_hook();
                     let draft = KEYMAP_STATE.with(|c| {
                         let mut b = c.borrow_mut();

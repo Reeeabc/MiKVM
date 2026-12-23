@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{HWND, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 #[derive(Default)]
@@ -33,6 +33,7 @@ pub(super) fn spawn_dp_return_watcher(
     adb_path: PathBuf,
     addr: String,
     host_hwnd: usize,
+    session_gen: u32,
     stop: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
@@ -40,26 +41,34 @@ pub(super) fn spawn_dp_return_watcher(
         let mut detector = ReturnDetector::default();
         let probe = format!("{FOCUS_PROBE}; echo __MK_END__\n");
 
-        let mut shell_child = Command::new(&adb_path)
-            .args(["-s", &addr, "shell"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .ok();
+        let spawn_shell = || {
+            let mut ch = Command::new(&adb_path)
+                .args(["-s", &addr, "shell"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .ok()?;
+            let sin = ch.stdin.take()?;
+            let rdr = BufReader::new(ch.stdout.take()?);
+            Some((ch, sin, rdr))
+        };
 
-        let mut stdin_opt = shell_child.as_mut().and_then(|c| c.stdin.take());
-        let mut reader_opt = shell_child
-            .as_mut()
-            .and_then(|c| c.stdout.take())
-            .map(BufReader::new);
+        let mut shell_slot = spawn_shell();
+        let mut fallback_ticks: u32 = 0;
 
         while !stop.load(Ordering::Relaxed) && current_mode().is_session_active() {
+            // Periodically re-establish the persistent shell if it dropped earlier
+            if shell_slot.is_none() && fallback_ticks >= 3 {
+                fallback_ticks = 0;
+                shell_slot = spawn_shell();
+            }
+
             let mut out = String::new();
             let mut used_persistent = false;
 
-            if let (Some(ref mut sin), Some(ref mut rdr)) = (&mut stdin_opt, &mut reader_opt) {
+            if let Some((_, ref mut sin, ref mut rdr)) = shell_slot {
                 if sin.write_all(probe.as_bytes()).is_ok() && sin.flush().is_ok() {
                     let mut line = String::new();
                     loop {
@@ -81,15 +90,17 @@ pub(super) fn spawn_dp_return_watcher(
             }
 
             let focus = if used_persistent {
+                fallback_ticks = 0;
                 parse_focus(&out)
             } else {
                 // Clean up dead pipe and fall back once to single adb call
-                stdin_opt = None;
-                reader_opt = None;
-                if let Some(mut ch) = shell_child.take() {
+                if let Some((mut ch, sin, rdr)) = shell_slot.take() {
+                    drop(sin);
+                    drop(rdr);
                     let _ = ch.kill();
                     let _ = ch.wait();
                 }
+                fallback_ticks = fallback_ticks.saturating_add(1);
                 dev.query_focus()
             };
 
@@ -98,7 +109,7 @@ pub(super) fn spawn_dp_return_watcher(
             }
             if detector.returned(focus) {
                 unsafe {
-                    PostMessageW(host_hwnd as HWND, WM_DP_RETURNED, 0, 0);
+                    PostMessageW(host_hwnd as HWND, WM_DP_RETURNED, session_gen as WPARAM, 0);
                 }
                 break;
             }
@@ -113,9 +124,9 @@ pub(super) fn spawn_dp_return_watcher(
             }
         }
 
-        drop(stdin_opt);
-        drop(reader_opt);
-        if let Some(mut ch) = shell_child {
+        if let Some((mut ch, sin, rdr)) = shell_slot {
+            drop(sin);
+            drop(rdr);
             let _ = ch.kill();
             let _ = ch.wait();
         }

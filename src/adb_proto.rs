@@ -86,9 +86,6 @@ fn read_length_prefixed<R: Read>(stream: &mut R) -> Result<String, AdbProtoErr> 
     let mut len_buf = [0u8; 4];
     read_exact_or_err(stream, &mut len_buf)?;
     let len = parse_hex4(&len_buf)?;
-    if len > MAX_FRAME_BYTES {
-        return Err(AdbProtoErr::Io("frame too large".to_string()));
-    }
     let mut data = vec![0u8; len];
     if len > 0 {
         read_exact_or_err(stream, &mut data)?;

@@ -2,8 +2,10 @@
 //! Never makes background network requests; only runs when the user explicitly clicks
 //! "检查更新" in the Settings dialog.
 
-use crate::config::{exe_dir, is_dir_writable, to_wide};
+use crate::config::{exe_dir, from_wide, is_dir_writable, to_wide};
+use crate::sys_dll::SystemDll;
 use std::ffi::c_void;
+use std::fmt::Write as _;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,7 +14,7 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::BOOL;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_WEB_HOST: &str = "github.com";
@@ -23,7 +25,6 @@ const GITHUB_API_LATEST_PATH: &str = "/repos/Reeeabc/MiKVM/releases/latest";
 const FALLBACK_RELEASE_URL: &str = "https://github.com/Reeeabc/MiKVM/releases/latest";
 const LITE_ASSET_NAME: &str = "MiKVM-windows-x64-lite.zip";
 const SUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
 const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
@@ -91,18 +92,15 @@ static WINHTTP: OnceLock<Option<WinHttpApi>> = OnceLock::new();
 fn load_winhttp() -> Option<&'static WinHttpApi> {
     WINHTTP
         .get_or_init(|| unsafe {
-            let hmod = LoadLibraryW(to_wide("winhttp.dll").as_ptr());
-            if hmod.is_null() {
-                return None;
-            }
+            let dll = SystemDll::load("winhttp.dll")?;
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {
                     std::mem::transmute::<*const c_void, $ty>(
-                        GetProcAddress(hmod, concat!($name, "\0").as_ptr())? as *const c_void,
+                        dll.symbol(concat!($name, "\0").as_bytes())?,
                     )
                 };
             }
-            Some(WinHttpApi {
+            let api = WinHttpApi {
                 open: sym!("WinHttpOpen", FnWinHttpOpen),
                 set_timeouts: sym!("WinHttpSetTimeouts", FnWinHttpSetTimeouts),
                 set_option: sym!("WinHttpSetOption", FnWinHttpSetOption),
@@ -117,7 +115,9 @@ fn load_winhttp() -> Option<&'static WinHttpApi> {
                 ),
                 read_data: sym!("WinHttpReadData", FnWinHttpReadData),
                 close_handle: sym!("WinHttpCloseHandle", FnWinHttpCloseHandle),
-            })
+            };
+            dll.leak();
+            Some(api)
         })
         .as_ref()
 }
@@ -150,25 +150,47 @@ pub enum UpdateCheckResult {
     Error(String),
 }
 
-pub fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
+fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
     let clean = tag.trim().trim_start_matches(['v', 'V']);
     let core = clean.split(['-', '+']).next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-    let patch = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = match parts.next() {
+        Some(s) => s.parse::<u32>().ok()?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(s) => s.parse::<u32>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
     Some((major, minor, patch))
 }
 
-pub fn is_newer_version(current: &str, latest: &str) -> bool {
+fn is_prerelease(tag: &str) -> bool {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let without_build = clean.split('+').next().unwrap_or(clean);
+    without_build.contains('-')
+}
+
+fn is_newer_version(current: &str, latest: &str) -> bool {
     match (parse_semver(current), parse_semver(latest)) {
-        (Some(c), Some(l)) => l > c,
+        (Some(c), Some(l)) => {
+            if l != c {
+                l > c
+            } else {
+                // Stable release is newer than a prerelease of the same major.minor.patch
+                is_prerelease(current) && !is_prerelease(latest)
+            }
+        }
         _ => false,
     }
 }
 
 /// Minimal zero-dependency JSON string field extractor (sufficient for GitHub Release API).
-pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
     let pattern = format!("\"{}\"", key);
     let mut search_from = 0usize;
     while let Some(rel) = json[search_from..].find(&pattern) {
@@ -217,7 +239,7 @@ pub fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
-pub fn extract_tag_from_redirect_url(location: &str) -> Option<(String, String)> {
+fn extract_tag_from_redirect_url(location: &str) -> Option<(String, String)> {
     let trimmed = location.trim();
     let idx = trimmed.find("/releases/tag/")?;
     let after = &trimmed[idx + "/releases/tag/".len()..];
@@ -345,7 +367,7 @@ fn fetch_latest_via_web_redirect() -> Result<(String, String), String> {
             return Err("未获取到重定向地址".to_string());
         }
         let len_u16 = (loc_bytes as usize / 2).min(loc_buf.len());
-        let location = String::from_utf16_lossy(&loc_buf[..len_u16]);
+        let location = from_wide(&loc_buf[..len_u16]);
         extract_tag_from_redirect_url(&location)
             .ok_or_else(|| "未能从发布页地址解析版本号".to_string())
     }
@@ -439,7 +461,7 @@ fn html_to_plain_lines(html: &str) -> String {
 
 /// Extracts concise plain-text release notes for `target_tag` from GitHub's `releases.atom` feed
 /// (served from `github.com` frontend, unaffected by `api.github.com` anonymous rate limits).
-pub fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Option<String> {
+fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Option<String> {
     let needle_tag = format!("/releases/tag/{}", target_tag);
     let mut matched_entry: Option<&str> = None;
     let mut first_entry: Option<&str> = None;
@@ -473,7 +495,7 @@ pub fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Option<Strin
     format_notes_summary(&plain)
 }
 
-pub fn clean_markdown_notes(md: &str) -> Option<String> {
+fn clean_markdown_notes(md: &str) -> Option<String> {
     format_notes_summary(md)
 }
 
@@ -532,16 +554,21 @@ fn fetch_https_bytes(
             &mut status as *mut u32 as *mut c_void,
             &mut status_len,
             ptr::null_mut(),
-        ) != 0
-            && status != 200
+        ) == 0
         {
+            return Err("无法读取 GitHub HTTP 状态码".to_string());
+        }
+        if status != 200 {
             return Err(format!("GitHub 返回 HTTP {}", status));
         }
 
         let mut body = Vec::new();
         loop {
             let mut avail: u32 = 0;
-            if (api.query_data_available)(req.raw, &mut avail) == 0 || avail == 0 {
+            if (api.query_data_available)(req.raw, &mut avail) == 0 {
+                return Err("下载中断，无法查询剩余数据".to_string());
+            }
+            if avail == 0 {
                 break;
             }
             let remaining = max_bytes.saturating_sub(body.len());
@@ -557,8 +584,10 @@ fn fetch_https_bytes(
                 to_read as u32,
                 &mut read,
             ) == 0
-                || read == 0
             {
+                return Err("下载中断，读取响应数据失败".to_string());
+            }
+            if read == 0 {
                 break;
             }
             body.extend_from_slice(&chunk[..read as usize]);
@@ -635,7 +664,7 @@ pub fn check_latest_release() -> UpdateCheckResult {
 }
 
 /// Pure Rust FIPS 180-4 SHA-256 (zero external crates / DLLs) used to verify downloaded release zips.
-pub fn sha256_hex(data: &[u8]) -> String {
+fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -650,16 +679,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.chunks_exact(64) {
+    let compress_block = |h: &mut [u32; 8], chunk: &[u8; 64]| {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -674,7 +694,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -704,16 +724,34 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[5] = h[5].wrapping_add(f);
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
+    };
+
+    let full_blocks = data.len() / 64;
+    for i in 0..full_blocks {
+        let block: &[u8; 64] = data[i * 64..(i + 1) * 64].try_into().unwrap();
+        compress_block(&mut h, block);
     }
+
+    let rem = &data[full_blocks * 64..];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 64];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    if rem.len() >= 56 {
+        compress_block(&mut h, &tail);
+        tail = [0u8; 64];
+    }
+    tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    compress_block(&mut h, &tail);
 
     let mut out = String::with_capacity(64);
     for word in h {
-        out.push_str(&format!("{:08x}", word));
+        let _ = write!(&mut out, "{:08x}", word);
     }
     out
 }
 
-pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
     for raw in sums_text.lines() {
         let line = raw.trim().trim_start_matches('\u{FEFF}');
         if line.is_empty() || line.starts_with('#') {
@@ -732,7 +770,7 @@ pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<Strin
     None
 }
 
-pub fn is_safe_release_tag(tag: &str) -> bool {
+fn is_safe_release_tag(tag: &str) -> bool {
     !tag.is_empty()
         && tag.len() <= 32
         && parse_semver(tag).is_some()
@@ -747,11 +785,11 @@ pub fn can_self_update() -> bool {
 
 #[derive(Debug, Clone)]
 pub struct PreparedUpdate {
-    pub tag: String,
-    pub temp_root: PathBuf,
-    pub staging_dir: PathBuf,
-    pub install_dir: PathBuf,
-    pub target_exe: PathBuf,
+    tag: String,
+    temp_root: PathBuf,
+    staging_dir: PathBuf,
+    install_dir: PathBuf,
+    target_exe: PathBuf,
 }
 
 impl PreparedUpdate {
@@ -760,10 +798,21 @@ impl PreparedUpdate {
     }
 }
 
+fn system32_exe(rel_path: &str, fallback: &str) -> PathBuf {
+    if let Ok(root) = std::env::var("SystemRoot") {
+        let p = PathBuf::from(root).join("System32").join(rel_path);
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(fallback)
+}
+
 fn extract_zip_to_dir(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
     let _ = fs::create_dir_all(dst_dir);
-    // Fast path: Windows 10/11 built-in bsdtar (`tar.exe`)
-    if let Ok(st) = Command::new("tar.exe")
+    // Fast path: Windows 10/11 built-in bsdtar resolved strictly from System32
+    let tar_exe = system32_exe("tar.exe", "tar.exe");
+    if let Ok(st) = Command::new(&tar_exe)
         .arg("-xf")
         .arg(zip_path)
         .arg("-C")
@@ -778,8 +827,9 @@ fn extract_zip_to_dir(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    // Fallback: built-in PowerShell Expand-Archive (paths passed via env vars to avoid escaping issues)
-    let st = Command::new("powershell.exe")
+    // Fallback: built-in PowerShell Expand-Archive resolved strictly from System32
+    let ps_exe = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe");
+    let st = Command::new(&ps_exe)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -909,6 +959,7 @@ pub fn spawn_updater_helper(prep: &PreparedUpdate) -> Result<(), String> {
     } catch {}\r\n\
     Start-Sleep -Milliseconds 250\r\n\
     $targetName = [System.IO.Path]::GetFileName($TargetExe)\r\n\
+    $copied = $false\r\n\
     for ($i = 0; $i -lt 24; $i++) {\r\n\
         try {\r\n\
             Get-ChildItem -LiteralPath $StagingDir -Force | ForEach-Object {\r\n\
@@ -921,17 +972,20 @@ pub fn spawn_updater_helper(prep: &PreparedUpdate) -> Result<(), String> {
                     if (-not (Test-Path -LiteralPath $dest)) {\r\n\
                         New-Item -ItemType Directory -Path $dest -Force | Out-Null\r\n\
                     }\r\n\
-                    Copy-Item -Path (Join-Path $_.FullName '*') -Destination $dest -Recurse -Force\r\n\
+                    Get-ChildItem -LiteralPath $_.FullName -Force | ForEach-Object {\r\n\
+                        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $_.Name) -Recurse -Force\r\n\
+                    }\r\n\
                 } else {\r\n\
                     Copy-Item -LiteralPath $_.FullName -Destination $dest -Force\r\n\
                 }\r\n\
             }\r\n\
+            $copied = $true\r\n\
             break\r\n\
         } catch {\r\n\
             Start-Sleep -Milliseconds 250\r\n\
         }\r\n\
     }\r\n\
-    if (Test-Path -LiteralPath $TargetExe) {\r\n\
+    if ($copied -and (Test-Path -LiteralPath $TargetExe)) {\r\n\
         Start-Process -FilePath $TargetExe -WorkingDirectory $InstallDir\r\n\
     }\r\n\
     Start-Sleep -Seconds 2\r\n\
@@ -943,7 +997,8 @@ pub fn spawn_updater_helper(prep: &PreparedUpdate) -> Result<(), String> {
     fs::write(&script_path, SCRIPT_BODY.as_bytes())
         .map_err(|e| format!("生成更新脚本失败：{}", e))?;
 
-    Command::new("powershell.exe")
+    let ps_exe = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe");
+    Command::new(&ps_exe)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -984,10 +1039,14 @@ mod tests {
         assert_eq!(parse_semver("v2.2.1"), Some((2, 2, 1)));
         assert_eq!(parse_semver("2.3.0-beta.1"), Some((2, 3, 0)));
         assert_eq!(parse_semver("invalid"), None);
+        assert_eq!(parse_semver("1.abc"), None);
+        assert_eq!(parse_semver("1.2.3.4"), None);
 
         assert!(is_newer_version("2.2.1", "v2.2.2"));
         assert!(is_newer_version("2.2.1", "v2.3.0"));
         assert!(is_newer_version("2.2.1", "v3.0.0"));
+        assert!(is_newer_version("2.3.0-beta.1", "v2.3.0"));
+        assert!(!is_newer_version("2.3.0", "v2.3.0-beta.1"));
         assert!(!is_newer_version("2.2.1", "v2.2.1"));
         assert!(!is_newer_version("2.2.1", "v2.2.0"));
     }

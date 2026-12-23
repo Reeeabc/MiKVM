@@ -14,7 +14,7 @@ use crate::update::{
 };
 use std::cell::RefCell;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -22,6 +22,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
+use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -60,6 +61,14 @@ const WM_APPLY_UPDATE_DONE: u32 = WM_APP + 53;
 
 static SCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static SCAN_GEN: AtomicU64 = AtomicU64::new(0);
+static UPDATE_GEN: AtomicU64 = AtomicU64::new(0);
+static TEST_GEN: AtomicU64 = AtomicU64::new(0);
+
+static SCAN_RESULT: Mutex<Option<(u64, Vec<DiscoveredDevice>)>> = Mutex::new(None);
+static UPDATE_RESULT: Mutex<Option<(u64, UpdateCheckResult)>> = Mutex::new(None);
+static APPLY_UPDATE_RESULT: Mutex<Option<(u64, Result<PreparedUpdate, String>, String)>> =
+    Mutex::new(None);
 
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
@@ -81,7 +90,7 @@ struct SettingsState {
     controls: Vec<DpiControl>,
     cfg: Arc<Mutex<AppConfig>>,
     dev: Arc<DeviceController>,
-    on_saved: Option<Box<dyn Fn()>>,
+    on_saved: Option<Arc<dyn Fn()>>,
     on_exit_for_update: Option<Box<dyn Fn()>>,
 }
 
@@ -142,8 +151,11 @@ where
         let cw = sc(cw_dip);
         let ch = sc(ch_dip);
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let dpi = (s * 96.0).round().max(96.0) as u32;
         let mut wr = RECT { left: 0, top: 0, right: cw, bottom: ch };
-        AdjustWindowRectEx(&mut wr, style, 0, 0);
+        if AdjustWindowRectExForDpi(&mut wr, style, 0, 0, dpi) == 0 {
+            AdjustWindowRectEx(&mut wr, style, 0, 0);
+        }
         let ww = wr.right - wr.left;
         let wh = wr.bottom - wr.top;
         let wx = wa.left + ((wa.right - wa.left) - ww) / 2;
@@ -308,7 +320,7 @@ where
                 controls,
                 cfg,
                 dev,
-                on_saved: Some(Box::new(on_saved)),
+                on_saved: Some(Arc::new(on_saved)),
                 on_exit_for_update: Some(Box::new(on_exit_for_update)),
             });
         });
@@ -404,6 +416,11 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
         }
         WM_COMMAND => {
             let id = (wp & 0xFFFF) as i32;
+            let code = ((wp >> 16) & 0xFFFF) as u32;
+            // Only handle click notifications (BN_CLICKED == STN_CLICKED == 0)
+            if code != 0 {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             match id {
                 ID_LBL_CHK_TAKEOVER
                 | ID_LBL_CHK_AUTOSTART
@@ -411,7 +428,15 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                 | ID_LBL_CHK_CLIP
                 | ID_LBL_CHK_AUTO_INT
                 | ID_LBL_CHK_DEBUG_LOG => {
-                    let chk_id = id - 10;
+                    let chk_id = match id {
+                        ID_LBL_CHK_TAKEOVER => ID_CHK_TAKEOVER,
+                        ID_LBL_CHK_AUTOSTART => ID_CHK_AUTOSTART,
+                        ID_LBL_CHK_EDGE => ID_CHK_EDGE,
+                        ID_LBL_CHK_CLIP => ID_CHK_CLIP,
+                        ID_LBL_CHK_AUTO_INT => ID_CHK_AUTO_INT,
+                        ID_LBL_CHK_DEBUG_LOG => ID_CHK_DEBUG_LOG,
+                        _ => unreachable!(),
+                    };
                     let chk = GetDlgItem(hwnd, chk_id);
                     if !chk.is_null() {
                         let cur = SendMessageW(chk, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
@@ -437,15 +462,23 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     SetWindowTextW(lbl, to_wide("正在扫描局域网 5555 无线 ADB 设备...").as_ptr());
                     let dev = SETTINGS_STATE.with(|c| c.borrow().as_ref().map(|s| Arc::clone(&s.dev)));
                     if let Some(dev) = dev {
+                        let gen = SCAN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                         let hwnd_raw = hwnd as usize;
                         std::thread::spawn(move || {
                             let found = scan_lan_adb_devices(&dev, &hint);
-                            let boxed = Box::into_raw(Box::new(found)) as LPARAM;
-                            let posted = PostMessageW(hwnd_raw as HWND, WM_SCAN_DONE, 0, boxed);
+                            if let Ok(mut slot) = SCAN_RESULT.lock() {
+                                *slot = Some((gen, found));
+                            }
+                            let posted = PostMessageW(hwnd_raw as HWND, WM_SCAN_DONE, gen as WPARAM, 0);
                             if posted == 0 {
-                                // Window closed before scan completed: free cleanly & clear guard
-                                let _ = Box::from_raw(boxed as *mut Vec<DiscoveredDevice>);
-                                SCAN_IN_PROGRESS.store(false, Ordering::Release);
+                                if let Ok(mut slot) = SCAN_RESULT.lock() {
+                                    if slot.as_ref().is_some_and(|(g, _)| *g == gen) {
+                                        *slot = None;
+                                    }
+                                }
+                                if SCAN_GEN.load(Ordering::Acquire) == gen {
+                                    SCAN_IN_PROGRESS.store(false, Ordering::Release);
+                                }
                             }
                         });
                     } else {
@@ -463,17 +496,27 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     SetWindowTextW(lbl, to_wide(&format!("正在测试连接 {}...", addr)).as_ptr());
                     let dev = SETTINGS_STATE.with(|c| c.borrow().as_ref().map(|s| Arc::clone(&s.dev)));
                     if let Some(dev) = dev {
+                        let gen = TEST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                         let hwnd_raw = hwnd as usize;
                         std::thread::spawn(move || {
                             let ok = dev.test_connect(&addr);
-                            PostMessageW(hwnd_raw as HWND, WM_TEST_DONE, if ok { 1 } else { 0 }, 0);
+                            PostMessageW(
+                                hwnd_raw as HWND,
+                                WM_TEST_DONE,
+                                if ok { 1 } else { 0 },
+                                gen as LPARAM,
+                            );
                         });
                     }
                     0
                 }
                 ID_BTN_KEYMAP => {
-                    let cfg_opt = SETTINGS_STATE.with(|c| c.borrow().as_ref().map(|s| Arc::clone(&s.cfg)));
-                    if let Some(cfg_arc) = cfg_opt {
+                    let state_opt = SETTINGS_STATE.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .map(|s| (Arc::clone(&s.cfg), s.on_saved.as_ref().map(Arc::clone)))
+                    });
+                    if let Some((cfg_arc, on_saved_cb)) = state_opt {
                         let hwnd_raw = hwnd as usize;
                         let cfg_for_cb = Arc::clone(&cfg_arc);
                         show_keymap_window(cfg_arc, move || {
@@ -489,14 +532,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                                     }
                                 }
                             }
-                            let cb_ptr: *const dyn Fn() = SETTINGS_STATE.with(|c| {
-                                c.borrow()
-                                    .as_ref()
-                                    .and_then(|s| s.on_saved.as_deref().map(|f| f as *const _))
-                                    .unwrap_or(ptr::null::<fn()>() as *const _)
-                            });
-                            if !cb_ptr.is_null() {
-                                unsafe { (*cb_ptr)(); }
+                            if let Some(ref f) = on_saved_cb {
+                                f();
                             }
                         });
                     }
@@ -536,14 +573,23 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     if !lbl.is_null() {
                         SetWindowTextW(lbl, to_wide("正在检查 GitHub 最新版本...").as_ptr());
                     }
+                    let gen = UPDATE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                     let hwnd_raw = hwnd as usize;
                     std::thread::spawn(move || {
                         let res = check_latest_release();
-                        let boxed = Box::into_raw(Box::new(res)) as LPARAM;
-                        let posted = PostMessageW(hwnd_raw as HWND, WM_UPDATE_DONE, 0, boxed);
+                        if let Ok(mut slot) = UPDATE_RESULT.lock() {
+                            *slot = Some((gen, res));
+                        }
+                        let posted = PostMessageW(hwnd_raw as HWND, WM_UPDATE_DONE, gen as WPARAM, 0);
                         if posted == 0 {
-                            let _ = Box::from_raw(boxed as *mut UpdateCheckResult);
-                            UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+                            if let Ok(mut slot) = UPDATE_RESULT.lock() {
+                                if slot.as_ref().is_some_and(|(g, _)| *g == gen) {
+                                    *slot = None;
+                                }
+                            }
+                            if UPDATE_GEN.load(Ordering::Acquire) == gen {
+                                UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+                            }
                         }
                     });
                     0
@@ -562,7 +608,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     let auto_start = SendMessageW(GetDlgItem(hwnd, ID_CHK_AUTOSTART), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     let debug_log = SendMessageW(GetDlgItem(hwnd, ID_CHK_DEBUG_LOG), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
 
-                    let cb: Option<Box<dyn Fn()>> = SETTINGS_STATE.with(|c| {
+                    let cb: Option<Arc<dyn Fn()>> = SETTINGS_STATE.with(|c| {
                         let mut b = c.borrow_mut();
                         if let Some(st) = b.as_mut() {
                             if let Ok(mut cfg) = st.cfg.lock() {
@@ -607,6 +653,9 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             }
         }
         WM_TEST_DONE => {
+            if (lp as u64) != TEST_GEN.load(Ordering::Acquire) {
+                return 0;
+            }
             let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
             let txt = if wp != 0 {
                 "连接成功！设备已就绪"
@@ -617,14 +666,26 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             0
         }
         WM_SCAN_DONE => {
-            SCAN_IN_PROGRESS.store(false, Ordering::Release);
+            let gen = wp as u64;
+            let found = SCAN_RESULT
+                .lock()
+                .ok()
+                .and_then(|mut slot| {
+                    if slot.as_ref().is_some_and(|(g, _)| *g == gen) {
+                        slot.take().map(|(_, v)| v)
+                    } else {
+                        None
+                    }
+                });
+            if SCAN_GEN.load(Ordering::Acquire) == gen {
+                SCAN_IN_PROGRESS.store(false, Ordering::Release);
+            }
             let btn = GetDlgItem(hwnd, ID_BTN_SCAN);
             if !btn.is_null() {
                 EnableWindow(btn, 1);
             }
             let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
-            if lp != 0 {
-                let found = Box::from_raw(lp as *mut Vec<DiscoveredDevice>);
+            if let Some(found) = found {
                 if let Some(best) = found.first() {
                     let edit = GetDlgItem(hwnd, ID_EDIT_ADDR);
                     if !edit.is_null() {
@@ -651,14 +712,26 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             0
         }
         WM_UPDATE_DONE => {
-            UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+            let gen = wp as u64;
+            let res_opt = UPDATE_RESULT
+                .lock()
+                .ok()
+                .and_then(|mut slot| {
+                    if slot.as_ref().is_some_and(|(g, _)| *g == gen) {
+                        slot.take().map(|(_, v)| v)
+                    } else {
+                        None
+                    }
+                });
+            if UPDATE_GEN.load(Ordering::Acquire) == gen {
+                UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+            }
             let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
             if !btn.is_null() {
                 EnableWindow(btn, 1);
             }
             let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
-            if lp != 0 {
-                let res = *Box::from_raw(lp as *mut UpdateCheckResult);
+            if let Some(res) = res_opt {
                 match res {
                     UpdateCheckResult::UpToDate { latest } => {
                         let msg = format!("已是最新版本（当前 v{}，远端 {}）", CURRENT_VERSION, latest);
@@ -695,26 +768,34 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                                         let dl_msg = format!("正在下载 {} 并校验 SHA256...", latest);
                                         SetWindowTextW(lbl, to_wide(&dl_msg).as_ptr());
                                     }
+                                    let dl_gen = UPDATE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                                     let hwnd_raw = hwnd as usize;
                                     let tag_dl = latest.clone();
                                     let url_fb = url.clone();
                                     std::thread::spawn(move || {
                                         let prep = prepare_self_update(&tag_dl);
-                                        let boxed = Box::into_raw(Box::new((prep, url_fb))) as LPARAM;
+                                        if let Ok(mut slot) = APPLY_UPDATE_RESULT.lock() {
+                                            if let Some((_, Ok(old_p), _)) = slot.replace((dl_gen, prep, url_fb)) {
+                                                old_p.cleanup();
+                                            }
+                                        }
                                         let posted = PostMessageW(
                                             hwnd_raw as HWND,
                                             WM_APPLY_UPDATE_DONE,
+                                            dl_gen as WPARAM,
                                             0,
-                                            boxed,
                                         );
                                         if posted == 0 {
-                                            let (res, _) = *Box::from_raw(
-                                                boxed as *mut (Result<PreparedUpdate, String>, String),
-                                            );
-                                            if let Ok(p) = res {
-                                                p.cleanup();
+                                            if let Ok(mut slot) = APPLY_UPDATE_RESULT.lock() {
+                                                if slot.as_ref().is_some_and(|(g, _, _)| *g == dl_gen) {
+                                                    if let Some((_, Ok(p), _)) = slot.take() {
+                                                        p.cleanup();
+                                                    }
+                                                }
                                             }
-                                            UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+                                            if UPDATE_GEN.load(Ordering::Acquire) == dl_gen {
+                                                UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+                                            }
                                         }
                                     });
                                 }
@@ -748,15 +829,26 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             0
         }
         WM_APPLY_UPDATE_DONE => {
-            UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+            let gen = wp as u64;
+            let payload = APPLY_UPDATE_RESULT
+                .lock()
+                .ok()
+                .and_then(|mut slot| {
+                    if slot.as_ref().is_some_and(|(g, _, _)| *g == gen) {
+                        slot.take().map(|(_, res, url)| (res, url))
+                    } else {
+                        None
+                    }
+                });
+            if UPDATE_GEN.load(Ordering::Acquire) == gen {
+                UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+            }
             let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
             if !btn.is_null() {
                 EnableWindow(btn, 1);
             }
             let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
-            if lp != 0 {
-                let (res, fallback_url) =
-                    *Box::from_raw(lp as *mut (Result<PreparedUpdate, String>, String));
+            if let Some((res, fallback_url)) = payload {
                 match res {
                     Ok(prep) => {
                         if !lbl.is_null() {
@@ -828,6 +920,32 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             0
         }
         WM_DESTROY => {
+            // Reclaim any posted-but-undispatched background results so closing Settings mid-flight
+            // never leaks downloaded update staging dirs or leaves *_IN_PROGRESS stuck true forever.
+            if let Ok(mut slot) = SCAN_RESULT.lock() {
+                if let Some((gen, _)) = slot.take() {
+                    if SCAN_GEN.load(Ordering::Acquire) == gen {
+                        SCAN_IN_PROGRESS.store(false, Ordering::Release);
+                    }
+                }
+            }
+            if let Ok(mut slot) = UPDATE_RESULT.lock() {
+                if let Some((gen, _)) = slot.take() {
+                    if UPDATE_GEN.load(Ordering::Acquire) == gen {
+                        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+                    }
+                }
+            }
+            if let Ok(mut slot) = APPLY_UPDATE_RESULT.lock() {
+                if let Some((gen, res, _)) = slot.take() {
+                    if let Ok(p) = res {
+                        p.cleanup();
+                    }
+                    if UPDATE_GEN.load(Ordering::Acquire) == gen {
+                        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+                    }
+                }
+            }
             SETTINGS_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().take() {
                     if !st.font.is_null() {
