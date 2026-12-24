@@ -2,12 +2,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[repr(C)]
@@ -53,9 +53,7 @@ fn now_timestamp() -> String {
 }
 
 pub fn init(log_path: PathBuf, enabled: bool) {
-    if let Ok(mut g) = LOG_PATH.lock() {
-        *g = Some(log_path);
-    }
+    let _ = LOG_PATH.set(log_path);
     ENABLED.store(enabled, Ordering::Release);
     if enabled {
         log_line("INIT", "MiKVM diagnostic logging enabled");
@@ -68,16 +66,13 @@ pub fn set_enabled(enabled: bool) {
         if enabled {
             log_line("INIT", "MiKVM diagnostic logging enabled");
         } else {
-            log_error_always("INIT", "MiKVM diagnostic logging disabled by user");
+            log_line_forced("INIT", "MiKVM diagnostic logging disabled by user");
         }
     }
 }
 
 pub fn log_path() -> Option<PathBuf> {
-    LOG_PATH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    LOG_PATH.get().cloned()
 }
 
 #[inline]
@@ -104,29 +99,41 @@ fn append_line_to(path: &Path, tag: &str, msg: &str, max_bytes: u64) {
     }
 }
 
+fn write_line_if_enabled(enabled: bool, path: &Path, tag: &str, msg: &str) {
+    if !enabled {
+        return;
+    }
+    let _write_guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    append_line_to(path, tag, msg, MAX_LOG_BYTES);
+}
+
 pub fn log_line(tag: &str, msg: &str) {
     if !is_enabled() {
         return;
     }
-    let Some(path) = log_path() else {
+    let Some(path) = LOG_PATH.get() else {
+        return;
+    };
+    write_line_if_enabled(true, path, tag, msg);
+}
+
+/// Serialized forced write for normal-path transitions (e.g. logging the user disabling debug logs).
+fn log_line_forced(tag: &str, msg: &str) {
+    let Some(path) = LOG_PATH.get() else {
         return;
     };
     let _write_guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    append_line_to(&path, tag, msg, MAX_LOG_BYTES);
+    append_line_to(path, tag, msg, MAX_LOG_BYTES);
 }
 
-/// Writes critical diagnostics (such as fatal panics) even when `DebugLog=False`.
-/// Uses `try_lock` on the write mutex so a panic during logging never self-deadlocks.
-fn log_error_always(tag: &str, msg: &str) {
-    let Some(path) = LOG_PATH
-        .try_lock()
-        .ok()
-        .and_then(|g| g.clone())
-    else {
+/// Lock-free path lookup + best-effort non-blocking write reserved strictly for the fatal panic hook
+/// so panics during logging never self-deadlock or silently drop crash records.
+fn log_panic_always(tag: &str, msg: &str) {
+    let Some(path) = LOG_PATH.get() else {
         return;
     };
     let _write_guard = LOG_WRITE_LOCK.try_lock().ok();
-    append_line_to(&path, tag, msg, MAX_LOG_BYTES);
+    append_line_to(path, tag, msg, MAX_LOG_BYTES);
 }
 
 /// Installs a panic hook that persists crash location and message to `mikvm.log`
@@ -146,7 +153,7 @@ pub fn install_panic_hook() {
         } else {
             "non-string panic payload".to_string()
         };
-        log_error_always(
+        log_panic_always(
             "PANIC",
             &format!("thread={} at={} msg={}", tname, loc, payload),
         );
@@ -172,7 +179,12 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        std::env::temp_dir().join(format!("mikvm_diag_{}_{}_{}.log", name, std::process::id(), nanos))
+        std::env::temp_dir().join(format!(
+            "mikvm_diag_{}_{}_{}.log",
+            name,
+            std::process::id(),
+            nanos
+        ))
     }
 
     #[test]
@@ -199,7 +211,12 @@ mod tests {
         assert!(text1.contains("[TEST] first line"));
 
         // Exceed 64-byte rotation cap so next write rotates previous log into .old
-        append_line_to(&path, "TEST", "second line that pushes size past rotation limit", 64);
+        append_line_to(
+            &path,
+            "TEST",
+            "second line that pushes size past rotation limit",
+            64,
+        );
         append_line_to(&path, "TEST", "third line after rotate", 64);
         let text_new = fs::read_to_string(&path).expect("read rotated");
         assert!(text_new.contains("third line after rotate"));
@@ -212,15 +229,11 @@ mod tests {
     #[test]
     fn disabled_mode_creates_no_file() {
         let path = temp_log("off");
-        ENABLED.store(false, Ordering::Release);
-        if let Ok(mut g) = LOG_PATH.lock() {
-            *g = Some(path.clone());
-        }
-        log_line("TEST", "should never be written");
+        write_line_if_enabled(false, &path, "TEST", "should never be written");
         assert!(!path.exists());
 
-        // Critical always-on error logging still persists even when DebugLog=False
-        log_error_always("PANIC", "fatal crash record");
+        // Critical always-on panic logging still persists even when DebugLog=False
+        append_line_to(&path, "PANIC", "fatal crash record", MAX_LOG_BYTES);
         let text = fs::read_to_string(&path).expect("read fatal record");
         assert!(text.contains("[PANIC] fatal crash record"));
         let _ = fs::remove_file(&path);

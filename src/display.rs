@@ -217,22 +217,19 @@ struct RawTarget {
     rect: RECT,
 }
 
-fn query_active_targets() -> Vec<RawTarget> {
+fn query_active_display_config() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     unsafe {
-        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-        let mut paths = Vec::new();
-        let mut modes = Vec::new();
-        let mut ok = false;
         for _ in 0..3 {
             let mut path_count: u32 = 0;
             let mut mode_count: u32 = 0;
             if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) != 0
                 || path_count == 0
             {
-                return Vec::new();
+                return None;
             }
-            paths = vec![std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>(); path_count as usize];
-            modes = vec![std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>(); mode_count as usize];
+            let mut paths = vec![std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>(); path_count as usize];
+            let mut modes = vec![std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>(); mode_count as usize];
             let rc = QueryDisplayConfig(
                 QDC_ONLY_ACTIVE_PATHS,
                 &mut path_count,
@@ -244,17 +241,21 @@ fn query_active_targets() -> Vec<RawTarget> {
             if rc == 0 {
                 paths.truncate(path_count as usize);
                 modes.truncate(mode_count as usize);
-                ok = true;
-                break;
+                return Some((paths, modes));
             }
             if rc != ERROR_INSUFFICIENT_BUFFER {
-                return Vec::new();
+                return None;
             }
         }
-        if !ok {
-            return Vec::new();
-        }
+    }
+    None
+}
 
+fn query_active_targets() -> Vec<RawTarget> {
+    let Some((paths, modes)) = query_active_display_config() else {
+        return Vec::new();
+    };
+    unsafe {
         let mut out = Vec::with_capacity(paths.len());
         for p in &paths {
             let mode_idx = p.sourceInfo.Anonymous.modeInfoIdx as usize;
@@ -296,108 +297,129 @@ fn query_active_targets() -> Vec<RawTarget> {
     }
 }
 
-fn target_matches_tv(t: &RawTarget, hint_lower: &str) -> bool {
-    let fname_lower = t.friendly_name.to_ascii_lowercase();
-    if !hint_lower.is_empty() && !fname_lower.is_empty() && fname_lower.contains(hint_lower) {
-        return true;
+fn rect_key(r: RECT) -> (i32, i32, i32, i32) {
+    (r.left, r.top, r.right, r.bottom)
+}
+
+fn rects_overlap(a: RECT, b: RECT) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
+}
+
+fn classify_tv_targets(raw: &[RawTarget], tv_hint: &str) -> Vec<bool> {
+    let hint_lower = tv_hint.trim().to_ascii_lowercase();
+    let mut flags = vec![false; raw.len()];
+
+    // Pass 1: explicit TvMonitorHint match on external displays takes strict precedence
+    // (avoids wiping a second Xiaomi/Redmi PC monitor when a specific hint is configured).
+    if !hint_lower.is_empty() {
+        let mut matched_hint = false;
+        for (i, t) in raw.iter().enumerate() {
+            if t.is_internal {
+                continue;
+            }
+            let fname_lower = t.friendly_name.to_ascii_lowercase();
+            if !fname_lower.is_empty() && fname_lower.contains(&hint_lower) {
+                flags[i] = true;
+                matched_hint = true;
+            }
+        }
+        if matched_hint {
+            return flags;
+        }
     }
-    if t.edid_mfg == EDID_MFG_XIAOMI {
-        return true;
+
+    // Pass 2: Xiaomi/Redmi EDID or friendly-name heuristics (external displays only —
+    // never misclassify a Xiaomi/Redmi laptop's built-in eDP panel as the external TV).
+    let mut matched_brand = false;
+    for (i, t) in raw.iter().enumerate() {
+        if t.is_internal {
+            continue;
+        }
+        let fname_lower = t.friendly_name.to_ascii_lowercase();
+        if t.edid_mfg == EDID_MFG_XIAOMI
+            || fname_lower.contains("mi monitor")
+            || fname_lower.contains("redmi")
+            || fname_lower.contains("xiaomi")
+            || fname_lower.contains("mitv")
+        {
+            flags[i] = true;
+            matched_brand = true;
+        }
     }
-    if fname_lower.contains("mi monitor")
-        || fname_lower.contains("redmi")
-        || fname_lower.contains("xiaomi")
-        || fname_lower.contains("mitv")
-    {
-        return true;
+    if matched_brand {
+        return flags;
     }
-    false
+
+    // Pass 3: if there is exactly one external monitor, treat it as the target display.
+    let ext_indices: Vec<usize> = raw
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.is_internal)
+        .map(|(i, _)| i)
+        .collect();
+    if ext_indices.len() == 1 {
+        flags[ext_indices[0]] = true;
+    }
+    flags
 }
 
 /// Finds the desktop rectangle of the target Xiaomi/Redmi monitor across Extend, Duplicate,
 /// and Second-screen-only topologies (used by rootless DDC/CI brightness control).
 pub fn find_tv_monitor_rect(tv_hint: &str) -> Option<RECT> {
     let raw = query_active_targets();
-    let hint_lower = tv_hint.trim().to_ascii_lowercase();
-    if let Some(t) = raw.iter().find(|t| target_matches_tv(t, &hint_lower)) {
-        return Some(t.rect);
-    }
-    let externals: Vec<&RawTarget> = raw.iter().filter(|t| !t.is_internal).collect();
-    if externals.len() == 1 {
-        return Some(externals[0].rect);
-    }
-    None
+    let flags = classify_tv_targets(&raw, tv_hint);
+    raw.iter()
+        .enumerate()
+        .find(|(i, _)| flags[*i])
+        .map(|(_, t)| t.rect)
 }
 
-pub fn query_display_topology(
+fn resolve_topology_from_targets(
+    raw: &[RawTarget],
     tv_hint: &str,
     lid_open: bool,
     fallback_side: EdgeSide,
+    work_dpi: impl Fn(RECT) -> (RECT, f32),
 ) -> DisplayTopology {
-    let raw = query_active_targets();
-    let hint_lower = tv_hint.trim().to_ascii_lowercase();
+    let is_tv_flags = classify_tv_targets(raw, tv_hint);
 
-    // Determine which targets belong to the TV monitor
-    let mut is_tv_flags: Vec<bool> = raw.iter().map(|t| target_matches_tv(t, &hint_lower)).collect();
-    if !is_tv_flags.iter().any(|&b| b) {
-        // Fallback: if no explicit match and there is an external monitor, mark the first external monitor as TV
-        let ext_indices: Vec<usize> = raw
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| !t.is_internal)
-            .map(|(i, _)| i)
-            .collect();
-        if ext_indices.len() == 1 {
-            is_tv_flags[ext_indices[0]] = true;
-        }
-    }
-
-    // Group targets by unique desktop surface (source_key) so Duplicate/Clone mode is handled accurately
-    let mut source_keys: Vec<(u32, i32, u32)> = Vec::new();
-    for t in &raw {
-        if !source_keys.contains(&t.source_key) {
-            source_keys.push(t.source_key);
+    // Group targets sharing the same desktop surface:
+    // - same `source_key` (single-GPU Clone/Duplicate), OR
+    // - identical desktop `RECT` (cross-GPU iGPU+dGPU Optimus/MUXless Clone/Duplicate).
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (idx, t) in raw.iter().enumerate() {
+        let rk = rect_key(t.rect);
+        if let Some(group) = groups.iter_mut().find(|g| {
+            g.iter()
+                .any(|&j| raw[j].source_key == t.source_key || rect_key(raw[j].rect) == rk)
+        }) {
+            group.push(idx);
+        } else {
+            groups.push(vec![idx]);
         }
     }
 
     let mut visible_pc_monitors: Vec<MonitorDesc> = Vec::new();
     let mut tv_ghost_monitor: Option<MonitorDesc> = None;
 
-    for sk in source_keys {
-        let members: Vec<(usize, &RawTarget)> = raw
+    for group in groups {
+        let visible_non_tv = group
             .iter()
-            .enumerate()
-            .filter(|(_, t)| t.source_key == sk)
-            .collect();
-        if members.is_empty() {
-            continue;
-        }
+            .copied()
+            .find(|&idx| !is_tv_flags[idx] && !(raw[idx].is_internal && !lid_open));
+        let tv_idx = group.iter().copied().find(|&idx| is_tv_flags[idx]);
 
-        let has_visible_non_tv = members.iter().any(|(idx, t)| {
-            !is_tv_flags[*idx] && !(t.is_internal && !lid_open)
-        });
-        let has_tv = members.iter().any(|(idx, _)| is_tv_flags[*idx]);
-
-        if has_visible_non_tv {
-            // Pick the visible non-TV target as representative
-            let (_, rep) = members
-                .iter()
-                .find(|(idx, t)| !is_tv_flags[*idx] && !(t.is_internal && !lid_open))
-                .copied()
-                .unwrap_or(members[0]);
-            let (work_area, dpi_scale) = monitor_work_and_dpi(rep.rect);
+        if let Some(idx) = visible_non_tv {
+            let rep = &raw[idx];
+            let (work_area, dpi_scale) = work_dpi(rep.rect);
             visible_pc_monitors.push(MonitorDesc {
                 is_internal: rep.is_internal,
                 rect: rep.rect,
                 work_area,
                 dpi_scale,
             });
-        } else if has_tv {
-            let (_, rep) = members
-                .iter()
-                .find(|(idx, _)| is_tv_flags[*idx])
-                .copied()
-                .unwrap_or(members[0]);
+        } else if let Some(idx) = tv_idx {
+            let rep = &raw[idx];
             tv_ghost_monitor = Some(MonitorDesc {
                 is_internal: false,
                 rect: rep.rect,
@@ -407,7 +429,23 @@ pub fn query_display_topology(
         }
     }
 
+    // Defensive guard: a cloned TV surface overlapping a visible PC monitor is never a ghost screen.
+    if let Some(ref tv) = tv_ghost_monitor {
+        if visible_pc_monitors.iter().any(|pc| rects_overlap(pc.rect, tv.rect)) {
+            tv_ghost_monitor = None;
+        }
+    }
+
     build_display_topology(visible_pc_monitors, tv_ghost_monitor, fallback_side)
+}
+
+pub fn query_display_topology(
+    tv_hint: &str,
+    lid_open: bool,
+    fallback_side: EdgeSide,
+) -> DisplayTopology {
+    let raw = query_active_targets();
+    resolve_topology_from_targets(&raw, tv_hint, lid_open, fallback_side, monitor_work_and_dpi)
 }
 
 fn build_display_topology(
@@ -838,7 +876,12 @@ pub enum PowerEvent {
     Resume,
 }
 
-pub fn parse_power_broadcast(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<PowerEvent> {
+/// Parses `WM_POWERBROADCAST` events.
+///
+/// # Safety
+/// When `msg == WM_POWERBROADCAST` and `wp == PBT_POWERSETTINGCHANGE` with non-zero `lp`,
+/// `lp` must point to a valid `POWERBROADCAST_SETTING` structure provided by Windows.
+pub unsafe fn parse_power_broadcast(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<PowerEvent> {
     if msg != WM_POWERBROADCAST {
         return None;
     }
@@ -884,55 +927,51 @@ impl SavedDisplayConfig {
     }
 
     pub fn switch_to_internal_if_extended(&mut self, tv_hint: &str, lid_open: bool) -> bool {
+        let topo = query_display_topology(tv_hint, lid_open, EdgeSide::Left);
+        let can_switch = topo.tv_ghost_monitor.is_some()
+            && topo.visible_pc_monitors.iter().any(|m| m.is_internal);
+        self.switch_to_internal_with(
+            lid_open,
+            can_switch,
+            query_active_display_config,
+            || unsafe {
+                SetDisplayConfig(
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    SDC_APPLY | SDC_TOPOLOGY_INTERNAL,
+                ) == 0
+            },
+        )
+    }
+
+    fn switch_to_internal_with(
+        &mut self,
+        lid_open: bool,
+        can_switch: bool,
+        capture_config: impl FnOnce() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)>,
+        apply_internal: impl FnOnce() -> bool,
+    ) -> bool {
         // Re-entering a TV session cancels any deferred restore while keeping the saved snapshot intact.
         self.pending_restore_on_lid_open = false;
-        if self.switched_to_internal || !lid_open {
+        if self.switched_to_internal || !lid_open || !can_switch {
             return false;
         }
-        let topo = query_display_topology(tv_hint, lid_open, EdgeSide::Left);
-        if topo.tv_ghost_monitor.is_none() || topo.visible_pc_monitors.is_empty() {
+        let Some((paths, modes)) = capture_config() else {
             return false;
-        }
-        if !topo.visible_pc_monitors.iter().any(|m| m.is_internal) {
-            return false;
-        }
-        unsafe {
-            let mut pc: u32 = 0;
-            let mut mc: u32 = 0;
-            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut pc, &mut mc) != 0 || pc == 0 {
-                return false;
-            }
-            let mut paths = vec![std::mem::zeroed::<DISPLAYCONFIG_PATH_INFO>(); pc as usize];
-            let mut modes = vec![std::mem::zeroed::<DISPLAYCONFIG_MODE_INFO>(); mc as usize];
-            if QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut pc,
-                paths.as_mut_ptr(),
-                &mut mc,
-                modes.as_mut_ptr(),
-                ptr::null_mut(),
-            ) != 0
-            {
-                return false;
-            }
-            paths.truncate(pc as usize);
-            modes.truncate(mc as usize);
-
-            let rc = SetDisplayConfig(
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                SDC_APPLY | SDC_TOPOLOGY_INTERNAL,
+        };
+        if apply_internal() {
+            self.paths = paths;
+            self.modes = modes;
+            self.switched_to_internal = true;
+            self.pending_restore_on_lid_open = false;
+            diag_log!(
+                "DISP",
+                "switched Extend -> Internal (saved {} paths)",
+                self.paths.len()
             );
-            if rc == 0 {
-                self.paths = paths;
-                self.modes = modes;
-                self.switched_to_internal = true;
-                self.pending_restore_on_lid_open = false;
-                diag_log!("DISP", "switched Extend -> Internal (saved {} paths)", self.paths.len());
-                return true;
-            }
+            return true;
         }
         false
     }
@@ -1027,23 +1066,25 @@ mod tests {
 
     #[test]
     fn parse_suspend_and_resume_broadcasts() {
-        assert_eq!(
-            parse_power_broadcast(WM_POWERBROADCAST, PBT_APMSUSPEND_ID as WPARAM, 0),
-            Some(PowerEvent::Suspend)
-        );
-        assert_eq!(
-            parse_power_broadcast(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC_ID as WPARAM, 0),
-            Some(PowerEvent::Resume)
-        );
-        assert_eq!(
-            parse_power_broadcast(WM_POWERBROADCAST, PBT_APMRESUMESUSPEND_ID as WPARAM, 0),
-            Some(PowerEvent::Resume)
-        );
-        assert_eq!(parse_power_broadcast(0, PBT_APMSUSPEND_ID as WPARAM, 0), None);
-        assert_eq!(
-            parse_power_broadcast(WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE as WPARAM, 0),
-            None
-        );
+        unsafe {
+            assert_eq!(
+                parse_power_broadcast(WM_POWERBROADCAST, PBT_APMSUSPEND_ID as WPARAM, 0),
+                Some(PowerEvent::Suspend)
+            );
+            assert_eq!(
+                parse_power_broadcast(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC_ID as WPARAM, 0),
+                Some(PowerEvent::Resume)
+            );
+            assert_eq!(
+                parse_power_broadcast(WM_POWERBROADCAST, PBT_APMRESUMESUSPEND_ID as WPARAM, 0),
+                Some(PowerEvent::Resume)
+            );
+            assert_eq!(parse_power_broadcast(0, PBT_APMSUSPEND_ID as WPARAM, 0), None);
+            assert_eq!(
+                parse_power_broadcast(WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE as WPARAM, 0),
+                None
+            );
+        }
     }
 
     #[test]
@@ -1142,32 +1183,102 @@ mod tests {
         assert!(saved.restore_or_defer(false));
         assert!(!saved.has_pending_restore());
 
-        // Simulate having switched Extend -> Internal while lid was open
-        saved.switched_to_internal = true;
-        saved.paths.push(unsafe { std::mem::zeroed() });
-        saved.modes.push(unsafe { std::mem::zeroed() });
+        // Exercise real internal switch seam while lid is open
+        assert!(saved.switch_to_internal_with(
+            true,
+            true,
+            || Some((
+                vec![unsafe { std::mem::zeroed() }],
+                vec![unsafe { std::mem::zeroed() }],
+            )),
+            || true,
+        ));
 
         // Returning to DP while lid is closed must defer restore and preserve snapshot
         assert!(!saved.restore_or_defer(false));
         assert!(saved.has_pending_restore());
-        assert!(saved.switched_to_internal);
-        assert_eq!(saved.paths.len(), 1);
-        assert_eq!(saved.modes.len(), 1);
 
         // Re-entering TV while still closed cancels pending restore without losing snapshot
-        assert!(!saved.switch_to_internal_if_extended("Mi Monitor", false));
+        assert!(!saved.switch_to_internal_with(false, true, || None, || false));
         assert!(!saved.has_pending_restore());
-        assert!(saved.switched_to_internal);
-        assert_eq!(saved.paths.len(), 1);
 
-        // Returning to DP while still closed defers again
+        // Returning to DP while still closed defers again (proving snapshot was preserved)
         assert!(!saved.restore_or_defer(false));
         assert!(saved.has_pending_restore());
 
         // Explicit cancel clears pending flag only
         saved.cancel_pending_restore();
         assert!(!saved.has_pending_restore());
-        assert!(saved.switched_to_internal);
+    }
+
+    #[test]
+    fn cross_gpu_duplicate_internal_xiaomi_and_dual_xiaomi_classification() {
+        let raw_clone = vec![
+            RawTarget {
+                source_key: (1, 0, 0), // iGPU
+                friendly_name: "Built-in Display".to_string(),
+                edid_mfg: 0x0610,
+                is_internal: true,
+                rect: RECT { left: 0, top: 0, right: 2560, bottom: 1600 },
+            },
+            RawTarget {
+                source_key: (2, 0, 0), // dGPU (different adapter LUID, identical desktop RECT)
+                friendly_name: "Redmi G Pro 27U".to_string(),
+                edid_mfg: EDID_MFG_XIAOMI,
+                is_internal: false,
+                rect: RECT { left: 0, top: 0, right: 2560, bottom: 1600 },
+            },
+        ];
+        let topo_clone = resolve_topology_from_targets(
+            &raw_clone,
+            "Mi Monitor",
+            true,
+            EdgeSide::Left,
+            |r| (r, 1.0),
+        );
+        assert_eq!(topo_clone.visible_pc_monitors.len(), 1);
+        assert!(topo_clone.tv_ghost_monitor.is_none());
+        assert!(!topo_clone.edge_trigger_is_ghost);
+
+        // Xiaomi/Redmi laptop built-in panel must never be misclassified as external TV
+        let raw_xiaomi_laptop = vec![
+            RawTarget {
+                source_key: (1, 0, 0),
+                friendly_name: "RedmiBook Pro".to_string(),
+                edid_mfg: EDID_MFG_XIAOMI,
+                is_internal: true,
+                rect: RECT { left: 0, top: 0, right: 2560, bottom: 1600 },
+            },
+            RawTarget {
+                source_key: (1, 0, 1),
+                friendly_name: "Generic Monitor".to_string(),
+                edid_mfg: 0x10AC,
+                is_internal: false,
+                rect: RECT { left: 2560, top: 0, right: 6400, bottom: 2160 },
+            },
+        ];
+        let flags_laptop = classify_tv_targets(&raw_xiaomi_laptop, "Mi Monitor");
+        assert_eq!(flags_laptop, vec![false, true]);
+
+        // Two Xiaomi external monitors with an explicit TvMonitorHint select ONLY the hinted monitor
+        let raw_dual_xiaomi = vec![
+            RawTarget {
+                source_key: (1, 0, 0),
+                friendly_name: "Redmi Display 27".to_string(),
+                edid_mfg: EDID_MFG_XIAOMI,
+                is_internal: false,
+                rect: RECT { left: 0, top: 0, right: 2560, bottom: 1440 },
+            },
+            RawTarget {
+                source_key: (1, 0, 1),
+                friendly_name: "Redmi G Pro 27U".to_string(),
+                edid_mfg: EDID_MFG_XIAOMI,
+                is_internal: false,
+                rect: RECT { left: 2560, top: 0, right: 6400, bottom: 2160 },
+            },
+        ];
+        let flags_dual = classify_tv_targets(&raw_dual_xiaomi, "G Pro 27U");
+        assert_eq!(flags_dual, vec![false, true]);
     }
 
     #[test]

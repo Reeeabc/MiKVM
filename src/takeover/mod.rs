@@ -1086,7 +1086,7 @@ impl TakeoverSession {
         if !enabled || text.is_empty() || text == self.last_synced_clip {
             return;
         }
-        if let Some(new_seq) = write_pc_clipboard_text(&text) {
+        if let Some(new_seq) = write_pc_clipboard_text(self.host_hwnd as HWND, &text) {
             self.last_clip_seq = new_seq;
             self.last_synced_clip = text;
         }

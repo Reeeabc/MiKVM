@@ -1,7 +1,8 @@
 use crate::config::{from_wide, to_wide};
 use std::ptr;
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::GlobalFree;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{GlobalFree, HWND};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -28,6 +29,18 @@ fn exclude_history_format() -> u32 {
     })
 }
 
+unsafe fn open_clipboard_with_retry(owner: HWND) -> bool {
+    for attempt in 0..3 {
+        if OpenClipboard(owner) != 0 {
+            return true;
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    false
+}
+
 pub fn clipboard_sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
@@ -40,7 +53,7 @@ pub fn read_pc_clipboard_text() -> Option<String> {
         }
         let ex_mon = exclude_monitor_format();
         let ex_hist = exclude_history_format();
-        if OpenClipboard(ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry(ptr::null_mut()) {
             return None;
         }
         let mut sensitive = ex_mon != 0 && IsClipboardFormatAvailable(ex_mon) != 0;
@@ -83,12 +96,12 @@ pub fn read_pc_clipboard_text() -> Option<String> {
     }
 }
 
-/// Writes UTF-8 text to Windows clipboard and returns the new sequence number on success.
-pub fn write_pc_clipboard_text(text: &str) -> Option<u32> {
+/// Writes UTF-8 text to Windows clipboard owned by `owner` and returns the new sequence number.
+pub fn write_pc_clipboard_text(owner: HWND, text: &str) -> Option<u32> {
     let wide = to_wide(text);
     let bytes = wide.len() * 2;
     unsafe {
-        if OpenClipboard(ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry(owner) {
             return None;
         }
         if EmptyClipboard() == 0 {

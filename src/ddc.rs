@@ -30,7 +30,8 @@ struct Dxva2Api {
 }
 
 static DXVA2: OnceLock<Option<Dxva2Api>> = OnceLock::new();
-static CACHED_MAX_VCP: AtomicU32 = AtomicU32::new(100);
+// 0 = unknown sentinel; lazily queried once before first set_brightness on non-100-max monitors.
+static CACHED_MAX_VCP: AtomicU32 = AtomicU32::new(0);
 
 fn load_dxva2() -> Option<&'static Dxva2Api> {
     DXVA2
@@ -146,7 +147,31 @@ pub fn set_brightness(tv_hint: &str, percent: i32) -> bool {
     let Some(guard) = open_tv_physical_monitors(api, tv_hint) else {
         return false;
     };
-    let max = CACHED_MAX_VCP.load(Ordering::Relaxed);
+    let mut max = CACHED_MAX_VCP.load(Ordering::Relaxed);
+    if max == 0 {
+        for pm in &guard.mons {
+            let mut vcp_type: u32 = 0;
+            let mut cur: u32 = 0;
+            let mut m: u32 = 0;
+            let ok = unsafe {
+                (api.get_vcp)(
+                    pm.h_physical_monitor,
+                    VCP_BRIGHTNESS,
+                    &mut vcp_type,
+                    &mut cur,
+                    &mut m,
+                )
+            };
+            if ok != 0 && m > 0 {
+                max = m;
+                CACHED_MAX_VCP.store(m, Ordering::Relaxed);
+                break;
+            }
+        }
+        if max == 0 {
+            max = 100;
+        }
+    }
     let val = percent_to_vcp(percent, max);
     for pm in &guard.mons {
         let ok = unsafe { (api.set_vcp)(pm.h_physical_monitor, VCP_BRIGHTNESS, val) };

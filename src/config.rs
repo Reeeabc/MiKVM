@@ -202,7 +202,7 @@ impl AppConfig {
         }
         if let Ok(text) = fs::read_to_string(&cfg.path) {
             for raw in text.lines() {
-                let line = raw.trim().trim_start_matches('\u{FEFF}');
+                let line = raw.trim_start_matches('\u{FEFF}').trim();
                 if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
@@ -323,6 +323,12 @@ impl AppConfig {
             let val = self.keymap.get(act).map(|c| c.format()).unwrap_or_default();
             content.push_str(&format!("{}={}\r\n", act.ini_key(), val));
         }
+        // Scoop/symlink/hardlink-persisted config.ini must be updated in place, because
+        // MoveFileExW(MOVEFILE_REPLACE_EXISTING) unlinks the link and breaks persistence.
+        if is_linked_file(&self.path) {
+            let _ = fs::write(&self.path, &content);
+            return;
+        }
         // Write atomically via temp file + MoveFileExW(MOVEFILE_REPLACE_EXISTING) so crashes
         // mid-write never leave a truncated config.ini.
         let tmp_path = self.path.with_extension("ini.tmp");
@@ -414,18 +420,104 @@ fn resolve_data_dir_with_fallback(portable_dir: &Path, fallback_dir: &Path) -> P
     fallback_dir.to_path_buf()
 }
 
+/// Returns `true` when `path` is a symlink/reparse point or has multiple hard links
+/// (such as Scoop's `persist/mikvm/config.ini` link), where replacing via rename would break the link.
+fn is_linked_file(path: &Path) -> bool {
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_ALL: u32 = 0x7;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sec: *const std::ffi::c_void,
+            disp: u32,
+            flags: u32,
+            tmpl: isize,
+        ) -> isize;
+        fn GetFileInformationByHandle(
+            handle: isize,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    let wide = to_wide(&path.to_string_lossy());
+    unsafe {
+        let attrs = GetFileAttributesW(wide.as_ptr());
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            return false;
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            0,
+        );
+        if handle == INVALID_HANDLE_VALUE || handle == 0 {
+            return false;
+        }
+        let mut info: ByHandleFileInformation = std::mem::zeroed();
+        let ok = GetFileInformationByHandle(handle, &mut info) != 0;
+        CloseHandle(handle);
+        ok && info.number_of_links > 1
+    }
+}
+
+fn is_cargo_target_output_dir(base: &Path) -> bool {
+    let leaf = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let parent = base
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    parent.eq_ignore_ascii_case("target")
+        && (leaf.eq_ignore_ascii_case("debug") || leaf.eq_ignore_ascii_case("release"))
+}
+
 /// Resolves the writable directory for `config.ini` and `mikvm.log`.
 /// Uses portable exe directory when writable; falls back to `%LOCALAPPDATA%\MiKVM` when
 /// MiKVM is placed inside a read-only folder (such as `Program Files`).
 pub fn resolve_data_dir(base: &Path) -> PathBuf {
     let portable_dir = if base.join("config.ini").exists() {
         base.to_path_buf()
-    } else if let Some(p2) = base.parent().and_then(|p| p.parent()) {
-        if p2.join("config.ini").exists() {
-            p2.to_path_buf()
-        } else {
-            base.to_path_buf()
-        }
+    } else if is_cargo_target_output_dir(base) {
+        base.parent()
+            .and_then(|p| p.parent())
+            .filter(|p2| p2.join("config.ini").exists())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| base.to_path_buf())
     } else {
         base.to_path_buf()
     };
@@ -543,13 +635,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_address_adds_default_port() {
-        assert_eq!(AppConfig::normalize_address("192.168.1.200"), "192.168.1.200:5555");
-        assert_eq!(AppConfig::normalize_address("  192.168.1.200:5566  "), "192.168.1.200:5566");
-        assert_eq!(AppConfig::normalize_address("   "), "");
-    }
-
-    #[test]
     fn wide_string_roundtrip() {
         let s = "MiKVM 电视待命 (焦点在电脑)";
         let w = to_wide(s);
@@ -662,5 +747,35 @@ mod tests {
         assert_eq!(AppConfig::normalize_address("192.168.1.200:5556"), "192.168.1.200:5556");
         assert_eq!(AppConfig::normalize_address("  "), "");
         assert_eq!(AppConfig::normalize_address(":"), "");
+    }
+
+    #[test]
+    fn bom_with_leading_spaces_and_hardlink_save_preserve_scoop_persistence() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("mikvm_hl_test_{}_{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).unwrap();
+        let persist_ini = dir.join("persist_config.ini");
+        let linked_ini = dir.join("config.ini");
+        fs::write(&persist_ini, "\u{FEFF}   # leading comment after BOM\r\nTvAddress=10.1.2.3:5555\r\n").unwrap();
+        fs::hard_link(&persist_ini, &linked_ini).unwrap();
+
+        let mut cfg = AppConfig::load(linked_ini.clone());
+        assert_eq!(cfg.tv_address, "10.1.2.3:5555");
+        assert!(is_linked_file(&linked_ini));
+
+        cfg.tv_address = "10.9.8.7:5555".to_string();
+        cfg.save();
+
+        // Hardlink must remain intact so the Scoop persist target receives the update
+        let persisted = fs::read_to_string(&persist_ini).unwrap();
+        assert!(persisted.contains("TvAddress=10.9.8.7:5555"));
+        assert!(!is_cargo_target_output_dir(&dir));
+        assert!(is_cargo_target_output_dir(&dir.join("target").join("release")));
+        assert!(is_cargo_target_output_dir(&dir.join("target").join("debug")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

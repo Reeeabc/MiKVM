@@ -1,7 +1,6 @@
 //! Safe System32-only dynamic DLL loader (prevents DLL sideloading from exe_dir/CWD
 //! and automatically frees the module handle if any symbol lookup fails).
 
-use crate::config::to_wide;
 use std::ffi::c_void;
 use std::ptr;
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -16,7 +15,7 @@ pub struct SystemDll {
 impl SystemDll {
     /// Loads a Windows system DLL strictly from `%SystemRoot%\System32`.
     pub fn load(name: &str) -> Option<Self> {
-        let wide = to_wide(name);
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let hmod =
             unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if hmod.is_null() {
@@ -28,7 +27,9 @@ impl SystemDll {
 
     /// Resolves a NUL-terminated ASCII export symbol from the loaded module.
     pub fn symbol(&self, nul_terminated_name: &[u8]) -> Option<*const c_void> {
-        debug_assert!(nul_terminated_name.ends_with(b"\0"));
+        if nul_terminated_name.last() != Some(&0) {
+            return None;
+        }
         let proc = unsafe { GetProcAddress(self.hmod, nul_terminated_name.as_ptr()) }?;
         Some(proc as *const c_void)
     }
@@ -54,9 +55,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loads_system32_dll_and_rejects_missing_exports() {
+    fn loads_system32_dll_and_rejects_missing_or_unterminated_exports() {
         let dll = SystemDll::load("kernel32.dll").expect("kernel32 should load from System32");
         assert!(dll.symbol(b"GetCurrentProcessId\0").is_some());
+        assert!(dll.symbol(b"GetCurrentProcessId").is_none());
+        assert!(dll.symbol(b"").is_none());
         assert!(dll.symbol(b"__MiKVM_NonExistent_Symbol__\0").is_none());
         // Dropping `dll` calls FreeLibrary cleanly without panicking.
         drop(dll);
