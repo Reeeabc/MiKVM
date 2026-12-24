@@ -8,7 +8,12 @@ on:
     branches: [ main ]
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  SCRCPY_VERSION: v5.0.1
+  SCRCPY_SHA256: b12a2c4ee8be317422451fc7dcf8ee20a71b5ea7ef9ad73ddd825a25316227a5
+  FCITX5_APK: Fcitx5TvFix-v1.0.0.apk
 
 jobs:
   build-windows:
@@ -16,6 +21,34 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify release tag matches package versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tagVer = $env:GITHUB_REF_NAME.TrimStart('v')
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse package version from Cargo.toml"
+          }
+          $cargoVer = $Matches[1]
+          $manifest = Get-Content -Raw assets/app.manifest
+          if ($manifest -notmatch 'assemblyIdentity\s+version="([^"]+)"') {
+            throw "Could not parse assemblyIdentity version from assets/app.manifest"
+          }
+          $manifestVer = $Matches[1]
+          $scoop = Get-Content -Raw extras/scoop/mikvm.json | ConvertFrom-Json
+          if ($cargoVer -ne $tagVer) {
+            throw "Tag $($env:GITHUB_REF_NAME) does not match Cargo.toml version $cargoVer"
+          }
+          if ($manifestVer -ne "$tagVer.0") {
+            throw "Tag $($env:GITHUB_REF_NAME) does not match assets/app.manifest version $manifestVer"
+          }
+          if ($scoop.version -ne $tagVer) {
+            throw "Tag $($env:GITHUB_REF_NAME) does not match extras/scoop/mikvm.json version $($scoop.version)"
+          }
+          Write-Host "Verified release version parity: $tagVer"
 
       - name: Setup MSVC developer environment (for rc.exe manifest embedding)
         uses: ilammy/msvc-dev-cmd@v1
@@ -32,6 +65,7 @@ jobs:
       - name: Verify embedded ComCtl32 v6 & PerMonitorV2 manifest
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $bytes = [System.IO.File]::ReadAllBytes((Join-Path $PWD "target/release/MiKVM.exe"))
           $text = [System.Text.Encoding]::ASCII.GetString($bytes)
           if (-not $text.Contains("Microsoft.Windows.Common-Controls") -or -not $text.Contains("PerMonitorV2")) {
@@ -42,10 +76,11 @@ jobs:
       - name: Verify MiKVM imports only Windows system DLLs
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $output = dumpbin.exe /nologo /dependents target/release/MiKVM.exe
-          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed with exit code $LASTEXITCODE" }
           $imports = @($output | ForEach-Object {
-            if ($_ -match '^\s*(\S+\.dll)\s*$') { $Matches[1] }
+            if ($_ -match '^\s*(\S+\.dll)\s*$') { $Matches[1].ToLowerInvariant() }
           })
           if ('kernel32.dll' -notin $imports) { throw 'Could not read MiKVM imports' }
           $allowed = @(
@@ -57,52 +92,64 @@ jobs:
           if ($unexpected.Count) { throw "Unexpected DLL imports: $($unexpected -join ', ')" }
           Write-Host "Verified MiKVM imports: $($imports -join ', ')"
 
-      - name: Fetch latest official scrcpy (Windows 64-bit)
+      - name: Fetch pinned official scrcpy (Windows 64-bit) & verify SHA-256
         shell: pwsh
         run: |
-          $headers = @{ "User-Agent" = "MiKVM-Release-Builder" }
-          if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)" }
-          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/Genymobile/scrcpy/releases/latest" -Headers $headers
-          $asset = $rel.assets | Where-Object { $_.name -match '^scrcpy-win64-v.*\.zip$' } | Select-Object -First 1
-          if (-not $asset) { throw "Could not find scrcpy-win64 asset in latest release" }
-          Write-Host "Downloading $($asset.name) ($($rel.tag_name))..."
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:SCRCPY_VERSION
+          $expectedSha = $env:SCRCPY_SHA256.ToLowerInvariant()
+          $assetName = "scrcpy-win64-$ver.zip"
+          $url = "https://github.com/Genymobile/scrcpy/releases/download/$ver/$assetName"
+          Write-Host "Downloading pinned $assetName..."
           New-Item -ItemType Directory -Force -Path dist/scrcpy-dl | Out-Null
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile dist/scrcpy-dl/scrcpy.zip -UseBasicParsing
-          Expand-Archive -Path dist/scrcpy-dl/scrcpy.zip -DestinationPath dist/scrcpy-dl/extracted -Force
+          $zipPath = "dist/scrcpy-dl/$assetName"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          $actualSha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "SHA-256 mismatch for ${assetName}: expected $expectedSha, got $actualSha"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath dist/scrcpy-dl/extracted -Force
           $inner = Get-ChildItem dist/scrcpy-dl/extracted -Directory | Select-Object -First 1
+          if (-not $inner) {
+            throw "Unexpected archive layout in $assetName (missing top-level directory)"
+          }
           New-Item -ItemType Directory -Force -Path dist/scrcpy-bin | Out-Null
           Copy-Item "$($inner.FullName)/*" dist/scrcpy-bin/ -Recurse -Force
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          Write-Host "Verified $assetName (sha256=$actualSha)"
 
       - name: Package full & lite release archives
         shell: pwsh
         run: |
-          # 1. Lite package (binary + assets + docs)
+          $ErrorActionPreference = 'Stop'
+          $apkName = $env:FCITX5_APK
+
+          # 1. Lite package (binary + active helper JARs + docs; retired VolDirectTool.jar excluded)
           New-Item -ItemType Directory -Force -Path dist/MiKVM-lite/assets | Out-Null
           Copy-Item target/release/MiKVM.exe dist/MiKVM-lite/MiKVM.exe
-          Copy-Item assets/MiTVDaemon.jar, assets/MiTVEdge.jar, assets/MtkDirectTool.jar, assets/VolDirectTool.jar dist/MiKVM-lite/assets/
+          Copy-Item assets/MiTVDaemon.jar, assets/MiTVEdge.jar, assets/MtkDirectTool.jar dist/MiKVM-lite/assets/
           Copy-Item config.example.ini, README.md, LICENSE, THIRD_PARTY_NOTICES.md dist/MiKVM-lite/
           Compress-Archive -Path dist/MiKVM-lite/* -DestinationPath dist/MiKVM-windows-x64-lite.zip -Force
 
-          # 2. Full plug-and-play package (includes official scrcpy + adb)
+          # 2. Full plug-and-play package (includes pinned official scrcpy + adb)
           New-Item -ItemType Directory -Force -Path dist/MiKVM-full/scrcpy | Out-Null
           Copy-Item dist/MiKVM-lite/* dist/MiKVM-full/ -Recurse -Force
           Copy-Item dist/scrcpy-bin/* dist/MiKVM-full/scrcpy/ -Recurse -Force
           Compress-Archive -Path dist/MiKVM-full/* -DestinationPath dist/MiKVM-windows-x64-full.zip -Force
 
           # 3. Optional TV Xposed module APK (Fcitx5TvFix)
-          Copy-Item extras/Fcitx5TvFix/Fcitx5TvFix-v1.0.0.apk dist/Fcitx5TvFix-v1.0.0.apk -Force
+          Copy-Item "extras/Fcitx5TvFix/$apkName" "dist/$apkName" -Force
 
-          # 4. SHA256 checksums
-          $hFull = (Get-FileHash dist/MiKVM-windows-x64-full.zip -Algorithm SHA256).Hash
-          $hLite = (Get-FileHash dist/MiKVM-windows-x64-lite.zip -Algorithm SHA256).Hash
-          $hApk = (Get-FileHash dist/Fcitx5TvFix-v1.0.0.apk -Algorithm SHA256).Hash
-          @(
+          # 4. SHA-256 checksums (lowercase hex, LF, UTF-8 without BOM for cross-platform sha256sum -c)
+          $hFull = (Get-FileHash dist/MiKVM-windows-x64-full.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hLite = (Get-FileHash dist/MiKVM-windows-x64-lite.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hApk = (Get-FileHash "dist/$apkName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = @(
             "$hFull  MiKVM-windows-x64-full.zip"
             "$hLite  MiKVM-windows-x64-lite.zip"
-            "$hApk  Fcitx5TvFix-v1.0.0.apk"
-          ) | Out-File -Encoding ascii dist/SHA256SUMS.txt
+            "$hApk  $apkName"
+          ) -join "`n"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist/SHA256SUMS.txt"), "$sums`n", $utf8NoBom)
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -111,14 +158,31 @@ jobs:
           path: |
             dist/MiKVM-windows-x64-full.zip
             dist/MiKVM-windows-x64-lite.zip
-            dist/Fcitx5TvFix-v1.0.0.apk
+            dist/${{ env.FCITX5_APK }}
             dist/SHA256SUMS.txt
 
+  release:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download packaged release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: MiKVM-windows-x64
+          path: dist
+
       - name: Prepare release metadata from annotated tag
-        if: startsWith(github.ref, 'refs/tags/v')
         id: relmeta
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
           $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
           $tag = $env:GITHUB_REF_NAME
@@ -147,43 +211,14 @@ jobs:
             [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "has_notes=false`n", $utf8NoBom)
           }
 
-      - name: Update GitHub Release (with tag release notes)
-        if: startsWith(github.ref, 'refs/tags/v') && steps.relmeta.outputs.has_notes == 'true'
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
-          body_path: dist/RELEASE_NOTES.md
-          generate_release_notes: false
+          body_path: ${{ steps.relmeta.outputs.has_notes == 'true' && 'dist/RELEASE_NOTES.md' || '' }}
+          generate_release_notes: ${{ steps.relmeta.outputs.has_notes != 'true' }}
           files: |
             dist/MiKVM-windows-x64-full.zip
             dist/MiKVM-windows-x64-lite.zip
-            dist/Fcitx5TvFix-v1.0.0.apk
+            dist/${{ env.FCITX5_APK }}
             dist/SHA256SUMS.txt
-
-      - name: Update GitHub Release (auto-generated notes fallback)
-        if: startsWith(github.ref, 'refs/tags/v') && steps.relmeta.outputs.has_notes != 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          name: ${{ github.ref_name }}
-          generate_release_notes: true
-          files: |
-            dist/MiKVM-windows-x64-full.zip
-            dist/MiKVM-windows-x64-lite.zip
-            dist/Fcitx5TvFix-v1.0.0.apk
-            dist/SHA256SUMS.txt
-
-      - name: Ensure existing releases include Fcitx5TvFix APK
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $tags = gh release list --limit 20 --json tagName -q '.[].tagName'
-          foreach ($t in $tags) {
-            if (-not $t) { continue }
-            $assets = gh release view $t --json assets -q '.assets[].name'
-            if ($assets -notcontains 'Fcitx5TvFix-v1.0.0.apk') {
-              Write-Host "Backfilling Fcitx5TvFix-v1.0.0.apk to $t..."
-              gh release upload $t dist/Fcitx5TvFix-v1.0.0.apk
-            }
-          }

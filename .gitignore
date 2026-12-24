@@ -1,11 +1,13 @@
 # Runtime & local config (do not commit personal IP or large third-party binaries)
 AGENTS.local.md
+HANDOFF.md
+.handoffs/
 config.ini
-MiKVM.exe
-MiTV-Switch.exe
+*.exe
 scrcpy/
 dist/
 *.log
+*.log.old
 *.tmp
 
 # Rust build artifacts (for rust-rewrite branch/worktree)
