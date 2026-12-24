@@ -189,7 +189,7 @@ Key.Power=Ctrl+Alt+P
 
 ## 5. 发布检查清单
 
-1. 在 Windows 上运行 `cargo test`，确认全部通过（共 75 项）。运行 `cargo build --release`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，并验证 ComCtl32 v6 和 PerMonitorV2 清单。
+1. 在 Windows 上运行 `cargo test`，确认全部通过（共 76 项）。运行 `cargo build --release`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，并验证 ComCtl32 v6 和 PerMonitorV2 清单。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
 4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.0.apk` 与 `SHA256SUMS.txt`。

@@ -519,9 +519,8 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) 
                 // Capture EVERY physical key for TV -> zero Windows focus / IME disturbance!
                 let hmod_bit = vk_to_hmod(vk);
                 if is_down {
-                    // Ignore auto-repeat of any key (modifier or hotkey) still held from PC->TV switch,
-                    // otherwise repeat sends ACTION_DOWN to TV while key-up gets swallowed by swallowed_clear().
-                    if swallowed_is_set(vk) {
+                    // Ignore auto-repeat of a modifier that was still held down from PC->TV switch
+                    if hmod_bit != 0 && swallowed_is_set(vk) {
                         return 1;
                     }
                     if hmod_bit != 0 {
@@ -540,12 +539,17 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) 
                         .try_lock()
                         .ok()
                         .and_then(|g| g.as_ref().and_then(|km| km.match_event(mods, vk)));
-                    if let Some(action) = matched {
-                        let was_down = swallowed_test_and_set(vk);
-                        if !was_down || action.is_repeatable() {
+                    let was_swallowed = swallowed_is_set(vk);
+                    match decide_tv_keydown(was_swallowed, matched) {
+                        TvKeydownDecision::DispatchHotkey(action) => {
+                            swallowed_test_and_set(vk);
                             dispatch_key_action(action);
+                            return 1;
                         }
-                        return 1;
+                        TvKeydownDecision::SwallowOnly => {
+                            return 1;
+                        }
+                        TvKeydownDecision::ForwardToTv => {}
                     }
                     let extended = (kb.flags & LLKHF_EXTENDED_FLAG) != 0;
                     if let Some(kc) = vk_to_android_keycode(vk, extended) {
@@ -690,4 +694,69 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> 
         }
     }
     CallNextHookEx(MOUSE_HOOK.load(Ordering::Relaxed) as HHOOK, code, wp, lp)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TvKeydownDecision {
+    DispatchHotkey(KeyAction),
+    SwallowOnly,
+    ForwardToTv,
+}
+
+/// Decides how a `WM_KEYDOWN` in `TvFocused`/`TvLocked` should be routed:
+/// - Repeatable hotkeys (volume/brightness +/-) continue dispatching while held.
+/// - Non-repeatable hotkeys fire once and swallow repeats.
+/// - Unmatched keys that were already swallowed (e.g. a switch hotkey key held past transition)
+///   are swallowed rather than forwarded as `ACTION_DOWN` (which would stick because `WM_KEYUP` is swallowed).
+fn decide_tv_keydown(was_swallowed: bool, matched: Option<KeyAction>) -> TvKeydownDecision {
+    match matched {
+        Some(action) => {
+            if !was_swallowed || action.is_repeatable() {
+                TvKeydownDecision::DispatchHotkey(action)
+            } else {
+                TvKeydownDecision::SwallowOnly
+            }
+        }
+        None => {
+            if was_swallowed {
+                TvKeydownDecision::SwallowOnly
+            } else {
+                TvKeydownDecision::ForwardToTv
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tv_keydown_allows_repeatable_hotkeys_and_blocks_swallowed_stuck_keys() {
+        // Repeatable hotkeys (volume / brightness) fire on first press AND on held auto-repeat
+        for act in [
+            KeyAction::VolUp,
+            KeyAction::VolDown,
+            KeyAction::BrightnessUp,
+            KeyAction::BrightnessDown,
+        ] {
+            assert_eq!(decide_tv_keydown(false, Some(act)), TvKeydownDecision::DispatchHotkey(act));
+            assert_eq!(decide_tv_keydown(true, Some(act)), TvKeydownDecision::DispatchHotkey(act));
+        }
+
+        // Non-repeatable hotkeys fire once, then swallow repeats
+        assert_eq!(
+            decide_tv_keydown(false, Some(KeyAction::ToggleFocus)),
+            TvKeydownDecision::DispatchHotkey(KeyAction::ToggleFocus)
+        );
+        assert_eq!(
+            decide_tv_keydown(true, Some(KeyAction::ToggleFocus)),
+            TvKeydownDecision::SwallowOnly
+        );
+
+        // Held hotkey key from PC->TV switch (now unmatched after modifiers released) must NOT forward ACTION_DOWN
+        assert_eq!(decide_tv_keydown(true, None), TvKeydownDecision::SwallowOnly);
+        // Normal TV typing forwards cleanly
+        assert_eq!(decide_tv_keydown(false, None), TvKeydownDecision::ForwardToTv);
+    }
 }
