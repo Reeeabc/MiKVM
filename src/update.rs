@@ -1145,9 +1145,13 @@ for ($i = 0; $i -lt $MaxRetries; $i++) {\r\n\
             [System.IO.File]::Copy($stagedExe, $TargetExe, $true)\r\n\
             $swappedExe = $true\r\n\
         }\r\n\
-        $rootPrefix = $StagingDir.TrimEnd('\\', '/')\r\n\
-        Get-ChildItem -LiteralPath $StagingDir -Recurse -File -Force | ForEach-Object {\r\n\
-            $rel = $_.FullName.Substring($rootPrefix.Length).TrimStart('\\', '/')\r\n\
+        $rootPrefix = (Get-Item -LiteralPath $StagingDir).FullName.TrimEnd('\\', '/')\r\n\
+        $prefixWithSep = \"$rootPrefix\\\"\r\n\
+        Get-ChildItem -LiteralPath $rootPrefix -Recurse -File -Force | ForEach-Object {\r\n\
+            if (-not $_.FullName.StartsWith($prefixWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {\r\n\
+                throw \"Unexpected staging file path outside root: $($_.FullName)\"\r\n\
+            }\r\n\
+            $rel = $_.FullName.Substring($prefixWithSep.Length)\r\n\
             if ($rel -ieq 'MiKVM.exe') { return }\r\n\
             $dest = Join-Path $InstallDir $rel\r\n\
             $parent = Split-Path -Parent $dest\r\n\
