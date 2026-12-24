@@ -1,5 +1,73 @@
-use super::{parse_focus, DeviceController, Focus, SignalSource, FOCUS_PROBE};
+use super::{DeviceController, SignalSource};
 use std::time::{Duration, Instant};
+
+// Keep display boundaries. A full window dump also contains stale LAST ANR snapshots.
+pub(crate) const FOCUS_PROBE: &str = "dumpsys window displays | grep -E '^[[:space:]]*(Display:|Display #|mCurrentFocus=|mFocusedApp=|WINDOW MANAGER )'";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Focus {
+    TV,
+    External,
+}
+
+/// Use the TV panel (Android display 0), never a secondary/virtual display.
+/// Some firmwares omit the header. Accept a single unlabelled pair in that case.
+pub(crate) fn parse_focus(out: &str) -> Option<Focus> {
+    let mut labelled = false;
+    let mut primary = true;
+    let mut focus = None;
+    let mut fields = 0u8;
+    let mut historical = false;
+    for line in out.lines().map(str::trim) {
+        if line.starts_with("WINDOW MANAGER ") {
+            historical = line.contains("LAST ANR");
+            continue;
+        }
+        if historical {
+            continue;
+        }
+        if line.starts_with("Display:") || line.starts_with("Display #") {
+            if !labelled {
+                focus = None;
+                fields = 0;
+                labelled = true;
+            }
+            primary = line
+                .split_once("mDisplayId=")
+                .map(|(_, id)| id)
+                .or_else(|| line.strip_prefix("Display #"))
+                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                == Some("0");
+            continue;
+        }
+        if !primary {
+            continue;
+        }
+        let (field, value) = if let Some(v) = line.strip_prefix("mCurrentFocus=") {
+            (1, v)
+        } else if let Some(v) = line.strip_prefix("mFocusedApp=") {
+            (2, v)
+        } else {
+            continue;
+        };
+        if fields & field != 0 {
+            return None;
+        }
+        fields |= field;
+        let value = value.trim();
+        if value.is_empty() || value.eq_ignore_ascii_case("null") {
+            continue;
+        }
+        if value.to_ascii_lowercase().contains("externalsourceactivity") {
+            focus = Some(Focus::External);
+        } else if focus.is_none()
+            && (value.starts_with("Window{") || value.starts_with("ActivityRecord{"))
+        {
+            focus = Some(Focus::TV);
+        }
+    }
+    focus
+}
 
 fn source_probe() -> String {
     format!("src=$(settings get global mitv.tvplayer.hdmi.last.source) || exit $?; \

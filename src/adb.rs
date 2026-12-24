@@ -1,83 +1,298 @@
 mod deploy;
 mod source;
 
+pub(crate) use source::{parse_focus, Focus, FOCUS_PROBE};
+
 use crate::adb_proto::{self, AdbProtoErr};
 use crate::config::{AppConfig, DeviceStatus, PcSource, SignalSource};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const DAEMON_IDLE_SECS: u64 = 25;
-// Keep display boundaries. A full window dump also contains stale LAST ANR snapshots.
-pub(crate) const FOCUS_PROBE: &str = "dumpsys window displays | grep -E '^[[:space:]]*(Display:|Display #|mCurrentFocus=|mFocusedApp=|WINDOW MANAGER )'";
+const DAEMON_READY_TIMEOUT_MS: u64 = 2500;
+const DAEMON_CMD_TIMEOUT_MS: u64 = 1200;
+const MAX_ADB_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+const FAST_SHELL_QUEUE_CAP: usize = 32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Focus {
-    TV,
-    External,
-}
-
-/// Use the TV panel (Android display 0), never a secondary/virtual display.
-/// Some firmwares omit the header. Accept a single unlabelled pair in that case.
-pub(crate) fn parse_focus(out: &str) -> Option<Focus> {
-    let mut labelled = false;
-    let mut primary = true;
-    let mut focus = None;
-    let mut fields = 0u8;
-    let mut historical = false;
-    for line in out.lines().map(str::trim) {
-        if line.starts_with("WINDOW MANAGER ") {
-            historical = line.contains("LAST ANR");
-            continue;
-        }
-        if historical {
-            continue;
-        }
-        if line.starts_with("Display:") || line.starts_with("Display #") {
-            if !labelled {
-                focus = None;
-                fields = 0;
-                labelled = true;
-            }
-            primary = line.split_once("mDisplayId=").map(|(_, id)| id)
-                .or_else(|| line.strip_prefix("Display #"))
-                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-                == Some("0");
-            continue;
-        }
-        if !primary {
-            continue;
-        }
-        let (field, value) = if let Some(v) = line.strip_prefix("mCurrentFocus=") {
-            (1, v)
-        } else if let Some(v) = line.strip_prefix("mFocusedApp=") {
-            (2, v)
-        } else {
-            continue;
-        };
-        if fields & field != 0 {
-            return None;
-        }
-        fields |= field;
-        let value = value.trim();
-        if value.is_empty() || value.eq_ignore_ascii_case("null") {
-            continue;
-        }
-        if value.to_ascii_lowercase().contains("externalsourceactivity") {
-            focus = Some(Focus::External);
-        } else if focus.is_none() && (value.starts_with("Window{") || value.starts_with("ActivityRecord{")) {
-            focus = Some(Focus::TV);
-        }
-    }
-    focus
-}
 /// Minimum backlight floor (1%) so dragging the slider or stepping down never blacks out the panel.
 pub const MIN_BACKLIGHT: i32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceState {
+    Device,
+    Unauthorized,
+    Offline,
+    Unknown,
+}
+
+impl DeviceState {
+    fn as_str(self) -> &'static str {
+        match self {
+            DeviceState::Device => "device",
+            DeviceState::Unauthorized => "unauthorized",
+            DeviceState::Offline => "offline",
+            DeviceState::Unknown => "unknown",
+        }
+    }
+}
+
+fn parse_device_state(out: &str, err: &str) -> DeviceState {
+    let out_trim = out.trim().to_ascii_lowercase();
+    if out_trim == "device" {
+        return DeviceState::Device;
+    }
+    let combined = format!("{} {}", out_trim, err.trim().to_ascii_lowercase());
+    if combined.contains("unauthorized") {
+        DeviceState::Unauthorized
+    } else if combined.contains("offline") {
+        DeviceState::Offline
+    } else {
+        DeviceState::Unknown
+    }
+}
+
+fn connect_succeeded_text(out: &str, err: &str) -> bool {
+    let combined = format!("{} {}", out, err).to_ascii_lowercase();
+    combined.contains("connected to") || combined.contains("already connected")
+}
+
+/// Internal seam separating ADB transport execution from `DeviceController` business logic.
+/// Two adapters exist: `LiveAdbTransport` (production 5037 + `adb.exe`) and `FakeAdbTransport` (tests).
+trait AdbTransport: Send + Sync {
+    fn query_state(&self, addr: &str, timeout_ms: u64) -> DeviceState;
+    fn connect_raw(&self, addr: &str, timeout_ms: u64) -> (String, String);
+    fn disconnect_raw(&self, addr: &str, timeout_ms: u64);
+    fn shell_at(&self, addr: &str, cmd: &str, timeout_ms: u64) -> (i32, String, String);
+    fn run_adb(&self, args: &[&str], timeout_ms: u64) -> (i32, String, String);
+}
+
+struct LiveAdbTransport {
+    adb_path: PathBuf,
+    starting_server: Mutex<()>,
+}
+
+impl LiveAdbTransport {
+    fn new(adb_path: PathBuf) -> Self {
+        Self {
+            adb_path,
+            starting_server: Mutex::new(()),
+        }
+    }
+
+    /// Starts the local ADB server with `Stdio::null()` so the long-lived `adb fork-server server`
+    /// grandchild never inherits piped stdout/stderr handles from a subsequent `run_adb` call.
+    fn ensure_server_started_null(&self) -> bool {
+        if !self.adb_path.exists() {
+            return false;
+        }
+        let Ok(_guard) = self.starting_server.lock() else {
+            return false;
+        };
+        let Ok(mut child) = Command::new(&self.adb_path)
+            .arg("start-server")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        else {
+            return false;
+        };
+        wait_child_bounded(&mut child, 4000) == Some(0)
+    }
+}
+
+fn wait_child_bounded(child: &mut Child, timeout_ms: u64) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn run_adb_process(adb_path: &Path, args: &[&str], timeout_ms: u64) -> (i32, String, String) {
+    if !adb_path.exists() {
+        diag_log!("ADB", "adb.exe not found at {}", adb_path.display());
+        return (-1, String::new(), "adb.exe not found".to_string());
+    }
+    let mut child = match Command::new(adb_path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            diag_log!("ADB", "spawn failed ({:?}): {}", args.first(), e);
+            return (-1, String::new(), e.to_string());
+        }
+    };
+
+    let (out_tx, out_rx) = mpsc::sync_channel::<String>(1);
+    let (err_tx, err_rx) = mpsc::sync_channel::<String>(1);
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stdout {
+            let _ = s.take(MAX_ADB_OUTPUT_BYTES).read_to_end(&mut buf);
+        }
+        let _ = out_tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut s) = stderr {
+            let _ = s.take(MAX_ADB_OUTPUT_BYTES).read_to_end(&mut buf);
+        }
+        let _ = err_tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+
+    let wait_res = wait_child_bounded(&mut child, timeout_ms);
+    let (code, timed_out) = match wait_res {
+        Some(c) => (c, false),
+        None => (-1, true),
+    };
+
+    // Bounded pipe drain prevents hanging permanently if a Windows grandchild (e.g. fork-server)
+    // inherited the stdout/stderr write handle.
+    let drain_timeout = if timed_out {
+        Duration::from_millis(80)
+    } else {
+        Duration::from_millis(250)
+    };
+    let out_str = out_rx.recv_timeout(drain_timeout).unwrap_or_default();
+    let err_str = err_rx.recv_timeout(drain_timeout).unwrap_or_default();
+    if timed_out {
+        diag_log!(
+            "ADB",
+            "command timed out ({}ms): {:?}",
+            timeout_ms,
+            args.iter().take(4).collect::<Vec<_>>()
+        );
+    }
+    (code, out_str, err_str)
+}
+
+impl AdbTransport for LiveAdbTransport {
+    fn query_state(&self, addr: &str, timeout_ms: u64) -> DeviceState {
+        match adb_proto::get_state(addr, timeout_ms) {
+            Ok(st) => parse_device_state(&st, ""),
+            Err(AdbProtoErr::Fail(msg)) => parse_device_state("", &msg),
+            Err(AdbProtoErr::Timeout) => DeviceState::Unknown,
+            Err(AdbProtoErr::ServerUnavailable) => {
+                if self.ensure_server_started_null() {
+                    if let Ok(st) = adb_proto::get_state(addr, timeout_ms) {
+                        return parse_device_state(&st, "");
+                    }
+                }
+                let (_, out, err) = self.run_adb(&["-s", addr, "get-state"], timeout_ms);
+                parse_device_state(&out, &err)
+            }
+            Err(_) => {
+                let (_, out, err) = self.run_adb(&["-s", addr, "get-state"], timeout_ms);
+                parse_device_state(&out, &err)
+            }
+        }
+    }
+
+    fn connect_raw(&self, addr: &str, timeout_ms: u64) -> (String, String) {
+        match adb_proto::connect(addr, timeout_ms) {
+            Ok(out) => (out, String::new()),
+            Err(AdbProtoErr::Fail(msg)) => (String::new(), msg),
+            Err(AdbProtoErr::Timeout) => {
+                diag_log!("ADB", "5037 connect {} timed out ({}ms)", addr, timeout_ms);
+                (String::new(), "timeout".to_string())
+            }
+            Err(AdbProtoErr::ServerUnavailable) => {
+                if self.ensure_server_started_null() {
+                    match adb_proto::connect(addr, timeout_ms) {
+                        Ok(out) => return (out, String::new()),
+                        Err(AdbProtoErr::Fail(msg)) => return (String::new(), msg),
+                        Err(AdbProtoErr::Timeout) => return (String::new(), "timeout".to_string()),
+                        Err(_) => {}
+                    }
+                }
+                let (_, out, err) = self.run_adb(&["connect", addr], timeout_ms);
+                (out, err)
+            }
+            Err(_) => {
+                let (_, out, err) = self.run_adb(&["connect", addr], timeout_ms);
+                (out, err)
+            }
+        }
+    }
+
+    fn disconnect_raw(&self, addr: &str, timeout_ms: u64) {
+        if matches!(
+            adb_proto::disconnect(addr, timeout_ms),
+            Err(AdbProtoErr::ServerUnavailable) | Err(AdbProtoErr::Io(_))
+        ) {
+            let _ = self.run_adb(&["disconnect", addr], timeout_ms);
+        }
+    }
+
+    fn shell_at(&self, addr: &str, cmd: &str, timeout_ms: u64) -> (i32, String, String) {
+        if !addr.is_empty() {
+            let mut tried_start = false;
+            loop {
+                match adb_proto::shell_v2(addr, cmd, timeout_ms) {
+                    Ok(res) => return res,
+                    Err(AdbProtoErr::Fail(msg)) => {
+                        let lower = msg.to_ascii_lowercase();
+                        if lower.contains("not found")
+                            || lower.contains("offline")
+                            || lower.contains("closed")
+                            || lower.contains("unauthorized")
+                        {
+                            return (-1, String::new(), msg);
+                        }
+                        // Older adb server without shell,v2 support -> fall back to adb.exe
+                        break;
+                    }
+                    Err(AdbProtoErr::Timeout) => {
+                        diag_log!("ADB", "5037 shell timed out ({}ms)", timeout_ms);
+                        return (-1, String::new(), "timeout".to_string());
+                    }
+                    Err(AdbProtoErr::IncompleteShell(reason)) => {
+                        diag_log!("ADB", "5037 shell interrupted: {}", reason);
+                        return (-1, String::new(), reason);
+                    }
+                    Err(AdbProtoErr::ServerUnavailable) if !tried_start => {
+                        tried_start = true;
+                        if self.ensure_server_started_null() {
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(AdbProtoErr::ServerUnavailable) | Err(AdbProtoErr::Io(_)) => break,
+                }
+            }
+        }
+        self.run_adb(&["-s", addr, "shell", cmd], timeout_ms)
+    }
+
+    fn run_adb(&self, args: &[&str], timeout_ms: u64) -> (i32, String, String) {
+        run_adb_process(&self.adb_path, args, timeout_ms)
+    }
+}
 
 struct PersistentShell {
     child: Child,
@@ -85,12 +300,20 @@ struct PersistentShell {
 }
 
 struct DaemonProc {
-    child: Child,
+    child: Arc<Mutex<Option<Child>>>,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    lines_rx: mpsc::Receiver<String>,
 }
 
 impl DaemonProc {
+    fn is_running(&self) -> bool {
+        self.child
+            .lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().map(|c| matches!(c.try_wait(), Ok(None))))
+            .unwrap_or(false)
+    }
+
     fn send_cmd(&mut self, cmd: &str) -> Option<String> {
         if self.stdin.write_all(cmd.as_bytes()).is_err()
             || self.stdin.write_all(b"\n").is_err()
@@ -98,30 +321,49 @@ impl DaemonProc {
         {
             return None;
         }
-        let mut line = String::new();
-        match self.stdout.read_line(&mut line) {
-            Ok(n) if n > 0 => Some(line.trim().to_string()),
-            _ => None,
-        }
+        self.lines_rx
+            .recv_timeout(Duration::from_millis(DAEMON_CMD_TIMEOUT_MS))
+            .ok()
+            .map(|l| l.trim().to_string())
     }
 
     fn shutdown(mut self) {
         let _ = self.stdin.write_all(b"Q\n");
         let _ = self.stdin.flush();
         drop(self.stdin);
-        let deadline = Instant::now() + Duration::from_millis(350);
-        loop {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
+        let child_opt = self.child.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut child) = child_opt {
+            let _ = wait_child_bounded(&mut child, 350);
         }
     }
+}
+
+fn kill_shared_child(slot: &Mutex<Option<Arc<Mutex<Option<Child>>>>>) {
+    let handle = slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(child_arc) = handle {
+        if let Ok(mut cg) = child_arc.lock() {
+            if let Some(mut child) = cg.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+fn parse_daemon_get_reply(resp: &str) -> (Option<i32>, Option<i32>) {
+    let mut parts = resp.split_whitespace();
+    if parts.next() != Some("G") {
+        return (None, None);
+    }
+    let bl = parts
+        .next()
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|v| (0..=100).contains(v));
+    let vol = parts
+        .next()
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|v| (0..=100).contains(v));
+    (bl, vol)
 }
 
 #[derive(Default)]
@@ -134,12 +376,41 @@ struct SliderQueue {
     stop_daemon: bool,
 }
 
+fn compute_slider_idle_wait(
+    pending_bl_sync: Option<(i32, Instant)>,
+    daemon_alive: bool,
+    keep_warm: bool,
+    last_activity: Instant,
+) -> Duration {
+    if let Some((_, at)) = pending_bl_sync {
+        let now = Instant::now();
+        if now >= at {
+            Duration::from_millis(1)
+        } else {
+            at - now
+        }
+    } else if daemon_alive && !keep_warm {
+        let elapsed = last_activity.elapsed();
+        let idle = Duration::from_secs(DAEMON_IDLE_SECS);
+        if elapsed >= idle {
+            Duration::from_millis(1)
+        } else {
+            idle - elapsed
+        }
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
 pub struct DeviceController {
     adb_path: PathBuf,
     assets_dir: PathBuf,
     cfg: Arc<Mutex<AppConfig>>,
+    transport: Arc<dyn AdbTransport>,
     shell: Mutex<Option<PersistentShell>>,
+    fast_cmd_tx: Mutex<Option<mpsc::SyncSender<String>>>,
     daemon: Mutex<Option<DaemonProc>>,
+    daemon_child: Mutex<Option<Arc<Mutex<Option<Child>>>>>,
     daemon_alive: AtomicBool,
     jars_verified: Mutex<Option<String>>,
     deploying_jars: Mutex<()>,
@@ -184,12 +455,25 @@ fn map_input_id_to_source(input_id: i32, dp: i32, h1: i32, h2: i32) -> Option<Si
 
 impl DeviceController {
     pub fn new(adb_path: PathBuf, assets_dir: PathBuf, cfg: Arc<Mutex<AppConfig>>) -> Self {
+        let transport: Arc<dyn AdbTransport> = Arc::new(LiveAdbTransport::new(adb_path.clone()));
+        Self::with_transport(adb_path, assets_dir, cfg, transport)
+    }
+
+    fn with_transport(
+        adb_path: PathBuf,
+        assets_dir: PathBuf,
+        cfg: Arc<Mutex<AppConfig>>,
+        transport: Arc<dyn AdbTransport>,
+    ) -> Self {
         Self {
             adb_path,
             assets_dir,
             cfg,
+            transport,
             shell: Mutex::new(None),
+            fast_cmd_tx: Mutex::new(None),
             daemon: Mutex::new(None),
+            daemon_child: Mutex::new(None),
             daemon_alive: AtomicBool::new(false),
             jars_verified: Mutex::new(None),
             deploying_jars: Mutex::new(()),
@@ -278,6 +562,16 @@ impl DeviceController {
         }
     }
 
+    fn clear_daemon_locked(&self, guard: &mut Option<DaemonProc>) {
+        self.daemon_alive.store(false, Ordering::Release);
+        if let Ok(mut ch) = self.daemon_child.lock() {
+            *ch = None;
+        }
+        if let Some(d) = guard.take() {
+            d.shutdown();
+        }
+    }
+
     pub fn stop_daemon_now(&self) {
         if let Ok(mut q) = self.queue.lock() {
             q.stop_daemon = true;
@@ -285,12 +579,12 @@ impl DeviceController {
         }
         self.cv.notify_one();
         // Never block the UI thread indefinitely if a background worker holds `self.daemon`
-        // across a slow ADB pipe; fall back to the queued stop signal on contention.
+        // across a slow ADB pipe; kill the shared child handle directly to unblock any pending read.
         if let Ok(mut g) = self.daemon.try_lock() {
-            if let Some(d) = g.take() {
-                self.daemon_alive.store(false, Ordering::Release);
-                d.shutdown();
-            }
+            self.clear_daemon_locked(&mut g);
+        } else {
+            self.daemon_alive.store(false, Ordering::Release);
+            kill_shared_child(&self.daemon_child);
         }
     }
 
@@ -336,71 +630,7 @@ impl DeviceController {
     }
 
     pub fn run_adb(&self, args: &[&str], timeout_ms: u64) -> (i32, String, String) {
-        if !self.adb_path.exists() {
-            diag_log!("ADB", "adb.exe not found at {}", self.adb_path.display());
-            return (-1, String::new(), "adb.exe not found".to_string());
-        }
-        let mut child = match Command::new(&self.adb_path)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                diag_log!("ADB", "spawn failed ({:?}): {}", args.first(), e);
-                return (-1, String::new(), e.to_string());
-            }
-        };
-
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-        let out_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut s) = stdout {
-                let _ = std::io::Read::read_to_end(s, &mut buf);
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-        let err_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut s) = stderr {
-                let _ = std::io::Read::read_to_end(s, &mut buf);
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let mut timed_out = false;
-        let code = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code().unwrap_or(-1),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break -1;
-                    }
-                    std::thread::sleep(Duration::from_millis(12));
-                }
-                Err(_) => break -1,
-            }
-        };
-
-        let out_str = out_handle.join().unwrap_or_default();
-        let err_str = err_handle.join().unwrap_or_default();
-        if timed_out {
-            diag_log!(
-                "ADB",
-                "command timed out ({}ms): {:?}",
-                timeout_ms,
-                args.iter().take(4).collect::<Vec<_>>()
-            );
-        }
-        (code, out_str, err_str)
+        self.transport.run_adb(args, timeout_ms)
     }
 
     pub fn shell(&self, cmd: &str, timeout_ms: u64) -> (i32, String, String) {
@@ -408,62 +638,19 @@ impl DeviceController {
     }
 
     pub(crate) fn shell_at(&self, addr: &str, cmd: &str, timeout_ms: u64) -> (i32, String, String) {
-        if !addr.is_empty() {
-            match adb_proto::shell_v2(addr, cmd, timeout_ms) {
-                Ok(res) => return res,
-                Err(AdbProtoErr::Fail(msg)) => {
-                    let lower = msg.to_ascii_lowercase();
-                    if lower.contains("not found") || lower.contains("offline") || lower.contains("closed") {
-                        return (-1, String::new(), msg);
-                    }
-                    // Older adb server without shell,v2 support -> fall back to adb.exe
-                }
-                Err(AdbProtoErr::Timeout) => {
-                    diag_log!("ADB", "5037 shell timed out ({}ms)", timeout_ms);
-                    return (-1, String::new(), "timeout".to_string());
-                }
-                Err(AdbProtoErr::IncompleteShell(reason)) => {
-                    diag_log!("ADB", "5037 shell interrupted: {}", reason);
-                    return (-1, String::new(), reason);
-                }
-                Err(AdbProtoErr::ServerUnavailable) | Err(AdbProtoErr::Io(_)) => {
-                    // ADB daemon not started yet or transient error -> fall back to adb.exe
-                }
-            }
-        }
-        self.run_adb(&["-s", addr, "shell", cmd], timeout_ms)
+        self.transport.shell_at(addr, cmd, timeout_ms)
     }
 
-    fn query_device_state(&self, addr: &str, timeout_ms: u64) -> String {
-        match adb_proto::get_state(addr, timeout_ms) {
-            Ok(st) => st,
-            Err(AdbProtoErr::Fail(_)) => String::new(),
-            Err(_) => self.run_adb(&["-s", addr, "get-state"], timeout_ms).1,
-        }
+    fn query_device_state(&self, addr: &str, timeout_ms: u64) -> DeviceState {
+        self.transport.query_state(addr, timeout_ms)
     }
 
     fn adb_connect_raw(&self, addr: &str, timeout_ms: u64) -> (String, String) {
-        match adb_proto::connect(addr, timeout_ms) {
-            Ok(out) => (out, String::new()),
-            Err(AdbProtoErr::Fail(msg)) => (String::new(), msg),
-            Err(AdbProtoErr::Timeout) => {
-                diag_log!("ADB", "5037 connect {} timed out ({}ms)", addr, timeout_ms);
-                (String::new(), "timeout".to_string())
-            }
-            Err(_) => {
-                let (_, out, err) = self.run_adb(&["connect", addr], timeout_ms);
-                (out, err)
-            }
-        }
+        self.transport.connect_raw(addr, timeout_ms)
     }
 
     fn adb_disconnect_raw(&self, addr: &str, timeout_ms: u64) {
-        if matches!(
-            adb_proto::disconnect(addr, timeout_ms),
-            Err(AdbProtoErr::ServerUnavailable) | Err(AdbProtoErr::Io(_))
-        ) {
-            let _ = self.run_adb(&["disconnect", addr], timeout_ms);
-        }
+        self.transport.disconnect_raw(addr, timeout_ms);
     }
 
     pub(crate) fn disconnect_addr(&self, addr: &str) {
@@ -471,73 +658,75 @@ impl DeviceController {
     }
 
     pub(crate) fn is_device_online(&self, addr: &str) -> bool {
-        !addr.trim().is_empty() && self.query_device_state(addr, 600).trim() == "device"
+        !addr.trim().is_empty() && self.query_device_state(addr, 600) == DeviceState::Device
     }
 
     /// Polls `get-state` briefly after `adb connect` so wireless ADB has time to finish
     /// its asynchronous handshake from `offline` -> `device` instead of failing at 0ms.
-    fn wait_until_device(&self, addr: &str, max_wait_ms: u64) -> String {
+    fn wait_until_device(&self, addr: &str, max_wait_ms: u64) -> DeviceState {
         let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
         loop {
             let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
             let st = self.query_device_state(addr, rem_ms.clamp(250, 1000));
-            let trimmed = st.trim();
-            if trimmed == "device" || trimmed == "unauthorized" || Instant::now() >= deadline {
+            if matches!(st, DeviceState::Device | DeviceState::Unauthorized)
+                || Instant::now() >= deadline
+            {
                 return st;
             }
             std::thread::sleep(Duration::from_millis(120));
         }
     }
 
-    /// Lightweight one-shot ADB probe used by LAN scanning: disconnects failed candidates so
-    /// unreachable or proxy-intercepted IPs never accumulate as `offline` zombies in ADB server.
+    /// Lightweight one-shot ADB probe used by LAN scanning: disconnects failed/unauthorized
+    /// candidates so unreachable or proxy-intercepted IPs never accumulate as zombies in ADB server.
     pub(crate) fn probe_adb_addr(&self, addr: &str) -> bool {
-        if self.query_device_state(addr, 800).trim() == "device" {
+        if self.query_device_state(addr, 800) == DeviceState::Device {
             return true;
         }
         let (out, err) = self.adb_connect_raw(addr, 2000);
-        let combined = format!("{} {}", out, err).to_ascii_lowercase();
-        if combined.contains("connected to") || combined.contains("already connected") {
+        if connect_succeeded_text(&out, &err) {
             let st = self.wait_until_device(addr, 450);
-            if st.trim() == "device" {
+            if st == DeviceState::Device {
                 return true;
             }
             self.adb_disconnect_raw(addr, 800);
-            diag_log!("ADB", "probe {} post-state={} (disconnected)", addr, st.trim());
+            diag_log!("ADB", "probe {} post-state={} (disconnected)", addr, st.as_str());
             return false;
+        }
+        let combined = format!("{} {}", out, err).to_ascii_lowercase();
+        if combined.contains("authenticate") || combined.contains("timeout") {
+            self.adb_disconnect_raw(addr, 800);
         }
         false
     }
 
     pub fn test_connect(&self, addr: &str) -> bool {
-        let st = self.query_device_state(addr, 1500);
-        if st.trim() == "device" {
+        if self.query_device_state(addr, 1500) == DeviceState::Device {
             return true;
         }
         let (out, err) = self.adb_connect_raw(addr, 3500);
-        let combined = format!("{} {}", out, err).to_ascii_lowercase();
-        if combined.contains("connected to") || combined.contains("already connected") {
+        if connect_succeeded_text(&out, &err) {
             let st2 = self.wait_until_device(addr, 800);
-            if st2.trim() == "device" {
+            if st2 == DeviceState::Device {
                 return true;
             }
             // Stale half-open / `offline` socket in ADB server: disconnect and retry once cleanly.
-            if st2.trim() != "unauthorized" {
+            // Never disconnect-retry on `unauthorized`, which would dismiss/re-prompt the TV pairing dialog.
+            if st2 != DeviceState::Unauthorized {
                 diag_log!(
                     "ADB",
                     "connect {} post-state={}, retrying after disconnect",
                     addr,
-                    st2.trim()
+                    st2.as_str()
                 );
                 self.adb_disconnect_raw(addr, 1200);
                 let (out2, err2) = self.adb_connect_raw(addr, 3000);
-                let combined2 = format!("{} {}", out2, err2).to_ascii_lowercase();
-                if combined2.contains("connected to") || combined2.contains("already connected") {
+                if connect_succeeded_text(&out2, &err2) {
                     let st3 = self.wait_until_device(addr, 800);
-                    if st3.trim() == "device" {
+                    if st3 == DeviceState::Device {
                         return true;
                     }
-                    diag_log!("ADB", "connect {} retry post-state={}", addr, st3.trim());
+                    diag_log!("ADB", "connect {} retry post-state={}", addr, st3.as_str());
                 }
             } else {
                 diag_log!("ADB", "connect {} post-state=unauthorized", addr);
@@ -573,19 +762,16 @@ impl DeviceController {
         if addr.is_empty() {
             return false;
         }
-        let st = self.query_device_state(&addr, 1500);
-        if st.trim() == "device" {
-            let (rc, echo_out, _) = self.shell("echo ok", 2000);
+        if self.query_device_state(&addr, 1500) == DeviceState::Device {
+            let (rc, echo_out, _) = self.shell_at(&addr, "echo ok", 2000);
             if rc == 0 && echo_out.trim() == "ok" {
                 return true;
             }
         }
         self.adb_disconnect_raw(&addr, 1500);
         let (out, err) = self.adb_connect_raw(&addr, 3500);
-        let combined = format!("{} {}", out, err).to_ascii_lowercase();
-        if combined.contains("connected to") || combined.contains("already connected") {
-            let st2 = self.query_device_state(&addr, 2000);
-            return st2.trim() == "device";
+        if connect_succeeded_text(&out, &err) {
+            return self.wait_until_device(&addr, 800) == DeviceState::Device;
         }
         diag_log!(
             "ADB",
@@ -603,17 +789,18 @@ impl DeviceController {
     }
 
     fn start_daemon_locked(&self, guard: &mut Option<DaemonProc>) -> bool {
-        if let Some(ref mut d) = *guard {
-            if matches!(d.child.try_wait(), Ok(None)) {
+        if let Some(ref d) = *guard {
+            if d.is_running() {
                 return true;
             }
         }
-        *guard = None;
+        // Always clear `daemon_alive` when dropping an exited child so the idle timer never spins at 1ms.
+        self.clear_daemon_locked(guard);
         if !self.adb_path.exists() {
             return false;
         }
         let addr = self.tv_address();
-        if self.query_device_state(&addr, 600).trim() != "device" {
+        if self.query_device_state(&addr, 600) != DeviceState::Device {
             return false;
         }
         self.ensure_jars_deployed();
@@ -636,22 +823,52 @@ impl DeviceController {
 
         let Some(stdin) = child.stdin.take() else {
             let _ = child.kill();
+            let _ = child.wait();
             return false;
         };
         let Some(stdout_raw) = child.stdout.take() else {
             let _ = child.kill();
+            let _ = child.wait();
             return false;
         };
-        let mut stdout = BufReader::new(stdout_raw);
-        let mut ready_line = String::new();
-        if stdout.read_line(&mut ready_line).unwrap_or(0) > 0 && ready_line.trim() == "READY" {
+
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout_raw);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(line.clone()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+        if let Ok(mut ch) = self.daemon_child.lock() {
+            *ch = Some(Arc::clone(&child_arc));
+        }
+
+        let ready_line = rx
+            .recv_timeout(Duration::from_millis(DAEMON_READY_TIMEOUT_MS))
+            .unwrap_or_default();
+        if ready_line.trim() == "READY" {
             self.daemon_fail_logged.store(false, Ordering::Relaxed);
-            *guard = Some(DaemonProc { child, stdin, stdout });
+            *guard = Some(DaemonProc {
+                child: child_arc,
+                stdin,
+                lines_rx: rx,
+            });
             self.daemon_alive.store(true, Ordering::Release);
             true
         } else {
-            let _ = child.kill();
-            let _ = child.wait();
+            drop(stdin);
+            kill_shared_child(&self.daemon_child);
             if !self.daemon_fail_logged.swap(true, Ordering::Relaxed) {
                 diag_log!(
                     "ADB",
@@ -673,15 +890,15 @@ impl DeviceController {
                 return Some(resp);
             }
         }
-        // Retry once after restarting dead pipe
-        if let Some(d) = guard.take() {
-            self.daemon_alive.store(false, Ordering::Release);
-            d.shutdown();
-        }
+        // Retry once after restarting dead/timed-out pipe
+        self.clear_daemon_locked(&mut guard);
         if self.start_daemon_locked(&mut guard) {
             if let Some(ref mut d) = *guard {
-                return d.send_cmd(cmd);
+                if let Some(resp) = d.send_cmd(cmd) {
+                    return Some(resp);
+                }
             }
+            self.clear_daemon_locked(&mut guard);
         }
         None
     }
@@ -705,27 +922,12 @@ impl DeviceController {
                     || q.stop_daemon;
 
                 if !has_work {
-                    let daemon_alive = self.daemon_alive.load(Ordering::Acquire);
-
-                    let wait_dur = if let Some((_, at)) = pending_bl_sync {
-                        let now = Instant::now();
-                        if now >= at {
-                            Duration::from_millis(1)
-                        } else {
-                            at - now
-                        }
-                    } else if daemon_alive && !self.keep_warm.load(Ordering::Acquire) {
-                        let elapsed = last_activity.elapsed();
-                        let idle = Duration::from_secs(DAEMON_IDLE_SECS);
-                        if elapsed >= idle {
-                            Duration::from_millis(1)
-                        } else {
-                            idle - elapsed
-                        }
-                    } else {
-                        Duration::from_secs(60)
-                    };
-
+                    let wait_dur = compute_slider_idle_wait(
+                        pending_bl_sync,
+                        self.daemon_alive.load(Ordering::Acquire),
+                        self.keep_warm.load(Ordering::Acquire),
+                        last_activity,
+                    );
                     let (guard_after, _) = match self.cv.wait_timeout(q, wait_dur) {
                         Ok(r) => r,
                         Err(_) => return,
@@ -738,10 +940,7 @@ impl DeviceController {
 
             if task.stop_daemon {
                 if let Ok(mut g) = self.daemon.lock() {
-                    if let Some(d) = g.take() {
-                        self.daemon_alive.store(false, Ordering::Release);
-                        d.shutdown();
-                    }
+                    self.clear_daemon_locked(&mut g);
                 }
                 pending_bl_sync = None;
                 continue;
@@ -760,14 +959,9 @@ impl DeviceController {
                 let mut cur = self.cached_bl.load(Ordering::Relaxed);
                 if !(0..=100).contains(&cur) {
                     if let Some(resp) = self.daemon_cmd("G") {
-                        let mut parts = resp.split_whitespace();
-                        if parts.next() == Some("G") {
-                            if let Some(Ok(bl)) = parts.next().map(|s| s.parse::<i32>()) {
-                                if (0..=100).contains(&bl) {
-                                    cur = bl;
-                                    self.cached_bl.store(bl, Ordering::Relaxed);
-                                }
-                            }
+                        if let (Some(bl), _) = parse_daemon_get_reply(&resp) {
+                            cur = bl;
+                            self.cached_bl.store(bl, Ordering::Relaxed);
                         }
                     }
                 }
@@ -793,6 +987,8 @@ impl DeviceController {
             }
 
             if let Some(v) = task.backlight {
+                // Cancel any stale hotkey-scheduled sync so an older level cannot overwrite a live drag.
+                pending_bl_sync = None;
                 last_bl_used_mtk = self.write_backlight_fast(v);
                 last_activity = Instant::now();
             }
@@ -822,10 +1018,7 @@ impl DeviceController {
                 && last_activity.elapsed() >= Duration::from_secs(DAEMON_IDLE_SECS)
             {
                 if let Ok(mut g) = self.daemon.lock() {
-                    if let Some(d) = g.take() {
-                        self.daemon_alive.store(false, Ordering::Release);
-                        d.shutdown();
-                    }
+                    self.clear_daemon_locked(&mut g);
                 }
             }
         }
@@ -893,21 +1086,17 @@ impl DeviceController {
         if let Ok(mut g) = self.daemon.lock() {
             if let Some(ref mut d) = *g {
                 if let Some(resp) = d.send_cmd("G") {
-                    let mut parts = resp.split_whitespace();
-                    if parts.next() == Some("G") {
-                        if let Some(Ok(bl)) = parts.next().map(|s| s.parse::<i32>()) {
-                            if (0..=100).contains(&bl) {
-                                st.backlight = Some(bl);
-                                self.cached_bl.store(bl, Ordering::Relaxed);
-                            }
-                        }
-                        if let Some(Ok(vol)) = parts.next().map(|s| s.parse::<i32>()) {
-                            if (0..=100).contains(&vol) {
-                                st.volume = Some(vol);
-                            }
-                        }
-                        got_fast = st.backlight.is_some() && st.volume.is_some();
+                    let (bl, vol) = parse_daemon_get_reply(&resp);
+                    if let Some(bl) = bl {
+                        st.backlight = Some(bl);
+                        self.cached_bl.store(bl, Ordering::Relaxed);
                     }
+                    if let Some(vol) = vol {
+                        st.volume = Some(vol);
+                    }
+                    got_fast = st.backlight.is_some() && st.volume.is_some();
+                } else {
+                    self.clear_daemon_locked(&mut g);
                 }
             }
         }
@@ -919,8 +1108,13 @@ impl DeviceController {
              echo VOL=$(cmd media_session volume --stream 3 --get 2>/dev/null | grep -oE 'volume is [0-9]+' | grep -oE '[0-9]+')");
         }
 
-        let (rc, out, _) = self.shell(&cmd, 4500);
+        let (rc, out, err) = self.shell(&cmd, 4500);
         if rc != 0 {
+            if rc < 0 {
+                // Local ADB server had a stale `device` cache while the live transport failed.
+                diag_log!("ADB", "query_status transport failure rc={} err={}", rc, err.trim());
+                st.connected = false;
+            }
             return st;
         }
 
@@ -1022,27 +1216,46 @@ impl DeviceController {
         std::thread::spawn(move || dev.stop_persistent_shell());
     }
 
+    /// Dispatches fast key/voice shell commands through a single bounded worker thread
+    /// instead of spawning a fresh OS thread on every keypress.
     fn send_shell_cmd_fast(self: &Arc<Self>, cmd: String) {
-        let dev = Arc::clone(self);
-        std::thread::spawn(move || {
-            let mut sent = false;
-            if let Ok(mut guard) = dev.shell.lock() {
-                dev.ensure_persistent_shell_locked(&mut guard);
-                if let Some(ps) = guard.as_mut() {
-                    let line = format!("{}\n", cmd);
-                    if ps.stdin.write_all(line.as_bytes()).is_ok() && ps.stdin.flush().is_ok() {
-                        sent = true;
-                    } else if let Some(mut failed) = guard.take() {
-                        drop(failed.stdin);
-                        let _ = failed.child.kill();
-                        let _ = failed.child.wait();
+        let tx = {
+            let Ok(mut slot) = self.fast_cmd_tx.lock() else {
+                return;
+            };
+            if let Some(ref existing) = *slot {
+                existing.clone()
+            } else {
+                let (tx, rx) = mpsc::sync_channel::<String>(FAST_SHELL_QUEUE_CAP);
+                let dev = Arc::clone(self);
+                std::thread::spawn(move || {
+                    while let Ok(line_cmd) = rx.recv() {
+                        let mut sent = false;
+                        if let Ok(mut guard) = dev.shell.lock() {
+                            dev.ensure_persistent_shell_locked(&mut guard);
+                            if let Some(ps) = guard.as_mut() {
+                                let line = format!("{}\n", line_cmd);
+                                if ps.stdin.write_all(line.as_bytes()).is_ok()
+                                    && ps.stdin.flush().is_ok()
+                                {
+                                    sent = true;
+                                } else if let Some(mut failed) = guard.take() {
+                                    drop(failed.stdin);
+                                    let _ = failed.child.kill();
+                                    let _ = failed.child.wait();
+                                }
+                            }
+                        }
+                        if !sent {
+                            let _ = dev.shell(&line_cmd, 2500);
+                        }
                     }
-                }
+                });
+                *slot = Some(tx.clone());
+                tx
             }
-            if !sent {
-                let _ = dev.shell(&cmd, 2500);
-            }
-        });
+        };
+        let _ = tx.try_send(cmd);
     }
 
     pub fn send_tv_key_fast(self: &Arc<Self>, keycode: i32) {
@@ -1054,5 +1267,206 @@ impl DeviceController {
             "am start-service -n com.xiaomi.voicecontrol/.VoiceControlService -a com.xiaomi.mitv.voice.ONBOARD_MIC_START >/dev/null 2>&1"
                 .to_string(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct FakeAdbTransport {
+        states: Mutex<VecDeque<DeviceState>>,
+        connects: Mutex<VecDeque<(String, String)>>,
+        shells: Mutex<VecDeque<(i32, String, String)>>,
+        disconnects: Mutex<Vec<String>>,
+    }
+
+    impl FakeAdbTransport {
+        fn new(
+            states: Vec<DeviceState>,
+            connects: Vec<(&str, &str)>,
+            shells: Vec<(i32, &str, &str)>,
+        ) -> Self {
+            Self {
+                states: Mutex::new(states.into()),
+                connects: Mutex::new(
+                    connects
+                        .into_iter()
+                        .map(|(o, e)| (o.to_string(), e.to_string()))
+                        .collect(),
+                ),
+                shells: Mutex::new(
+                    shells
+                        .into_iter()
+                        .map(|(rc, o, e)| (rc, o.to_string(), e.to_string()))
+                        .collect(),
+                ),
+                disconnects: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AdbTransport for FakeAdbTransport {
+        fn query_state(&self, _addr: &str, _timeout_ms: u64) -> DeviceState {
+            self.states
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(DeviceState::Unknown)
+        }
+
+        fn connect_raw(&self, _addr: &str, _timeout_ms: u64) -> (String, String) {
+            self.connects
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| (String::new(), "refused".to_string()))
+        }
+
+        fn disconnect_raw(&self, addr: &str, _timeout_ms: u64) {
+            self.disconnects.lock().unwrap().push(addr.to_string());
+        }
+
+        fn shell_at(&self, _addr: &str, _cmd: &str, _timeout_ms: u64) -> (i32, String, String) {
+            self.shells
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((-1, String::new(), "eof".to_string()))
+        }
+
+        fn run_adb(&self, _args: &[&str], _timeout_ms: u64) -> (i32, String, String) {
+            (-1, String::new(), "not used".to_string())
+        }
+    }
+
+    fn make_test_controller(fake: Arc<FakeAdbTransport>) -> DeviceController {
+        let mut cfg = AppConfig::load(std::env::temp_dir().join("mikvm_adb_unit_nonexistent.ini"));
+        let _ = std::fs::remove_file(&cfg.path);
+        cfg.tv_address = "192.168.1.200:5555".to_string();
+        DeviceController::with_transport(
+            PathBuf::from("nonexistent_adb.exe"),
+            PathBuf::from("nonexistent_assets"),
+            Arc::new(Mutex::new(cfg)),
+            fake,
+        )
+    }
+
+    #[test]
+    fn parse_device_state_detects_unauthorized_in_stderr_or_fail() {
+        assert_eq!(parse_device_state("device\n", ""), DeviceState::Device);
+        assert_eq!(
+            parse_device_state("", "device unauthorized.\nThis adb server's $ADB_VENDOR_KEYS"),
+            DeviceState::Unauthorized
+        );
+        assert_eq!(parse_device_state("", "device offline"), DeviceState::Offline);
+        assert_eq!(parse_device_state("", "device not found"), DeviceState::Unknown);
+    }
+
+    #[test]
+    fn test_connect_waits_for_wireless_handshake_and_preserves_unauthorized_prompt() {
+        // 1. Transitions offline -> device during handshake without disconnecting
+        let fake_ok = Arc::new(FakeAdbTransport::new(
+            vec![DeviceState::Offline, DeviceState::Offline, DeviceState::Device],
+            vec![("connected to 192.168.1.200:5555", "")],
+            vec![],
+        ));
+        let dev_ok = make_test_controller(Arc::clone(&fake_ok));
+        assert!(dev_ok.test_connect("192.168.1.200:5555"));
+        assert!(fake_ok.disconnects.lock().unwrap().is_empty());
+
+        // 2. Unauthorized stops immediately without disconnect-retrying (preserves TV dialog)
+        let fake_unauth = Arc::new(FakeAdbTransport::new(
+            vec![DeviceState::Unknown, DeviceState::Unauthorized],
+            vec![("connected to 192.168.1.200:5555", "")],
+            vec![],
+        ));
+        let dev_unauth = make_test_controller(Arc::clone(&fake_unauth));
+        assert!(!dev_unauth.test_connect("192.168.1.200:5555"));
+        assert!(fake_unauth.disconnects.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconnect_force_waits_for_wireless_handshake_instead_of_0ms_fail() {
+        let fake = Arc::new(FakeAdbTransport::new(
+            vec![DeviceState::Offline, DeviceState::Offline, DeviceState::Device],
+            vec![("connected to 192.168.1.200:5555", "")],
+            vec![],
+        ));
+        let dev = make_test_controller(Arc::clone(&fake));
+        assert!(dev.reconnect_force());
+        assert_eq!(fake.disconnects.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn probe_adb_addr_disconnects_auth_failure_and_timeout_zombies() {
+        let fake = Arc::new(FakeAdbTransport::new(
+            vec![DeviceState::Unknown, DeviceState::Unknown],
+            vec![
+                ("failed to authenticate to 192.168.1.50:5555", ""),
+                ("", "timeout"),
+            ],
+            vec![],
+        ));
+        let dev = make_test_controller(Arc::clone(&fake));
+        assert!(!dev.probe_adb_addr("192.168.1.50:5555"));
+        assert!(!dev.probe_adb_addr("192.168.1.51:5555"));
+        assert_eq!(
+            *fake.disconnects.lock().unwrap(),
+            vec!["192.168.1.50:5555", "192.168.1.51:5555"]
+        );
+    }
+
+    #[test]
+    fn query_status_clears_connected_when_live_shell_fails_on_stale_cache() {
+        let fake = Arc::new(FakeAdbTransport::new(
+            vec![DeviceState::Device],
+            vec![],
+            vec![(-1, "", "timeout")],
+        ));
+        let dev = make_test_controller(fake);
+        let st = dev.query_status();
+        assert!(!st.connected);
+    }
+
+    #[test]
+    fn switch_source_confirms_live_focus_and_updates_auto_pc_source() {
+        let fake = Arc::new(FakeAdbTransport::new(
+            vec![],
+            vec![],
+            vec![
+                (0, "Starting: Intent", ""),
+                (
+                    0,
+                    "SRC=23\nDisplay #0:\nmCurrentFocus=Window{u0 com.xiaomi.mitv.tvplayer/.ExternalSourceActivity}",
+                    "",
+                ),
+            ],
+        ));
+        let dev = make_test_controller(fake);
+        assert_eq!(dev.resolve_pc_source(), SignalSource::Dp);
+        dev.switch_source("192.168.1.200:5555", SignalSource::Hdmi1)
+            .expect("HDMI1 switch should confirm");
+        assert_eq!(dev.resolve_pc_source(), SignalSource::Hdmi1);
+    }
+
+    #[test]
+    fn clearing_dead_daemon_resets_daemon_alive_and_prevents_1ms_idle_spin() {
+        let fake = Arc::new(FakeAdbTransport::new(vec![], vec![], vec![]));
+        let dev = make_test_controller(fake);
+        dev.daemon_alive.store(true, Ordering::Release);
+        {
+            let mut g = dev.daemon.lock().unwrap();
+            dev.clear_daemon_locked(&mut g);
+        }
+        assert!(!dev.daemon_alive.load(Ordering::Acquire));
+        let old = Instant::now() - Duration::from_secs(DAEMON_IDLE_SECS + 10);
+        assert_eq!(
+            compute_slider_idle_wait(None, dev.daemon_alive.load(Ordering::Acquire), false, old),
+            Duration::from_secs(60)
+        );
+        assert_eq!(parse_daemon_get_reply("G 45 80"), (Some(45), Some(80)));
+        assert_eq!(parse_daemon_get_reply("G -1 120"), (None, None));
     }
 }

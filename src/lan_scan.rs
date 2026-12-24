@@ -4,7 +4,7 @@ use crate::sys_dll::SystemDll;
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -12,6 +12,28 @@ const WORKER_COUNT: usize = 32;
 const CONNECT_TIMEOUT_MS: u64 = 220;
 const BANNER_TIMEOUT_MS: u64 = 350;
 const MAX_SUBNETS: usize = 3;
+const MIB_IPADDR_DISCONNECTED: u16 = 0x0008;
+const MIB_IPADDR_DELETED: u16 = 0x0040;
+
+static REDISCOVER_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct RediscoverGuard;
+
+impl RediscoverGuard {
+    fn try_acquire() -> Option<Self> {
+        if REDISCOVER_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+
+impl Drop for RediscoverGuard {
+    fn drop(&mut self) {
+        REDISCOVER_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredDevice {
@@ -72,15 +94,20 @@ fn enumerate_local_private_ipv4s() -> Vec<Ipv4Addr> {
             let mut size: u32 = 0;
             let _ = get_table(std::ptr::null_mut(), &mut size, 0);
             if size >= 4 && size <= 1024 * 1024 {
-                let mut buf = vec![0u8; size as usize];
-                if get_table(buf.as_mut_ptr(), &mut size, 0) == 0 {
-                    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                // Allocate as `Vec<u32>` so the buffer is guaranteed 4-byte aligned for PMIB_IPADDRTABLE.
+                let mut words = vec![0u32; (size as usize).div_ceil(4)];
+                let byte_len = words.len() * 4;
+                if get_table(words.as_mut_ptr() as *mut u8, &mut size, 0) == 0 {
+                    let count = words[0] as usize;
                     let row_sz = std::mem::size_of::<MibIpAddrRow>();
-                    let max_rows = (buf.len().saturating_sub(4)) / row_sz;
+                    let max_rows = (byte_len.saturating_sub(4)) / row_sz;
                     let n = count.min(max_rows);
-                    let base = buf.as_ptr().add(4) as *const MibIpAddrRow;
+                    let base = (words.as_ptr() as *const u8).add(4) as *const MibIpAddrRow;
                     for i in 0..n {
                         let row = std::ptr::read_unaligned(base.add(i));
+                        if (row.w_type & (MIB_IPADDR_DISCONNECTED | MIB_IPADDR_DELETED)) != 0 {
+                            continue;
+                        }
                         let ip = Ipv4Addr::from(row.dw_addr.to_ne_bytes());
                         if is_private_ipv4(ip) && !out.contains(&ip) {
                             out.push(ip);
@@ -216,8 +243,14 @@ fn build_adb_cnxn_probe() -> [u8; 31] {
     pkt
 }
 
-fn is_adb_banner_magic(magic: &[u8]) -> bool {
-    magic.len() >= 4 && (&magic[..4] == b"CNXN" || &magic[..4] == b"AUTH")
+fn is_adb_banner_header(hdr: &[u8; 24]) -> bool {
+    let cmd_bytes = &hdr[0..4];
+    if cmd_bytes != b"CNXN" && cmd_bytes != b"AUTH" {
+        return false;
+    }
+    let cmd = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let magic = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    magic == !cmd
 }
 
 /// Returns `(tcp_connected, has_valid_adb_banner)`.
@@ -233,8 +266,8 @@ fn probe_adb_banner_at(sa: SocketAddr) -> (bool, bool) {
     if stream.write_all(&probe).is_err() {
         return (true, false);
     }
-    let mut hdr = [0u8; 4];
-    let ok = stream.read_exact(&mut hdr).is_ok() && is_adb_banner_magic(&hdr);
+    let mut hdr = [0u8; 24];
+    let ok = stream.read_exact(&mut hdr).is_ok() && is_adb_banner_header(&hdr);
     (true, ok)
 }
 
@@ -329,13 +362,9 @@ fn identify_adb_host(
     let addr = format!("{}:{}", ip, port);
     let adb_ready = dev.probe_adb_addr(&addr);
     let (label, is_xiaomi, is_tv_model) = if adb_ready {
-        let (_, out, _) = dev.run_adb(
-            &[
-                "-s",
-                &addr,
-                "shell",
-                "echo \"$(getprop ro.product.model)|$(getprop ro.product.manufacturer)|$(getprop ro.product.device)\"",
-            ],
+        let (_, out, _) = dev.shell_at(
+            &addr,
+            "echo \"$(getprop ro.product.model)|$(getprop ro.product.manufacturer)|$(getprop ro.product.device)\"",
             2000,
         );
         classify_adb_props(&out)
@@ -413,6 +442,10 @@ pub fn rediscover_xiaomi_tv<F>(
 where
     F: Fn() -> bool + Send + Sync + 'static,
 {
+    let Some(_single_flight) = RediscoverGuard::try_acquire() else {
+        diag_log!("SCAN", "rediscover skipped (another LAN scan already in progress)");
+        return None;
+    };
     let (old_ip, port) = extract_hint_ipv4_and_port(old_addr);
     let locals = enumerate_local_private_ipv4s();
     let prefixes = build_subnet_prefixes(&locals, old_ip);
@@ -457,14 +490,18 @@ where
     None
 }
 
-/// Persists a newly rediscovered TV address into `config.ini` and clears stale ADB/daemon caches.
+/// Persists a newly rediscovered TV address into `config.ini` and clears stale ADB/daemon caches,
+/// guarded by CAS against `expected_old_addr` so a manual Settings save during the scan is never overwritten.
 pub fn apply_rediscovered_address(
     cfg: &Arc<Mutex<AppConfig>>,
     dev: &Arc<DeviceController>,
+    expected_old_addr: &str,
     found: &DiscoveredDevice,
 ) -> bool {
     let updated = if let Ok(mut c) = cfg.lock() {
-        if c.tv_address != found.addr {
+        if c.tv_address.eq_ignore_ascii_case(expected_old_addr.trim())
+            && !c.tv_address.eq_ignore_ascii_case(&found.addr)
+        {
             c.tv_address = found.addr.clone();
             c.save();
             true
@@ -543,12 +580,18 @@ mod tests {
         let pkt = build_adb_cnxn_probe();
         assert_eq!(&pkt[0..4], b"CNXN");
         assert_eq!(&pkt[24..31], b"host::\0");
-        assert!(is_adb_banner_magic(b"CNXN"));
-        assert!(is_adb_banner_magic(b"AUTH"));
-        assert!(!is_adb_banner_magic(b"HTTP"));
-        assert!(!is_adb_banner_magic(b""));
 
-        // 1. Simulated real ADB daemon replying with AUTH
+        let mut auth_hdr = [0u8; 24];
+        let auth_cmd = u32::from_le_bytes(*b"AUTH");
+        auth_hdr[0..4].copy_from_slice(&auth_cmd.to_le_bytes());
+        auth_hdr[20..24].copy_from_slice(&(!auth_cmd).to_le_bytes());
+        assert!(is_adb_banner_header(&auth_hdr));
+
+        let mut bad_magic = auth_hdr;
+        bad_magic[20] ^= 0xFF;
+        assert!(!is_adb_banner_header(&bad_magic));
+
+        // 1. Simulated real ADB daemon replying with valid 24-byte AUTH header
         let listener_adb = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr_adb = listener_adb.local_addr().unwrap();
         let t1 = std::thread::spawn(move || {
@@ -556,17 +599,28 @@ mod tests {
             let mut req = [0u8; 31];
             s.read_exact(&mut req).unwrap();
             assert_eq!(&req[0..4], b"CNXN");
-            s.write_all(b"AUTH\x01\x00\x00\x00").unwrap();
+            s.write_all(&auth_hdr).unwrap();
         });
         assert_eq!(probe_adb_banner_at(addr_adb), (true, true));
         t1.join().unwrap();
 
-        // 2. Simulated TUN / proxy accepting TCP then closing without ADB banner
+        // 2. Simulated text service starting with "AUTH" but lacking valid ADB magic checksum
+        let listener_fake = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_fake = listener_fake.local_addr().unwrap();
+        let t_fake = std::thread::spawn(move || {
+            let (mut s, _) = listener_fake.accept().unwrap();
+            let mut req = [0u8; 31];
+            let _ = s.read_exact(&mut req);
+            let _ = s.write_all(b"AUTH PLAIN NOT_AN_ADB_HEADER");
+        });
+        assert_eq!(probe_adb_banner_at(addr_fake), (true, false));
+        t_fake.join().unwrap();
+
+        // 3. Simulated TUN / proxy accepting TCP then closing without ADB banner
         let listener_tun = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr_tun = listener_tun.local_addr().unwrap();
         let t2 = std::thread::spawn(move || {
             let (_s, _) = listener_tun.accept().unwrap();
-            // Drop immediately without sending ADB banner
         });
         assert_eq!(probe_adb_banner_at(addr_tun), (true, false));
         t2.join().unwrap();
@@ -664,5 +718,38 @@ mod tests {
             adb_ready: true,
         }];
         assert_eq!(select_rediscovered_tv(&phone_only, "192.168.1.200:5555"), None);
+    }
+
+    #[test]
+    fn rediscover_guard_serializes_and_cas_preserves_manual_settings_save() {
+        let g = RediscoverGuard::try_acquire().expect("first acquire succeeds");
+        assert!(RediscoverGuard::try_acquire().is_none());
+        drop(g);
+        assert!(RediscoverGuard::try_acquire().is_some());
+
+        let path = std::env::temp_dir().join(format!("mikvm_cas_{}.ini", std::process::id()));
+        let mut cfg = AppConfig::load(path.clone());
+        cfg.tv_address = "192.168.1.210:5555".to_string(); // user manually changed from .200 -> .210
+        let cfg = Arc::new(Mutex::new(cfg));
+        let dev = Arc::new(DeviceController::new(
+            std::path::PathBuf::from("nonexistent_adb.exe"),
+            std::path::PathBuf::from("nonexistent_assets"),
+            Arc::clone(&cfg),
+        ));
+        let found = DiscoveredDevice {
+            addr: "192.168.1.205:5555".into(),
+            label: "MiTV-MFFU1".into(),
+            is_xiaomi: true,
+            is_tv_model: true,
+            adb_ready: true,
+        };
+        // Stale scan for .200 must NOT overwrite user's manual .210
+        assert!(!apply_rediscovered_address(&cfg, &dev, "192.168.1.200:5555", &found));
+        assert_eq!(cfg.lock().unwrap().tv_address, "192.168.1.210:5555");
+
+        // Matching expected_old_addr updates cleanly
+        assert!(apply_rediscovered_address(&cfg, &dev, "192.168.1.210:5555", &found));
+        assert_eq!(cfg.lock().unwrap().tv_address, "192.168.1.205:5555");
+        let _ = std::fs::remove_file(&path);
     }
 }

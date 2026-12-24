@@ -434,15 +434,35 @@ impl ScrcpyControlClient {
                     let _ = st.set_nodelay(true);
                     let _ = st.set_read_timeout(Some(Duration::from_millis(250)));
                     let mut dummy = [0u8; 1];
-                    match st.read(&mut dummy) {
-                        Ok(1) => {
-                            let _ = st.set_read_timeout(None);
-                            stream_opt = Some(st);
+                    // Once scrcpy-server accepts the sole control socket, TimedOut/WouldBlock on
+                    // the 250ms read slice means the server is still initializing — keep `st` open
+                    // instead of dropping it and killing the server.
+                    let mut accepted = false;
+                    while Instant::now() < deadline {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            exited_early = true;
                             break;
                         }
-                        _ => {
-                            drop(st);
+                        match st.read(&mut dummy) {
+                            Ok(1) if dummy[0] == 0 => {
+                                let _ = st.set_read_timeout(None);
+                                stream_opt = Some(st);
+                                accepted = true;
+                                break;
+                            }
+                            Err(ref e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                                ) =>
+                            {
+                                continue;
+                            }
+                            _ => break,
                         }
+                    }
+                    if accepted || exited_early {
+                        break;
                     }
                 }
                 std::thread::sleep(Duration::from_millis(40));
@@ -627,6 +647,68 @@ impl ScrcpyControlClient {
         });
     }
 
+    fn run_teardown(
+        was_alive: bool,
+        socket: Arc<TcpStream>,
+        child_slot: Arc<Mutex<Option<Child>>>,
+        writer_done: Arc<(Mutex<bool>, Condvar)>,
+        adb_path: PathBuf,
+        tv_addr: String,
+        local_port: u16,
+        forward_timeout_ms: u64,
+    ) {
+        if was_alive {
+            // Wait up to 180ms for the writer thread to finish flushing release + UHID_DESTROY
+            let (lock, cv) = &*writer_done;
+            let deadline = Instant::now() + Duration::from_millis(180);
+            if let Ok(mut done) = lock.lock() {
+                while !*done {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match cv.wait_timeout(done, rem) {
+                        Ok((g, _)) => done = g,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        let _ = socket.shutdown(Shutdown::Both);
+
+        if let Ok(mut cg) = child_slot.lock() {
+            if let Some(mut ch) = cg.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+
+        let local_spec = format!("tcp:{}", local_port);
+        if let Ok(mut fwd) = Command::new(&adb_path)
+            .args(["-s", &tv_addr, "forward", "--remove", &local_spec])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            let deadline = Instant::now() + Duration::from_millis(forward_timeout_ms);
+            loop {
+                match fwd.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = fwd.kill();
+                            let _ = fwd.wait();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+    }
+
     /// Non-blocking teardown safe to call directly on the UI thread (<0.1ms):
     /// signals the writer thread to release inputs & destroy UHID, then finishes socket shutdown,
     /// child kill, and `adb forward --remove` asynchronously on a short-lived background thread.
@@ -642,57 +724,48 @@ impl ScrcpyControlClient {
         let local_port = self.local_port;
 
         std::thread::spawn(move || {
-            if was_alive {
-                // Wait up to 180ms for the writer thread to finish flushing release + UHID_DESTROY
-                let (lock, cv) = &*writer_done;
-                let deadline = Instant::now() + Duration::from_millis(180);
-                if let Ok(mut done) = lock.lock() {
-                    while !*done {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        match cv.wait_timeout(done, rem) {
-                            Ok((g, _)) => done = g,
-                            Err(_) => break,
-                        }
-                    }
-                }
-            }
-            let _ = socket.shutdown(Shutdown::Both);
-
-            if let Ok(mut cg) = child_slot.lock() {
-                if let Some(mut ch) = cg.take() {
-                    let _ = ch.kill();
-                    let _ = ch.wait();
-                }
-            }
-
-            let local_spec = format!("tcp:{}", local_port);
-            if let Ok(mut fwd) = Command::new(&adb_path)
-                .args(["-s", &tv_addr, "forward", "--remove", &local_spec])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-            {
-                let deadline = Instant::now() + Duration::from_millis(2000);
-                loop {
-                    match fwd.try_wait() {
-                        Ok(Some(_)) | Err(_) => break,
-                        Ok(None) => {
-                            if Instant::now() >= deadline {
-                                let _ = fwd.kill();
-                                let _ = fwd.wait();
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                    }
-                }
-            }
+            Self::run_teardown(
+                was_alive,
+                socket,
+                child_slot,
+                writer_done,
+                adb_path,
+                tv_addr,
+                local_port,
+                2000,
+            );
         });
+    }
+
+    /// Bounded synchronous teardown used strictly on process exit so `adb forward --remove`
+    /// and UHID cleanup complete before `ExitProcess` terminates detached threads.
+    pub fn close_sync(&self) {
+        let was_alive = self.notifier.mark_user_closed();
+        self.queue.request_shutdown();
+        Self::run_teardown(
+            was_alive,
+            Arc::clone(&self.socket),
+            Arc::clone(&self.server_child),
+            Arc::clone(&self.writer_done),
+            self.adb_path.clone(),
+            self.tv_addr.clone(),
+            self.local_port,
+            600,
+        );
+    }
+}
+
+impl Drop for ScrcpyControlClient {
+    fn drop(&mut self) {
+        self.notifier.mark_user_closed();
+        self.queue.request_shutdown();
+        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Ok(mut cg) = self.server_child.lock() {
+            if let Some(mut ch) = cg.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
     }
 }
 
@@ -1245,5 +1318,83 @@ mod tests {
         let mut extreme = Vec::new();
         append_uhid_mouse_motion(&mut extreme, 0, i32::MIN, i32::MAX);
         assert_eq!(extreme.len(), MAX_MOTION_STEPS_PER_CMD * 10);
+    }
+
+    #[test]
+    fn writer_and_reader_loops_roundtrip_over_loopback_and_notify_disconnect_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut srv, _) = listener.accept().unwrap();
+            srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            // Send a TV clipboard message back to the client
+            let clip = b"hello tv";
+            let mut msg = vec![DEV_TYPE_CLIPBOARD];
+            msg.extend_from_slice(&(clip.len() as u32).to_be_bytes());
+            msg.extend_from_slice(clip);
+            srv.write_all(&msg).unwrap();
+
+            // Read all control packets emitted by writer until client shutdown
+            let mut received = Vec::new();
+            let _ = srv.read_to_end(&mut received);
+            received
+        });
+
+        let client_sock = Arc::new(TcpStream::connect(addr).unwrap());
+        let queue = Arc::new(WriteQueue::new());
+        let disconnects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d_ref = Arc::clone(&disconnects);
+        let notifier = Arc::new(DisconnectNotifier::new(move || {
+            d_ref.fetch_add(1, Ordering::SeqCst);
+        }));
+        let received_clip = Arc::new(Mutex::new(Vec::<String>::new()));
+        let c_ref = Arc::clone(&received_clip);
+
+        let w_sock = Arc::clone(&client_sock);
+        let w_q = Arc::clone(&queue);
+        let w_n = Arc::clone(&notifier);
+        let wt = std::thread::spawn(move || device_writer_loop(w_sock, w_q, w_n));
+
+        let r_sock = Arc::clone(&client_sock);
+        let r_q = Arc::clone(&queue);
+        let r_n = Arc::clone(&notifier);
+        let rt = std::thread::spawn(move || {
+            device_reader_loop(r_sock, r_q, r_n, move |txt| {
+                c_ref.lock().unwrap().push(txt);
+            });
+        });
+
+        // Push a key press, then request clean shutdown (must emit ACTION_UP + UHID_DESTROY)
+        assert!(queue.push(WriteCmd::Keycode {
+            action: ACTION_DOWN,
+            keycode: 29,
+            repeat: 0,
+            metastate: 0,
+        }));
+        assert!(queue.push(WriteCmd::MouseButton {
+            mask: MOUSE_BTN_LEFT,
+            down: true,
+        }));
+        // Give reader a moment to receive clipboard before closing
+        for _ in 0..40 {
+            if !received_clip.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(notifier.mark_user_closed());
+        queue.request_shutdown();
+        wt.join().unwrap();
+        let _ = client_sock.shutdown(Shutdown::Both);
+        rt.join().unwrap();
+
+        let wire = server.join().unwrap();
+        assert_eq!(*received_clip.lock().unwrap(), vec!["hello tv"]);
+        assert_eq!(disconnects.load(Ordering::SeqCst), 0);
+        // Must contain TYPE_INJECT_KEYCODE (0), TYPE_UHID_INPUT (13), and trailing TYPE_UHID_DESTROY (14)
+        assert!(wire.contains(&TYPE_INJECT_KEYCODE));
+        assert!(wire.contains(&TYPE_UHID_INPUT));
+        assert_eq!(wire.get(wire.len().saturating_sub(3)), Some(&TYPE_UHID_DESTROY));
     }
 }

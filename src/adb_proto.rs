@@ -71,6 +71,9 @@ fn read_exact_or_err<R: Read>(stream: &mut R, buf: &mut [u8]) -> Result<(), AdbP
 }
 
 fn parse_hex4(bytes: &[u8; 4]) -> Result<usize, AdbProtoErr> {
+    if !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AdbProtoErr::Io("invalid hex4".to_string()));
+    }
     let s = std::str::from_utf8(bytes).map_err(|_| AdbProtoErr::Io("invalid hex4".to_string()))?;
     usize::from_str_radix(s, 16).map_err(|_| AdbProtoErr::Io(format!("bad hex4: {}", s)))
 }
@@ -129,8 +132,14 @@ fn read_shell_v2_packets<R: Read>(
         read_exact_or_err(stream, &mut hdr)?;
         let pkt_id = hdr[0];
         let pkt_len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-        if pkt_len > MAX_FRAME_BYTES {
-            return Err(AdbProtoErr::Io("shell,v2 packet too large".to_string()));
+        if pkt_len > MAX_FRAME_BYTES
+            || stdout
+                .len()
+                .saturating_add(stderr.len())
+                .saturating_add(pkt_len)
+                > MAX_FRAME_BYTES
+        {
+            return Err(AdbProtoErr::Io("shell,v2 output limit exceeded".to_string()));
         }
         let mut payload = vec![0u8; pkt_len];
         if pkt_len > 0 {
@@ -289,5 +298,24 @@ mod tests {
             server.join().unwrap();
             assert!(matches!(result, Err(AdbProtoErr::IncompleteShell(_))));
         }
+    }
+
+    #[test]
+    fn hex4_rejects_signs_and_shell_v2_caps_cumulative_output() {
+        assert!(parse_hex4(b"+005").is_err());
+        assert!(parse_hex4(b"-001").is_err());
+        assert_eq!(parse_hex4(b"001a").unwrap(), 0x1a);
+        assert_eq!(parse_hex4(b"00FF").unwrap(), 0xff);
+
+        // Two packets individually under MAX_FRAME_BYTES whose sum exceeds MAX_FRAME_BYTES
+        let half_plus = (MAX_FRAME_BYTES / 2) + 16;
+        let mut wire = Vec::with_capacity(half_plus * 2 + 32);
+        push_v2_pkt(&mut wire, ID_STDOUT, &vec![b'a'; half_plus]);
+        push_v2_pkt(&mut wire, ID_STDERR, &vec![b'b'; half_plus]);
+        push_v2_pkt(&mut wire, ID_EXIT, &[0]);
+        assert!(matches!(
+            read_shell_v2_packets(&mut &wire[..], |_| Ok(())),
+            Err(AdbProtoErr::Io(_))
+        ));
     }
 }

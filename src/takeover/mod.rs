@@ -495,8 +495,9 @@ impl TakeoverSession {
                     &addr,
                     move || gen_scan.load(Ordering::Acquire) != gen,
                 ) {
-                    if !cancelled() {
-                        crate::lan_scan::apply_rediscovered_address(&cfg_ref, &dev, &found);
+                    if !cancelled()
+                        && crate::lan_scan::apply_rediscovered_address(&cfg_ref, &dev, &addr, &found)
+                    {
                         let notify_ip_updated = |verb: &str| {
                             let raw = Box::into_raw(Box::new(format!(
                                 "检测到电视 IP 变更为 {}（{}），{}",

@@ -103,7 +103,6 @@ const IDM_EXIT: usize = 1007;
 static STATUS_REVISION: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STARTUP_AUTO_SCAN_DONE: AtomicBool = AtomicBool::new(false);
-static REDISCOVER_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
 const DEFAULT_PLACEHOLDER_ADDR: &str = "192.168.1.200:5555";
 
@@ -196,23 +195,18 @@ fn ensure_connected_or_rediscover(
         STARTUP_AUTO_SCAN_DONE.store(true, Ordering::Release);
         return true;
     }
-    if REDISCOVER_IN_PROGRESS.swap(true, Ordering::AcqRel) {
-        return false;
-    }
-    let found = rediscover_xiaomi_tv(dev, old_addr, || false);
-    REDISCOVER_IN_PROGRESS.store(false, Ordering::Release);
-    if let Some(found) = found {
+    if let Some(found) = rediscover_xiaomi_tv(dev, old_addr, || false) {
         STARTUP_AUTO_SCAN_DONE.store(true, Ordering::Release);
-        apply_rediscovered_address(cfg, dev, &found);
-        let notice = Box::into_raw(Box::new(format_rediscover_notice(
-            old_addr,
-            &found.addr,
-            &found.label,
-        ))) as LPARAM;
-        unsafe {
-            PostMessageW(hwnd as HWND, WM_TV_IP_UPDATED, 0, notice);
+        if apply_rediscovered_address(cfg, dev, old_addr, &found) {
+            post_boxed_msg(
+                hwnd as HWND,
+                WM_TV_IP_UPDATED,
+                0,
+                format_rediscover_notice(old_addr, &found.addr, &found.label),
+            );
+            return true;
         }
-        return true;
+        return dev.ensure_connected();
     }
     false
 }
@@ -235,27 +229,21 @@ fn trigger_refresh(silent_if_connected: bool) {
             // onboarding / DHCP IP change), and on every explicit user reconnect click (red dot).
             let allow_startup_scan = !STARTUP_AUTO_SCAN_DONE.swap(true, Ordering::AcqRel);
             let should_scan = !silent_if_connected || allow_startup_scan;
-            if should_scan && !REDISCOVER_IN_PROGRESS.swap(true, Ordering::AcqRel) {
-                let found = rediscover_xiaomi_tv(&dev, &addr, || false);
-                REDISCOVER_IN_PROGRESS.store(false, Ordering::Release);
-                if let Some(found) = found {
-                    apply_rediscovered_address(&cfg, &dev, &found);
-                    let notice = Box::into_raw(Box::new(format_rediscover_notice(
-                        &addr,
-                        &found.addr,
-                        &found.label,
-                    ))) as LPARAM;
-                    unsafe {
-                        PostMessageW(hwnd as HWND, WM_TV_IP_UPDATED, 0, notice);
+            if should_scan {
+                if let Some(found) = rediscover_xiaomi_tv(&dev, &addr, || false) {
+                    if apply_rediscovered_address(&cfg, &dev, &addr, &found) {
+                        post_boxed_msg(
+                            hwnd as HWND,
+                            WM_TV_IP_UPDATED,
+                            0,
+                            format_rediscover_notice(&addr, &found.addr, &found.label),
+                        );
                     }
                     st = dev.query_status();
                 }
             }
         }
-        let boxed = Box::into_raw(Box::new(st)) as LPARAM;
-        unsafe {
-            PostMessageW(hwnd as HWND, WM_STATUS_UPDATED, revision as WPARAM, boxed);
-        }
+        post_boxed_msg(hwnd as HWND, WM_STATUS_UPDATED, revision as WPARAM, st);
     });
 }
 
