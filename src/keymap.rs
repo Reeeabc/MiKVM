@@ -391,6 +391,9 @@ fn shortcut_warning(action: KeyAction, chord: KeyChord) -> Option<ShortcutWarnin
 }
 
 fn validate_chord(chord: KeyChord) -> Result<(), &'static str> {
+    if chord.vk == 0 || chord.vk >= 0xFF || (0x01..=0x06).contains(&chord.vk) {
+        return Err("无效或不可按出的按键代码");
+    }
     if chord.mods & MOD_WIN != 0 {
         return Err("暂不支持 Win 组合键");
     }
@@ -415,9 +418,19 @@ fn validate_chord(chord: KeyChord) -> Result<(), &'static str> {
                     | VK_RIGHT
                     | VK_DOWN
                     | VK_CAPITAL
-                    | 0xBA..=0xC0
-                    | 0xDB..=0xDF
-                    | 0xE2
+                    | VK_OEM_1
+                    | VK_OEM_PLUS
+                    | VK_OEM_COMMA
+                    | VK_OEM_MINUS
+                    | VK_OEM_PERIOD
+                    | VK_OEM_2
+                    | VK_OEM_3
+                    | VK_OEM_4
+                    | VK_OEM_5
+                    | VK_OEM_6
+                    | VK_OEM_7
+                    | VK_OEM_8
+                    | VK_OEM_102
             );
         if is_typing_or_nav {
             return Err("普通输入键/方向键需配合 Ctrl 或 Alt，以免影响电视打字与导航");
@@ -517,8 +530,11 @@ fn name_to_vk(name: &str) -> Option<u16> {
     }
     if let Some(hex) = up.strip_prefix("VK_0X") {
         if let Ok(v) = u16::from_str_radix(hex, 16) {
-            return Some(v);
+            if (0x07..=0xFE).contains(&v) {
+                return Some(v);
+            }
         }
+        return None;
     }
     match up.as_str() {
         "ESC" | "ESCAPE" => Some(VK_ESCAPE),
@@ -571,7 +587,18 @@ mod tests {
 
     #[test]
     fn hard_conflicts_are_rejected_before_changing_any_binding() {
-        for bad in ["Ctrl+Alt+Delete", "Win+F11", "Ctrl+Win+W", "Alt+Ctrl", "Ctrl+Bad+F4"] {
+        for bad in [
+            "Ctrl+Alt+Delete",
+            "Win+F11",
+            "Ctrl+Win+W",
+            "Alt+Ctrl",
+            "Ctrl+Bad+F4",
+            "VK_0x00",
+            "VK_0x01",
+            "VK_0xFF",
+            "VK_0x1234",
+            "Ctrl+VK_0x00",
+        ] {
             assert!(KeyChord::parse(bad).is_none(), "{bad}");
         }
         let mut km = KeyMap::default();

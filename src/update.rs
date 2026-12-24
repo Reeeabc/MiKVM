@@ -190,53 +190,95 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
 }
 
 /// Minimal zero-dependency JSON string field extractor (sufficient for GitHub Release API).
+/// Tracks JSON string boundaries and decodes `\uXXXX` Unicode escapes cleanly.
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let pattern = format!("\"{}\"", key);
-    let mut search_from = 0usize;
-    while let Some(rel) = json[search_from..].find(&pattern) {
-        let mut idx = search_from + rel + pattern.len();
-        let bytes = json.as_bytes();
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if idx >= bytes.len() || bytes[idx] != b':' {
-            search_from = idx;
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
             continue;
         }
-        idx += 1;
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
+        let (parsed_str, next_i) = parse_json_quoted_string(json, i)?;
+        i = next_i;
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
         }
-        if idx >= bytes.len() || bytes[idx] != b'"' {
-            search_from = idx;
-            continue;
+        if j < bytes.len() && bytes[j] == b':' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if parsed_str == key && j < bytes.len() && bytes[j] == b'"' {
+                let (val, _) = parse_json_quoted_string(json, j)?;
+                return Some(val);
+            }
         }
-        idx += 1;
-        let mut out = String::new();
-        let mut escaped = false;
-        for ch in json[idx..].chars() {
-            if escaped {
-                match ch {
+    }
+    None
+}
+
+fn parse_json_quoted_string(s: &str, start_quote: usize) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut chars = s[start_quote + 1..].char_indices();
+    while let Some((off, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, start_quote + 1 + off + 1)),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
                     '"' => out.push('"'),
                     '\\' => out.push('\\'),
                     '/' => out.push('/'),
                     'n' => out.push('\n'),
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
+                    'u' => {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            hex.push(chars.next()?.1);
+                        }
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(c) = char::from_u32(code) {
+                                out.push(c);
+                            }
+                        }
+                    }
                     other => out.push(other),
                 }
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                return Some(out);
-            } else {
-                out.push(ch);
             }
+            other => out.push(other),
         }
-        return None;
     }
     None
+}
+
+fn is_trusted_github_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "github.com"
+        || h == "api.github.com"
+        || h.ends_with(".github.com")
+        || h.ends_with(".githubusercontent.com")
+}
+
+fn parse_https_redirect(location: &str, current_host: &str) -> Option<(String, String)> {
+    let trimmed = location.trim();
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let (host_port, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        // Reject userinfo or non-default port redirects
+        if host_port.contains('@') || host_port.contains(':') || !is_trusted_github_host(host_port) {
+            return None;
+        }
+        Some((host_port.to_string(), path.to_string()))
+    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") && is_trusted_github_host(current_host) {
+        Some((current_host.to_string(), trimmed.to_string()))
+    } else {
+        None
+    }
 }
 
 fn extract_tag_from_redirect_url(location: &str) -> Option<(String, String)> {
@@ -290,6 +332,96 @@ unsafe fn open_winhttp_session(api: &'static WinHttpApi) -> Result<HttpHandle<'s
     open_winhttp_session_with_timeout(api, 6000)
 }
 
+unsafe fn query_status_code(api: &'static WinHttpApi, req: HInternet) -> Result<u32, String> {
+    let mut status: u32 = 0;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    if (api.query_headers)(
+        req,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        ptr::null(),
+        &mut status as *mut u32 as *mut c_void,
+        &mut status_len,
+        ptr::null_mut(),
+    ) == 0
+    {
+        return Err("无法读取 GitHub HTTP 状态码".to_string());
+    }
+    Ok(status)
+}
+
+unsafe fn query_location_header(api: &'static WinHttpApi, req: HInternet) -> Option<String> {
+    let mut loc_buf = [0u16; 1024];
+    let mut loc_bytes = (loc_buf.len() * 2) as u32;
+    if (api.query_headers)(
+        req,
+        WINHTTP_QUERY_LOCATION,
+        ptr::null(),
+        loc_buf.as_mut_ptr() as *mut c_void,
+        &mut loc_bytes,
+        ptr::null_mut(),
+    ) == 0
+    {
+        return None;
+    }
+    let len_u16 = (loc_bytes as usize / 2).min(loc_buf.len());
+    Some(from_wide(&loc_buf[..len_u16]))
+}
+
+unsafe fn open_and_send_https<'a>(
+    api: &'static WinHttpApi,
+    session: &'a HttpHandle<'static>,
+    verb: &str,
+    host: &str,
+    path: &str,
+    accept: Option<&str>,
+) -> Result<(HttpHandle<'static>, HttpHandle<'static>, u32), String> {
+    let host_w = to_wide(host);
+    let raw_conn = (api.connect)(session.raw, host_w.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if raw_conn.is_null() {
+        return Err("连接 GitHub 失败".to_string());
+    }
+    let conn = HttpHandle { api, raw: raw_conn };
+
+    let verb_w = to_wide(verb);
+    let path_w = to_wide(path);
+    let raw_req = (api.open_request)(
+        conn.raw,
+        verb_w.as_ptr(),
+        path_w.as_ptr(),
+        ptr::null(),
+        ptr::null(),
+        ptr::null(),
+        WINHTTP_FLAG_SECURE,
+    );
+    if raw_req.is_null() {
+        return Err("创建请求失败".to_string());
+    }
+    let req = HttpHandle { api, raw: raw_req };
+
+    // Always disable automatic redirects so every hop is checked against HTTPS + trusted GitHub hosts.
+    let disable = WINHTTP_DISABLE_REDIRECTS;
+    let _ = (api.set_option)(
+        req.raw,
+        WINHTTP_OPTION_DISABLE_FEATURE,
+        &disable as *const u32 as *const c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+
+    let hdrs_w = accept.map(|a| to_wide(&format!("Accept: {}\r\n", a)));
+    let (hdr_ptr, hdr_len) = match hdrs_w.as_ref() {
+        Some(v) => (v.as_ptr(), (v.len() - 1) as u32),
+        None => (ptr::null(), 0),
+    };
+    if (api.send_request)(req.raw, hdr_ptr, hdr_len, ptr::null_mut(), 0, 0, 0) == 0 {
+        return Err("无法访问 GitHub（请检查网络或代理）".to_string());
+    }
+    if (api.receive_response)(req.raw, ptr::null_mut()) == 0 {
+        return Err("读取 GitHub 响应超时".to_string());
+    }
+    let status = query_status_code(api, req.raw)?;
+    Ok((conn, req, status))
+}
+
 /// Primary method: probe `https://github.com/Reeeabc/MiKVM/releases/latest` without following
 /// redirects and extract the latest tag from the HTTP 302 `Location` header.
 /// This bypasses `api.github.com` anonymous IP rate limits (60 req/hr) that often trigger HTTP 403
@@ -298,76 +430,19 @@ fn fetch_latest_via_web_redirect() -> Result<(String, String), String> {
     let api = load_winhttp().ok_or_else(|| "无法加载系统 WinHTTP 组件".to_string())?;
     unsafe {
         let session = open_winhttp_session(api)?;
-        let host = to_wide(GITHUB_WEB_HOST);
-        let raw_conn = (api.connect)(session.raw, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
-        if raw_conn.is_null() {
-            return Err("连接 GitHub 失败".to_string());
-        }
-        let conn = HttpHandle { api, raw: raw_conn };
-
-        let verb = to_wide("HEAD");
-        let path = to_wide(GITHUB_WEB_LATEST_PATH);
-        let raw_req = (api.open_request)(
-            conn.raw,
-            verb.as_ptr(),
-            path.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-        if raw_req.is_null() {
-            return Err("创建请求失败".to_string());
-        }
-        let req = HttpHandle { api, raw: raw_req };
-
-        let disable = WINHTTP_DISABLE_REDIRECTS;
-        let _ = (api.set_option)(
-            req.raw,
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            &disable as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-
-        if (api.send_request)(req.raw, ptr::null(), 0, ptr::null_mut(), 0, 0, 0) == 0 {
-            return Err("无法访问 GitHub（请检查网络或代理）".to_string());
-        }
-        if (api.receive_response)(req.raw, ptr::null_mut()) == 0 {
-            return Err("读取 GitHub 响应超时".to_string());
-        }
-
-        let mut status: u32 = 0;
-        let mut status_len = std::mem::size_of::<u32>() as u32;
-        if (api.query_headers)(
-            req.raw,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            ptr::null(),
-            &mut status as *mut u32 as *mut c_void,
-            &mut status_len,
-            ptr::null_mut(),
-        ) == 0
-        {
-            return Err("读取状态码失败".to_string());
-        }
+        let (_conn, req, status) = open_and_send_https(
+            api,
+            &session,
+            "HEAD",
+            GITHUB_WEB_HOST,
+            GITHUB_WEB_LATEST_PATH,
+            None,
+        )?;
         if status != 301 && status != 302 && status != 307 && status != 308 {
             return Err(format!("GitHub 返回 HTTP {}", status));
         }
-
-        let mut loc_buf = [0u16; 512];
-        let mut loc_bytes = (loc_buf.len() * 2) as u32;
-        if (api.query_headers)(
-            req.raw,
-            WINHTTP_QUERY_LOCATION,
-            ptr::null(),
-            loc_buf.as_mut_ptr() as *mut c_void,
-            &mut loc_bytes,
-            ptr::null_mut(),
-        ) == 0
-        {
-            return Err("未获取到重定向地址".to_string());
-        }
-        let len_u16 = (loc_bytes as usize / 2).min(loc_buf.len());
-        let location = from_wide(&loc_buf[..len_u16]);
+        let location = query_location_header(api, req.raw)
+            .ok_or_else(|| "未获取到重定向地址".to_string())?;
         extract_tag_from_redirect_url(&location)
             .ok_or_else(|| "未能从发布页地址解析版本号".to_string())
     }
@@ -414,7 +489,15 @@ fn format_notes_summary(raw_lines: &str) -> Option<String> {
         }
 
         let len = line.chars().count();
-        if lines.len() >= MAX_NOTES_LINES || (total_chars + len > MAX_NOTES_CHARS && !lines.is_empty()) {
+        if lines.len() >= MAX_NOTES_LINES {
+            truncated = true;
+            break;
+        }
+        if total_chars + len > MAX_NOTES_CHARS {
+            if lines.is_empty() {
+                let clipped: String = line.chars().take(MAX_NOTES_CHARS).collect();
+                lines.push(clipped);
+            }
             truncated = true;
             break;
         }
@@ -464,7 +547,6 @@ fn html_to_plain_lines(html: &str) -> String {
 fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Option<String> {
     let needle_tag = format!("/releases/tag/{}", target_tag);
     let mut matched_entry: Option<&str> = None;
-    let mut first_entry: Option<&str> = None;
 
     let mut rest = atom_xml;
     while let Some(start) = rest.find("<entry>") {
@@ -473,9 +555,6 @@ fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Option<String> {
             break;
         };
         let entry = &after_start[..end];
-        if first_entry.is_none() {
-            first_entry = Some(entry);
-        }
         if entry.contains(&needle_tag) || entry.contains(&format!(">{}</title>", target_tag)) {
             matched_entry = Some(entry);
             break;
@@ -483,7 +562,7 @@ fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Option<String> {
         rest = &after_start[end + "</entry>".len()..];
     }
 
-    let entry = matched_entry.or(first_entry)?;
+    let entry = matched_entry?;
     let c_start = entry.find("<content")?;
     let after_open = &entry[c_start..];
     let gt = after_open.find('>')?;
@@ -506,61 +585,47 @@ fn fetch_https_bytes(
     max_bytes: usize,
     recv_timeout_ms: i32,
 ) -> Result<Vec<u8>, String> {
+    if !is_trusted_github_host(host) {
+        return Err("拒绝访问非 GitHub 域名".to_string());
+    }
     let api = load_winhttp().ok_or_else(|| "无法加载系统 WinHTTP 组件".to_string())?;
     unsafe {
         let session = open_winhttp_session_with_timeout(api, recv_timeout_ms)?;
+        let mut cur_host = host.to_string();
+        let mut cur_path = path.to_string();
+        let mut cur_accept = accept;
 
-        let host_w = to_wide(host);
-        let raw_conn = (api.connect)(session.raw, host_w.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
-        if raw_conn.is_null() {
-            return Err("连接 GitHub 失败".to_string());
-        }
-        let conn = HttpHandle { api, raw: raw_conn };
-
-        let verb = to_wide("GET");
-        let path_w = to_wide(path);
-        let raw_req = (api.open_request)(
-            conn.raw,
-            verb.as_ptr(),
-            path_w.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        );
-        if raw_req.is_null() {
-            return Err("创建请求失败".to_string());
-        }
-        let req = HttpHandle { api, raw: raw_req };
-
-        let hdrs_w = accept.map(|a| to_wide(&format!("Accept: {}\r\n", a)));
-        let (hdr_ptr, hdr_len) = match hdrs_w.as_ref() {
-            Some(v) => (v.as_ptr(), (v.len() - 1) as u32),
-            None => (ptr::null(), 0),
+        let (_conn, req) = {
+            let mut hops = 0u8;
+            loop {
+                let (conn, req, status) = open_and_send_https(
+                    api,
+                    &session,
+                    "GET",
+                    &cur_host,
+                    &cur_path,
+                    cur_accept,
+                )?;
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    hops += 1;
+                    if hops > 5 {
+                        return Err("GitHub 重定向次数过多".to_string());
+                    }
+                    let loc = query_location_header(api, req.raw)
+                        .ok_or_else(|| "重定向缺少 Location 头".to_string())?;
+                    let (next_host, next_path) = parse_https_redirect(&loc, &cur_host)
+                        .ok_or_else(|| "拒绝不受信任的非 HTTPS/非 GitHub 重定向目标".to_string())?;
+                    cur_host = next_host;
+                    cur_path = next_path;
+                    cur_accept = None;
+                    continue;
+                }
+                if status != 200 {
+                    return Err(format!("GitHub 返回 HTTP {}", status));
+                }
+                break (conn, req);
+            }
         };
-        if (api.send_request)(req.raw, hdr_ptr, hdr_len, ptr::null_mut(), 0, 0, 0) == 0 {
-            return Err("无法访问 GitHub（请检查网络或代理）".to_string());
-        }
-        if (api.receive_response)(req.raw, ptr::null_mut()) == 0 {
-            return Err("读取 GitHub 响应超时".to_string());
-        }
-
-        let mut status: u32 = 0;
-        let mut status_len = std::mem::size_of::<u32>() as u32;
-        if (api.query_headers)(
-            req.raw,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            ptr::null(),
-            &mut status as *mut u32 as *mut c_void,
-            &mut status_len,
-            ptr::null_mut(),
-        ) == 0
-        {
-            return Err("无法读取 GitHub HTTP 状态码".to_string());
-        }
-        if status != 200 {
-            return Err(format!("GitHub 返回 HTTP {}", status));
-        }
 
         let mut body = Vec::new();
         loop {
@@ -798,37 +863,83 @@ impl PreparedUpdate {
     }
 }
 
-fn system32_exe(rel_path: &str, fallback: &str) -> PathBuf {
-    if let Ok(root) = std::env::var("SystemRoot") {
-        let p = PathBuf::from(root).join("System32").join(rel_path);
+/// Resolves a built-in executable strictly under `%SystemRoot%\System32` via `GetSystemDirectoryW`.
+/// Fails closed (`None`) instead of falling back to unqualified PATH/CWD binary names.
+fn system32_exe(rel_path: &str) -> Option<PathBuf> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len > 0 && len < buf.len() {
+        let sys32 = PathBuf::from(from_wide(&buf[..len]));
+        let p = sys32.join(rel_path);
         if p.is_file() {
-            return p;
+            return Some(p);
         }
     }
-    PathBuf::from(fallback)
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let p = PathBuf::from(root).join("System32").join(rel_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Rejects symlinks or Windows reparse points inside an extracted update staging directory.
+fn validate_staged_tree(root: &Path) -> Result<(), String> {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    use std::os::windows::fs::MetadataExt;
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|_| "检查更新暂存目录失败".to_string())?;
+        for entry in entries {
+            let entry = entry.map_err(|_| "检查更新暂存文件失败".to_string())?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|_| "读取更新暂存文件属性失败".to_string())?;
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err("更新包包含不允许的符号链接，已取消安装".to_string());
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn extract_zip_to_dir(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
     let _ = fs::create_dir_all(dst_dir);
     // Fast path: Windows 10/11 built-in bsdtar resolved strictly from System32
-    let tar_exe = system32_exe("tar.exe", "tar.exe");
-    if let Ok(st) = Command::new(&tar_exe)
-        .arg("-xf")
-        .arg(zip_path)
-        .arg("-C")
-        .arg(dst_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-    {
-        if st.success() {
-            return Ok(());
+    if let Some(tar_exe) = system32_exe("tar.exe") {
+        if let Ok(st) = Command::new(&tar_exe)
+            .arg("-xf")
+            .arg(zip_path)
+            .arg("-C")
+            .arg(dst_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+        {
+            if st.success() {
+                return Ok(());
+            }
         }
+        // Clear any partial extraction before trying PowerShell fallback
+        let _ = fs::remove_dir_all(dst_dir);
+        let _ = fs::create_dir_all(dst_dir);
     }
     // Fallback: built-in PowerShell Expand-Archive resolved strictly from System32
-    let ps_exe = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe");
+    let ps_exe = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+        .ok_or_else(|| "未找到系统 System32 PowerShell，无法解压更新包".to_string())?;
     let st = Command::new(&ps_exe)
         .args([
             "-NoProfile",
@@ -911,6 +1022,10 @@ pub fn prepare_self_update(tag: &str) -> Result<PreparedUpdate, String> {
         let _ = fs::remove_dir_all(&temp_root);
         return Err(e);
     }
+    if let Err(e) = validate_staged_tree(&staging_dir) {
+        let _ = fs::remove_dir_all(&temp_root);
+        return Err(e);
+    }
 
     // Defensive check: verify staged executable exists and never overwrite user data or scrcpy/
     let staged_exe = staging_dir.join("MiKVM.exe");
@@ -921,6 +1036,7 @@ pub fn prepare_self_update(tag: &str) -> Result<PreparedUpdate, String> {
     }
     let _ = fs::remove_file(staging_dir.join("config.ini"));
     let _ = fs::remove_file(staging_dir.join("mikvm.log"));
+    let _ = fs::remove_file(staging_dir.join("mikvm.log.old"));
     let _ = fs::remove_dir_all(staging_dir.join("scrcpy"));
 
     diag_log!(
@@ -940,8 +1056,8 @@ pub fn prepare_self_update(tag: &str) -> Result<PreparedUpdate, String> {
 }
 
 /// Spawns a detached hidden PowerShell helper that waits for this process to exit cleanly,
-/// atomically copies staged files over `install_dir` (with lock-release retries), relaunches
-/// `MiKVM.exe`, and removes the temp directory.
+/// swaps `MiKVM.exe` FIRST with `.bak` rollback protection, mirrors remaining files recursively,
+/// and ALWAYS relaunches `MiKVM.exe` (rolling back if locked so the app never disappears silently).
 pub fn spawn_updater_helper(prep: &PreparedUpdate) -> Result<(), String> {
     const SCRIPT_BODY: &str = "\u{FEFF}param(\r\n\
         [int]$OldPid,\r\n\
@@ -958,34 +1074,47 @@ pub fn spawn_updater_helper(prep: &PreparedUpdate) -> Result<(), String> {
         }\r\n\
     } catch {}\r\n\
     Start-Sleep -Milliseconds 250\r\n\
-    $targetName = [System.IO.Path]::GetFileName($TargetExe)\r\n\
-    $copied = $false\r\n\
+    $stagedExe = Join-Path $StagingDir 'MiKVM.exe'\r\n\
+    $bakExe = \"$TargetExe.upd.bak\"\r\n\
+    $swappedExe = $false\r\n\
+    $copiedAll = $false\r\n\
     for ($i = 0; $i -lt 24; $i++) {\r\n\
         try {\r\n\
-            Get-ChildItem -LiteralPath $StagingDir -Force | ForEach-Object {\r\n\
-                $dest = if (-not $_.PSIsContainer -and $_.Name -ieq 'MiKVM.exe' -and $targetName) {\r\n\
-                    Join-Path $InstallDir $targetName\r\n\
-                } else {\r\n\
-                    Join-Path $InstallDir $_.Name\r\n\
+            if (-not $swappedExe) {\r\n\
+                if (Test-Path -LiteralPath $bakExe) {\r\n\
+                    Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue\r\n\
                 }\r\n\
-                if ($_.PSIsContainer) {\r\n\
-                    if (-not (Test-Path -LiteralPath $dest)) {\r\n\
-                        New-Item -ItemType Directory -Path $dest -Force | Out-Null\r\n\
-                    }\r\n\
-                    Get-ChildItem -LiteralPath $_.FullName -Force | ForEach-Object {\r\n\
-                        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest $_.Name) -Recurse -Force\r\n\
-                    }\r\n\
-                } else {\r\n\
-                    Copy-Item -LiteralPath $_.FullName -Destination $dest -Force\r\n\
+                if (Test-Path -LiteralPath $TargetExe) {\r\n\
+                    Move-Item -LiteralPath $TargetExe -Destination $bakExe -Force\r\n\
                 }\r\n\
+                Copy-Item -LiteralPath $stagedExe -Destination $TargetExe -Force\r\n\
+                $swappedExe = $true\r\n\
             }\r\n\
-            $copied = $true\r\n\
+            $rootPrefix = $StagingDir.TrimEnd('\\', '/')\r\n\
+            Get-ChildItem -LiteralPath $StagingDir -Recurse -File -Force | ForEach-Object {\r\n\
+                $rel = $_.FullName.Substring($rootPrefix.Length).TrimStart('\\', '/')\r\n\
+                if ($rel -ieq 'MiKVM.exe') { return }\r\n\
+                $dest = Join-Path $InstallDir $rel\r\n\
+                $parent = Split-Path -Parent $dest\r\n\
+                if ($parent -and -not (Test-Path -LiteralPath $parent)) {\r\n\
+                    New-Item -ItemType Directory -Path $parent -Force | Out-Null\r\n\
+                }\r\n\
+                Copy-Item -LiteralPath $_.FullName -Destination $dest -Force\r\n\
+            }\r\n\
+            $copiedAll = $true\r\n\
             break\r\n\
         } catch {\r\n\
             Start-Sleep -Milliseconds 250\r\n\
         }\r\n\
     }\r\n\
-    if ($copied -and (Test-Path -LiteralPath $TargetExe)) {\r\n\
+    if ($copiedAll) {\r\n\
+        Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue\r\n\
+    } elseif ($swappedExe -and (Test-Path -LiteralPath $bakExe)) {\r\n\
+        try {\r\n\
+            Move-Item -LiteralPath $bakExe -Destination $TargetExe -Force\r\n\
+        } catch {}\r\n\
+    }\r\n\
+    if (Test-Path -LiteralPath $TargetExe) {\r\n\
         Start-Process -FilePath $TargetExe -WorkingDirectory $InstallDir\r\n\
     }\r\n\
     Start-Sleep -Seconds 2\r\n\
@@ -997,7 +1126,8 @@ pub fn spawn_updater_helper(prep: &PreparedUpdate) -> Result<(), String> {
     fs::write(&script_path, SCRIPT_BODY.as_bytes())
         .map_err(|e| format!("生成更新脚本失败：{}", e))?;
 
-    let ps_exe = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe");
+    let ps_exe = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+        .ok_or_else(|| "未找到系统 System32 PowerShell，无法启动更新助手".to_string())?;
     Command::new(&ps_exe)
         .args([
             "-NoProfile",
@@ -1136,5 +1266,36 @@ mod tests {
         assert!(!is_safe_release_tag("../v2.3.2"));
         assert!(!is_safe_release_tag("v2.3.2?foo=1"));
         assert!(!is_safe_release_tag("not-a-tag"));
+    }
+
+    #[test]
+    fn updater_hardening_checks_redirects_unicode_json_atom_miss_and_long_notes() {
+        // 1. Redirect host whitelist blocks HTTP downgrade & third-party hosts
+        assert!(parse_https_redirect(
+            "https://objects.githubusercontent.com/github-production-release-asset/foo.zip",
+            "github.com"
+        )
+        .is_some());
+        assert!(parse_https_redirect("http://github.com/Reeeabc/MiKVM", "github.com").is_none());
+        assert!(parse_https_redirect("https://evil.example.com/payload.zip", "github.com").is_none());
+        assert!(parse_https_redirect("//evil.example.com/payload.zip", "github.com").is_none());
+
+        // 2. JSON extractor decodes \uXXXX and ignores keys nested inside string values
+        let json = r#"{"body":"fake \"tag_name\":\"v9.9.9\" \u003cok\u003e","tag_name":"v2.5.0"}"#;
+        assert_eq!(extract_json_string(json, "tag_name").as_deref(), Some("v2.5.0"));
+        assert_eq!(
+            extract_json_string(json, "body").as_deref(),
+            Some("fake \"tag_name\":\"v9.9.9\" <ok>")
+        );
+
+        // 3. Atom feed must NOT fall back to an older release's notes if target tag is missing
+        let atom = r#"<feed><entry><link href="https://github.com/Reeeabc/MiKVM/releases/tag/v2.3.0"/><content>old notes</content></entry></feed>"#;
+        assert_eq!(extract_notes_from_atom(atom, "v2.4.0"), None);
+
+        // 4. Even a single line exceeding MAX_NOTES_CHARS is bounded cleanly
+        let huge = "A".repeat(MAX_NOTES_CHARS + 100);
+        let clipped = format_notes_summary(&huge).unwrap();
+        assert!(clipped.lines().next().unwrap().chars().count() == MAX_NOTES_CHARS);
+        assert!(clipped.contains("……"));
     }
 }

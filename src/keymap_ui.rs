@@ -119,19 +119,37 @@ unsafe extern "system" fn record_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
     CallNextHookEx(REC_HOOK.load(Ordering::Relaxed) as HHOOK, code, wp, lp)
 }
 
+pub fn active_dialog_hwnd_when_not_recording() -> HWND {
+    KEYMAP_STATE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|s| s.recording.is_none())
+            .map(|s| s.hwnd)
+            .unwrap_or(ptr::null_mut())
+    })
+}
+
 pub fn show_keymap_window<F>(cfg: Arc<Mutex<AppConfig>>, on_saved: F)
 where
     F: Fn() + 'static,
 {
-    let existing = KEYMAP_STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd));
-    if let Some(h) = existing {
-        unsafe {
-            if IsWindow(h) != 0 {
-                ShowWindow(h, SW_RESTORE);
-                SetForegroundWindow(h);
-                return;
+    let mut on_saved_opt = Some(Box::new(on_saved) as Box<dyn Fn()>);
+    let existing = KEYMAP_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        if let Some(st) = b.as_mut() {
+            if unsafe { IsWindow(st.hwnd) != 0 } {
+                st.on_saved = on_saved_opt.take();
+                return Some(st.hwnd);
             }
         }
+        None
+    });
+    if let Some(h) = existing {
+        unsafe {
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
+        }
+        return;
     }
 
     unsafe {
@@ -157,7 +175,11 @@ where
             .lock()
             .map(|c| c.tv_monitor_hint.clone())
             .unwrap_or_else(|_| "Mi Monitor".to_string());
-        let (wa, s) = visible_work_area_for_cursor(current_mode().is_session_active(), &tv_hint, true);
+        let (wa, s) = visible_work_area_for_cursor(
+            current_mode().is_session_active(),
+            &tv_hint,
+            crate::takeover::is_lid_open(),
+        );
         let sc = |v: f32| (v * s).round() as i32;
 
         let cw_dip = 486.0f32;
@@ -189,6 +211,10 @@ where
             hinst,
             ptr::null(),
         );
+        if hwnd.is_null() {
+            DeleteObject(bg_brush as _);
+            return;
+        }
         apply_dwm_dark_titlebar(hwnd, pal.dark);
 
         let font = create_ui_font(KEYMAP_FONT_DIP, s);
@@ -284,9 +310,9 @@ where
             0,
             0,
             pad,
-            482.0,
+            480.0,
             inner,
-            36.0,
+            42.0,
             ID_LBL_MSG,
         );
 
@@ -303,7 +329,7 @@ where
                 cfg,
                 draft,
                 recording: None,
-                on_saved: Some(Box::new(on_saved)),
+                on_saved: on_saved_opt,
             });
         });
 
@@ -393,9 +419,13 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 if let Some(draft) = snapshot {
                     uninstall_recorder_hook();
                     refresh_key_buttons(hwnd, &draft, None);
+                    set_msg(
+                        hwnd,
+                        "提示：遥控快捷键仅在控制电视时生效；切焦点/回电脑在多屏待命态同样可用",
+                    );
                 }
             }
-            0
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_KEY_RECORDED => {
             let vk = wp as u16;
@@ -538,7 +568,7 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     }
                     0
                 }
-                ID_BTN_SAVE => {
+                ID_BTN_SAVE | IDOK => {
                     uninstall_recorder_hook();
                     let cb = KEYMAP_STATE.with(|c| {
                         let mut b = c.borrow_mut();
@@ -564,7 +594,7 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     }
                     0
                 }
-                ID_BTN_CANCEL => {
+                ID_BTN_CANCEL | IDCANCEL => {
                     uninstall_recorder_hook();
                     DestroyWindow(hwnd);
                     0

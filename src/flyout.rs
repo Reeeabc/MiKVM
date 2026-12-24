@@ -382,7 +382,15 @@ pub fn hide_flyout() {
         let mut borrow = c.borrow_mut();
         if let Some(st) = borrow.as_mut() {
             if st.visible {
-                let was_dragging = st.dragging_bl || st.dragging_vol;
+                let was_dragging_bl = st.dragging_bl;
+                let was_dragging_vol = st.dragging_vol;
+                let final_action = if was_dragging_bl {
+                    st.backlight.map(|v| FlyoutAction::SetBacklight(v, true))
+                } else if was_dragging_vol {
+                    st.volume.map(FlyoutAction::SetVolume)
+                } else {
+                    None
+                };
                 st.visible = false;
                 st.hover = HitPart::None;
                 st.pressed = HitPart::None;
@@ -390,18 +398,21 @@ pub fn hide_flyout() {
                 st.dragging_vol = false;
                 st.anim_start = None;
                 st.last_hidden = Some(Instant::now());
-                return Some((st.hwnd, was_dragging));
+                return Some((st.hwnd, was_dragging_bl || was_dragging_vol, final_action));
             }
         }
         None
     });
-    if let Some((hwnd, was_dragging)) = hide_info {
+    if let Some((hwnd, was_dragging, final_action)) = hide_info {
         unsafe {
             if was_dragging {
                 ReleaseCapture();
             }
             KillTimer(hwnd, TIMER_ANIM);
             ShowWindow(hwnd, SW_HIDE);
+        }
+        if let Some(a) = final_action {
+            emit_action(a);
         }
         emit_action(FlyoutAction::VisibilityChanged(false));
     }
@@ -880,10 +891,13 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         WM_MOUSELEAVE_MSG => {
             let need_repaint = FLYOUT_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
-                    if st.hover != HitPart::None {
-                        st.hover = HitPart::None;
-                        return true;
+                    let changed = st.hover != HitPart::None
+                        || (!st.dragging_bl && !st.dragging_vol && st.pressed != HitPart::None);
+                    st.hover = HitPart::None;
+                    if !st.dragging_bl && !st.dragging_vol {
+                        st.pressed = HitPart::None;
                     }
+                    return changed;
                 }
                 false
             });
@@ -980,6 +994,8 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                         }
                     }
                     st.pressed = HitPart::None;
+                    let can_reconnect = !st.connected && !st.refreshing;
+                    st.hover = st.layout.hit_test(px, py, can_reconnect);
                 }
             });
             if release_cap {
@@ -995,18 +1011,30 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             0
         }
         WM_CAPTURECHANGED => {
-            let changed = FLYOUT_STATE.with(|c| {
+            let (changed, final_action) = FLYOUT_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
-                    let was = st.dragging_bl || st.dragging_vol || st.pressed != HitPart::None;
+                    let was_bl = st.dragging_bl;
+                    let was_vol = st.dragging_vol;
+                    let was = was_bl || was_vol || st.pressed != HitPart::None;
+                    let act = if was_bl {
+                        st.backlight.map(|v| FlyoutAction::SetBacklight(v, true))
+                    } else if was_vol {
+                        st.volume.map(FlyoutAction::SetVolume)
+                    } else {
+                        None
+                    };
                     st.dragging_bl = false;
                     st.dragging_vol = false;
                     st.pressed = HitPart::None;
-                    return was;
+                    return (was, act);
                 }
-                false
+                (false, None)
             });
             if changed {
                 InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            if let Some(a) = final_action {
+                emit_action(a);
             }
             0
         }
@@ -1039,5 +1067,36 @@ unsafe extern "system" fn flyout_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flyout_layout_hit_test_and_slider_bounds() {
+        let lay = FlyoutLayout::new(1.0);
+        // Tiles resolve cleanly by center
+        let tv_cx = lay.tiles[0].2.x + lay.tiles[0].2.w * 0.5;
+        let tv_cy = lay.tiles[0].2.y + lay.tiles[0].2.h * 0.5;
+        assert_eq!(lay.hit_test(tv_cx, tv_cy, false), HitPart::Tile(SignalSource::TvSystem));
+
+        // Status row only hits when disconnected & not refreshing
+        let st_cx = lay.status_row.x + lay.status_row.w * 0.5;
+        let st_cy = lay.status_row.y + lay.status_row.h * 0.5;
+        assert_eq!(lay.hit_test(st_cx, st_cy, false), HitPart::None);
+        assert_eq!(lay.hit_test(st_cx, st_cy, true), HitPart::StatusReconnect);
+
+        // Slider x mapping clamps cleanly to 0..=100
+        assert_eq!(lay.slider_value_from_x(&lay.bl_slider, lay.bl_slider.x - 50.0), 0);
+        assert_eq!(
+            lay.slider_value_from_x(&lay.bl_slider, lay.bl_slider.x + lay.bl_slider.w * 0.5),
+            50
+        );
+        assert_eq!(
+            lay.slider_value_from_x(&lay.bl_slider, lay.bl_slider.x + lay.bl_slider.w + 50.0),
+            100
+        );
     }
 }

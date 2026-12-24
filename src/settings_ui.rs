@@ -98,6 +98,15 @@ thread_local! {
     static SETTINGS_STATE: RefCell<Option<SettingsState>> = const { RefCell::new(None) };
 }
 
+pub fn active_dialog_hwnd() -> HWND {
+    SETTINGS_STATE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|s| s.hwnd)
+            .unwrap_or(ptr::null_mut())
+    })
+}
+
 pub fn show_settings_window<F, E>(
     cfg: Arc<Mutex<AppConfig>>,
     dev: Arc<DeviceController>,
@@ -143,7 +152,11 @@ where
             .lock()
             .map(|c| c.tv_monitor_hint.clone())
             .unwrap_or_else(|_| "Mi Monitor".to_string());
-        let (wa, s) = visible_work_area_for_cursor(current_mode().is_session_active(), &tv_hint, true);
+        let (wa, s) = visible_work_area_for_cursor(
+            current_mode().is_session_active(),
+            &tv_hint,
+            crate::takeover::is_lid_open(),
+        );
         let sc = |v: f32| (v * s).round() as i32;
 
         let cw_dip = 468.0f32;
@@ -176,6 +189,11 @@ where
             hinst,
             ptr::null(),
         );
+        if hwnd.is_null() {
+            DeleteObject(bg_brush as _);
+            DeleteObject(edit_brush as _);
+            return;
+        }
         apply_dwm_dark_titlebar(hwnd, pal.dark);
 
         let font = create_ui_font(SETTINGS_FONT_DIP, s);
@@ -258,7 +276,7 @@ where
                 make_checkbox("电脑 ↔ 电视剪贴板按需同步（自动过滤密码隐私）", 152.0, ID_CHK_CLIP, ID_LBL_CHK_CLIP),
                 make_checkbox("切电视时自动临时切为「仅电脑屏幕」（回电脑还原）", 180.0, ID_CHK_AUTO_INT, ID_LBL_CHK_AUTO_INT),
                 make_checkbox("Windows 开机自动启动", 208.0, ID_CHK_AUTOSTART, ID_LBL_CHK_AUTOSTART),
-                make_checkbox("记录诊断日志（同目录 mikvm.log，排查问题用）", 236.0, ID_CHK_DEBUG_LOG, ID_LBL_CHK_DEBUG_LOG),
+                make_checkbox("记录诊断日志（mikvm.log，排查问题用）", 236.0, ID_CHK_DEBUG_LOG, ID_LBL_CHK_DEBUG_LOG),
             )
         };
 
@@ -309,6 +327,20 @@ where
         make_ctrl("BUTTON", "检查更新", 0, WS_TABSTOP, pad_dip + 196.0, btn_y, 70.0, 32.0, ID_BTN_UPDATE);
         make_ctrl("BUTTON", "保存", 0, BS_DEFPUSHBUTTON | WS_TABSTOP, cw_dip - pad_dip - 142.0, btn_y, 68.0, 32.0, ID_BTN_SAVE);
         make_ctrl("BUTTON", "取消", 0, WS_TABSTOP, cw_dip - pad_dip - 68.0, btn_y, 68.0, 32.0, ID_BTN_CANCEL);
+
+        if SCAN_IN_PROGRESS.load(Ordering::Acquire) {
+            EnableWindow(GetDlgItem(hwnd, ID_BTN_SCAN), 0);
+            SetWindowTextW(
+                GetDlgItem(hwnd, ID_LBL_STATUS),
+                to_wide("上一次局域网扫描仍在后台执行，请稍候...").as_ptr(),
+            );
+        } else if UPDATE_IN_PROGRESS.load(Ordering::Acquire) {
+            EnableWindow(GetDlgItem(hwnd, ID_BTN_UPDATE), 0);
+            SetWindowTextW(
+                GetDlgItem(hwnd, ID_LBL_STATUS),
+                to_wide("上一次更新任务仍在后台执行，请稍候...").as_ptr(),
+            );
+        }
 
         SETTINGS_STATE.with(|c| {
             *c.borrow_mut() = Some(SettingsState {
@@ -451,6 +483,10 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                 }
                 ID_BTN_SCAN => {
                     if SCAN_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+                        let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
+                        if !lbl.is_null() {
+                            SetWindowTextW(lbl, to_wide("上一次扫描仍在后台执行，请稍候...").as_ptr());
+                        }
                         return 0;
                     }
                     let hint = get_edit_text(hwnd, ID_EDIT_ADDR);
@@ -493,6 +529,10 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     let raw = get_edit_text(hwnd, ID_EDIT_ADDR);
                     let addr = AppConfig::normalize_address(&raw);
                     let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
+                    if addr.is_empty() {
+                        SetWindowTextW(lbl, to_wide("请先输入电视无线 ADB 地址").as_ptr());
+                        return 0;
+                    }
                     SetWindowTextW(lbl, to_wide(&format!("正在测试连接 {}...", addr)).as_ptr());
                     let dev = SETTINGS_STATE.with(|c| c.borrow().as_ref().map(|s| Arc::clone(&s.dev)));
                     if let Some(dev) = dev {
@@ -520,8 +560,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         let hwnd_raw = hwnd as usize;
                         let cfg_for_cb = Arc::clone(&cfg_arc);
                         show_keymap_window(cfg_arc, move || {
-                            if let Ok(c) = cfg_for_cb.lock() {
-                                let summary = c.keymap.summary_text();
+                            let summary = cfg_for_cb.lock().ok().map(|c| c.keymap.summary_text());
+                            if let Some(summary) = summary {
                                 let h = hwnd_raw as HWND;
                                 unsafe {
                                     if IsWindow(h) != 0 {
@@ -563,6 +603,10 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                 }
                 ID_BTN_UPDATE => {
                     if UPDATE_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+                        let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
+                        if !lbl.is_null() {
+                            SetWindowTextW(lbl, to_wide("上一次检查更新仍在后台执行，请稍候...").as_ptr());
+                        }
                         return 0;
                     }
                     let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
@@ -594,7 +638,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     });
                     0
                 }
-                ID_BTN_SAVE => {
+                ID_BTN_SAVE | IDOK => {
                     let raw = get_edit_text(hwnd, ID_EDIT_ADDR);
                     let addr = AppConfig::normalize_address(&raw);
                     let auto_to = SendMessageW(GetDlgItem(hwnd, ID_CHK_TAKEOVER), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
@@ -645,7 +689,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     }
                     0
                 }
-                ID_BTN_CANCEL => {
+                ID_BTN_CANCEL | IDCANCEL => {
                     DestroyWindow(hwnd);
                     0
                 }

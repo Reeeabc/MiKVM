@@ -1046,6 +1046,14 @@ fn main() {
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            let km_dlg = crate::keymap_ui::active_dialog_hwnd_when_not_recording();
+            if !km_dlg.is_null() && IsDialogMessageW(km_dlg, &msg) != 0 {
+                continue;
+            }
+            let st_dlg = crate::settings_ui::active_dialog_hwnd();
+            if !st_dlg.is_null() && IsDialogMessageW(st_dlg, &msg) != 0 {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
