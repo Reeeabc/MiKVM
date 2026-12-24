@@ -98,13 +98,13 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
   - 使用遥控器切回任一外接输入时，`dp_watcher.rs` 通过常驻 `adb shell` 检测到 `ExternalSourceActivity`，发送 `WM_DP_RETURNED`。主线程结束控制并刷新状态，无需再次切源。若之前临时切成了「仅电脑屏幕」，程序会恢复扩展布局，合盖时则推迟到开盖后恢复。
 - **首次刷新时自动发现设备**
   - 启动后首次刷新状态时，若连接失败，`main.rs` 中的 `trigger_refresh()` 会尝试一次局域网扫描。无论首次连接是否成功，`STARTUP_AUTO_SCAN_DONE` 都会阻止后续普通刷新重复扫描。点击浮窗红点重连时，若连接失败仍可再次扫描。
-  - `REDISCOVER_IN_PROGRESS` 防止刷新和切源同时发起重复扫描。扫描沿用配置的 ADB 端口（默认 `5555`），找到经验证的小米或红米设备后更新并保存 `TvAddress`。
+  - `REDISCOVER_IN_PROGRESS` 防止刷新和切源同时发起重复扫描。扫描沿用配置的 ADB 端口（默认 `5555`），对开放端口发送 31 字节原生 ADB `CNXN` 握手并校验 `CNXN`/`AUTH` 响应以穿透代理/TUN 假端口，失败或非目标主机即时断开；自动重发现仅采纳经验证的小米/红米电视机型（不误采小米手机）并更新保存 `TvAddress`。
 - **休眠唤醒、Wi-Fi 瞬断与换 IP 自愈**：
   - 收到 `PBT_APMSUSPEND` 时，程序释放钩子和长连接。唤醒后，程序对 `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND` 做 3 秒防抖，清理失效的 ADB 连接并探测信号源。若电视仍在系统桌面或应用中，有可见电脑屏幕时恢复到 `TvStandby`，保留电脑焦点。没有可见电脑屏幕时进入 `TvLocked`。
-  - Wi-Fi 瞬断导致控制通道意外断开（`WM_CONTROL_EXITED`）时，立刻归还电脑键鼠控制权，后台按 `1s → 2s → 4s` 退避执行 `adb disconnect` + `connect` 强制重连；若原 IP 连续失败（如路由器重启 DHCP 重分 IP），自动按网段执行一次 `lan_scan::rediscover_xiaomi_tv`（仅采纳已验证的小米/红米机型），找回新 IP 后自动更新落盘 `config.ini`、托盘提示并静默重连（点击切源或手动重连红点遇到失联时同样自动找回）。
+  - Wi-Fi 瞬断导致控制通道意外断开（`WM_CONTROL_EXITED`）时，立刻归还电脑键鼠控制权，后台按 `1s → 2s → 4s` 退避执行 `adb disconnect` + `connect` 强制重连；若原 IP 连续失败（如路由器重启 DHCP 重分 IP），自动按网段执行一次 `lan_scan::rediscover_xiaomi_tv`（仅采纳已验证的小米/红米电视机型），找回新 IP 后自动更新落盘 `config.ini`、托盘提示并静默重连（点击切源或手动重连红点遇到失联时同样自动找回）。
 - **全链路防卡死保护（零阻塞钩子 & 死通道兜底）**：
-  - `ScrcpyControlClient` 通过有界无阻塞队列（自动合并连续鼠标位移）+ 独立写线程发送 TCP 报文，并设置 **`1.2s` 写超时**，避免 `adb forward` 环回口进入 TCP 零窗口死等拖死 Windows 低级钩子；写超时与读 EOF 统一经 `DisconnectNotifier` 精确触发一次 `WM_CONTROL_EXITED`，杜绝漏报。
-  - 低级键鼠钩子在吞键/吞点击前执行 `is_tv_channel_live_or_bail()` 检查，通道异常时立即放行给 Windows 并触发退出；后台连接经 `StartControlParams` 无锁运行，`close()` / 边沿传感器 / 常驻 shell 启停全部异步化，透明幽灵触发窗内置 `rects_overlap()` 保护严禁覆盖可见电脑屏。
+  - `ScrcpyControlClient` 通过有界无阻塞队列（自动合并连续鼠标位移，队满时保留松键/松鼠标与 `ReleaseAllInputs` 防卡键）+ 独立写线程发送 TCP 报文，并设置 **`1.2s` 写超时**，避免 `adb forward` 环回口进入 TCP 零窗口死等拖死 Windows 低级钩子；写超时与读 EOF 统一经 `DisconnectNotifier` 精确触发一次 `WM_CONTROL_EXITED`，杜绝漏报。
+  - 低级键鼠钩子在吞键/吞点击前执行 `is_tv_channel_live_or_bail()` 检查，通道异常时立即放行给 Windows 并触发退出；后台连接经 `StartControlParams` 无锁运行，`close()`（通过 `Condvar` 等待写线程释放键鼠包，上限 180ms） / 边沿传感器 / 常驻 shell 启停全部异步化，`DeviceController` 通过 `daemon_alive` 原子标志断开背光队列与守护进程锁链，透明幽灵触发窗内置 `rects_overlap()` 保护严禁覆盖可见电脑屏。
 
 ### 2.4 `MiTVEdge` 文本协议（stdin / stdout）
 
