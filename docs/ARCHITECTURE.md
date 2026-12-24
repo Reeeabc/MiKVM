@@ -10,25 +10,25 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 
 | 模块 | 职责 | 平台相关性 |
 | :--- | :--- | :---: |
-| `src/config.rs` | `config.ini` 原子读写（兼容 UTF-8 BOM）、可写便携目录优先 / 只读目录自动回退 `%LOCALAPPDATA%\MiKVM\`、`assets/` 与 `scrcpy/`（含系统 `PATH`）路径解析、系统浅色/深色主题查询、开机自启注册表 | 主体跨平台（仅自启/主题为 Win32） |
-| `src/sys_dll.rs` | 统一的系统 DLL 安全动态加载封装（强制 `LOAD_LIBRARY_SEARCH_SYSTEM32` 防劫持，解析失败自动 `FreeLibrary` 防泄漏），供 `ddc` / `lan_scan` / `update` / `gdi` 复用 | 平台层（Windows） |
-| `src/diag.rs` | 默认开启的自动轮转诊断日志（`DebugLog=True` / `--debug-log`，写数据目录 `mikvm.log`，512 KB 自动轮转），支持设置页动态开关与无死锁 `panic` 崩溃强制落盘 | 平台层（Windows 时间戳） |
-| `src/ddc.rs` | 动态加载内置 `dxva2.dll`（VCP `0x10`），对支持 DDC/CI 的外接显示器免 Root 直调 DP/HDMI 背光（注：Redmi G Pro 27U MT9655 澎湃OS 固件不支持 DDC/CI） | 平台层（Windows） |
-| `src/lan_scan.rs` | 动态调用 `iphlpapi.dll` 枚举私网 `/24` 网段、32 线程并发扫描 5555 端口并用 ADB `CNXN` 握手头过滤代理/TUN 假连通（失败/非目标主机自动断开），再通过 `getprop` 优先识别小米/红米机型 | 平台层（Windows） |
-| `src/adb_proto.rs` | 纯 Rust 直连本地 ADB Server（`127.0.0.1:5037`）TCP 协议客户端（`get-state` / `connect` / `disconnect` / `shell,v2`），免频繁拉起 `adb.exe` 子进程 | **100% 跨平台** |
-| `src/adb.rs` | ADB 命令执行（优先走 `adb_proto.rs` 5037 直连，守护未起时自动回退 `adb.exe`）、设备状态合并查询、自动校验并推送 `assets/*.jar`、异步常驻按键 shell 管道、`MiTVDaemon` 单队列合并与按需保活工作线程（背光内置最低下限 `1` 防黑屏） | **跨平台**（仅隐藏窗口 flag 为 Win32） |
-| `src/update.rs` | 按需检查更新与一键自更新模块：动态加载系统 `winhttp.dll`，通过 `302 Location` + `releases.atom` 探测新版与精简说明；便携可写目录下支持拉取 `lite.zip`、纯 Rust SHA-256 强制校验并无黑框热替换重启（保留 `config.ini` 与 `scrcpy/`） | 平台层（Windows） |
-| `src/scrcpy_proto.rs` | 纯 Rust 直连 `scrcpy-server` 异步非阻塞控制通道（独立写线程 + 鼠标增量合并队列 + `1.2s` TCP 写超时 + 单次精确 `DisconnectNotifier` + 异步清理）、UHID 67 字节虚拟相对鼠标、VelocityControl 预激发单帧突发、按键注入与双向剪贴板 | **100% 跨平台** |
-| `src/display.rs` | `QueryDisplayConfig` 多屏拓扑与实际重叠接缝区间（`seam_span`）检测、小米/红米 EDID（`0xA961`）识别、合盖与系统休眠/唤醒事件（`WM_POWERBROADCAST`）、多屏防幽灵弹窗定位、可选临时切「仅电脑屏幕」与合盖延迟开盖自动还原 | 平台层（Windows） |
-| `src/clipboard.rs` | Win32 `CF_UNICODETEXT` 读写与密码管理器隐私剪贴板格式过滤（`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`） | 平台层（Windows） |
-| `src/keymap.rs` | 12 个可映射动作、`KeyChord` 解析与格式化、预设和录制冲突检查。按修饰键精确匹配，Windows 高风险快捷键需确认，常用软件冲突提示仅针对多屏待命可用的动作 | **跨平台**（键码表抽象即可移植） |
-| `src/takeover/` | 模块化 4 态多屏 KVM 子系统：`mod.rs`（状态机总控、无锁 `StartControlParams` 连接、合盖开盖防抖还原扩展屏与休眠/断网/换 IP 自愈）、`state.rs`（共享原子态与修饰键/吞键位图）、`hooks.rs`（`WH_KEYBOARD_LL`/`WH_MOUSE_LL` 含死通道放行守卫、`WM_INPUT`、粘滞键抑制）、`edge.rs`（电脑阻力墙含幽灵屏防重叠保护 + `MiTVEdge` + `3.0x` 预激发对齐）、`dp_watcher.rs`（通过常驻 shell 监听 DP / HDMI 切换） | 平台层（Windows） |
-| `src/gdi.rs` / `src/flyout.rs` | 双缓冲 GDI+ Win11 圆角浮窗（自动跟随系统浅色/深色主题与任务栏配色）、矢量图标绘制、35ms 实时节流滑块、红点点击重连 | 平台层（Windows） |
-| `src/settings_ui.rs` / `src/keymap_ui.rs` | 原生 Win32 ComCtl32 v6 多屏设置窗口（含电脑回切信号源、深色标题栏、版本号、手动检查更新、诊断日志动态开关与「打开日志」按钮）与快捷键录制窗口，均支持 `WM_DPICHANGED` 动态缩放重排 | 平台层（Windows） |
-| `src/main.rs` | 单实例互斥锁与二次启动唤起、系统托盘消息循环（`TaskbarCreated` 图标自愈 / `WM_INPUT` / `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST` / `WM_SETTINGCHANGE`）与各子系统调度中枢 | 平台层（Windows） |
-| `assets/MiTVDaemon.java` | 电视端 3.2 KB 极轻常驻桥接进程，消除 `app_process` ART 虚拟机反复冷启动开销 | Android / MT9655 电视端 |
-| `assets/MiTVEdge.java` | 电视端 9.1 KB 完全自包含免 Root 3px 透明边沿悬浮传感器（内置 `SafeContentResolver` / `ShellContext`，零 `scrcpy-server` 类依赖），实现电视 → 电脑双向滑边与精确 `y` 坐标回传 | Android TV（免 Root） |
-| `extras/Fcitx5TvFix/` | 可选 Xposed / Vector 模块源码及预编译签名 `Fcitx5TvFix-v1.0.0.apk`（12.6 KB，CI 自动附带至每个 Release），修复 Fcitx5 在 HyperOS TV 非输入框界面的焦点与方向键拦截 | Android TV（仅 Root + Fcitx5） |
+| `src/config.rs` | `config.ini` 原子读写（兼容 UTF-8 BOM；检测到硬链接/Scoop `persist` 链接时自动原地覆写以保留链接）、可写便携目录优先 / 只读目录自动回退 `%LOCALAPPDATA%\MiKVM\`、`assets/` 与 `scrcpy/`（含系统 `PATH`）路径解析、系统浅色/深色主题查询、开机自启注册表 | 主体跨平台（自启/主题/硬链接检测与宽字符工具为 Win32） |
+| `src/sys_dll.rs` | 统一的系统 DLL 安全动态加载封装（强制 `LOAD_LIBRARY_SEARCH_SYSTEM32` 防劫持，解析失败自动 `FreeLibrary` 防泄漏，运行时校验符号名 NUL 终止），供 `ddc` / `lan_scan` / `update` / `gdi` 复用 | 平台层（Windows） |
+| `src/diag.rs` | 默认开启的自动轮转诊断日志（`DebugLog=True` / `--debug-log`，写数据目录 `mikvm.log`，512 KB 自动轮转），支持设置页动态开关与基于 `OnceLock` 的真正无锁 `panic` 崩溃强制落盘 | 平台层（Windows 时间戳） |
+| `src/ddc.rs` | 动态加载内置 `dxva2.dll`（VCP `0x10`，懒查询真实最大 VCP 值），对支持 DDC/CI 的外接显示器免 Root 直调 DP/HDMI 背光（注：Redmi G Pro 27U MT9655 澎湃OS 固件不支持 DDC/CI） | 平台层（Windows） |
+| `src/lan_scan.rs` | 动态调用 `iphlpapi.dll` 枚举在线私网 `/24` 网段、32 线程并发扫描 5555 端口并校验完整 24 字节 ADB `CNXN` 握手头过滤代理/TUN 假连通（失败/非目标主机自动断开），内置单飞 `REDISCOVER_IN_PROGRESS` 守卫与 `expected_old_addr` CAS 更新，再通过 `getprop` 优先识别小米/红米电视机型 | 平台层（Windows） |
+| `src/adb_proto.rs` | 纯 Rust 直连本地 ADB Server（`127.0.0.1:5037`）TCP 协议客户端（`get-state` / `connect` / `disconnect` / `shell,v2`，带累积输出上限校验），免频繁拉起 `adb.exe` 子进程 | **100% 跨平台** |
+| `src/adb.rs` / `src/adb/{deploy,source}.rs` | ADB 命令执行（优先走 `adb_proto.rs` 5037 直连，冷启动以 `Stdio::null()` 拉起服务，超时/字节有界防句柄继承挂起；内置私有 `AdbTransport` 测试接缝与类型化 `DeviceState`）、单次切源与实时焦点核验、3 活跃 JAR 与 `scrcpy-server` 原子部署、有界通道常驻按键 shell、`MiTVDaemon` 单队列合并与超时读线程（背光内置最低下限 `1` 防黑屏） | 主体跨平台（仅隐藏窗口标记与 DDC 回退为 Win32） |
+| `src/update.rs` | 按需检查更新与一键自更新模块：动态加载系统 `winhttp.dll`（仅信任 GitHub 主机 HTTPS 重定向），通过 `302 Location` + `releases.atom` 探测新版与精简说明；便携可写目录下支持拉取 `lite.zip`、纯 Rust SHA-256 强制校验、暂存区防重解析点校验、严格 `GetSystemDirectoryW` System32 工具解析，并优先重命名交换 `MiKVM.exe`（`.upd.bak` 失败自动回滚且必拉起原程序，保留 `config.ini` 与 `scrcpy/`） | 平台层（Windows） |
+| `src/scrcpy_proto.rs` / `src/scrcpy_proto/server_log.rs` | 纯 Rust 直连 `scrcpy-server` 异步非阻塞控制通道（独立写线程 + 鼠标增量合并队列 + `1.2s` TCP 写超时 + 单次精确 `DisconnectNotifier` + `close_sync()`/`Drop` 兜底）、UHID 67 字节虚拟相对鼠标、VelocityControl 预激发单帧突发、按键注入与双向剪贴板；附按 PID 关联的服务器日志解析器 | 核心协议跨平台（`server_log.rs` 100% 跨平台，仅 `adb` 隐藏窗口标记为 Win32） |
+| `src/display.rs` | `QueryDisplayConfig` 多屏拓扑（按 `source_key` + 桌面 `RECT` 跨 GPU 复制去重，排除内屏并优先尊重显式 `TvMonitorHint`）与实际重叠接缝区间（`seam_span`）检测、小米/红米 EDID（`0xA961`）识别、合盖与系统休眠/唤醒事件（`WM_POWERBROADCAST`）、多屏防幽灵弹窗定位、可选临时切「仅电脑屏幕」与合盖延迟开盖自动还原 | 平台层（Windows） |
+| `src/clipboard.rs` | Win32 `CF_UNICODETEXT` 读写（带归属窗口与 `OpenClipboard` 重试）与密码管理器隐私剪贴板格式过滤（`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`） | 平台层（Windows） |
+| `src/keymap.rs` | 12 个可映射动作、`KeyChord` 解析与格式化（严禁 `VK 0x00`/鼠标键/越界键码）、预设和录制冲突检查。按修饰键精确匹配，Windows 高风险快捷键需确认，常用软件冲突提示仅针对多屏待命可用的动作 | 逻辑跨平台（当前键码常量基于 Win32 `VK_*`） |
+| `src/takeover/` | 模块化 4 态多屏 KVM 子系统：`mod.rs`（主线程 `TAKEOVER_UI` + 可重入事件队列与无锁 `ControlStarter` 消除同线程锁死锁、独立 `watch_gen` 与 `recovery_gen`、合盖开盖防抖还原扩展屏与休眠/断网/换 IP 自愈）、`state.rs`（共享原子态、`TvStripSide`、修饰键含 `MOD_WIN` 与吞键位图）、`hooks.rs`（`WH_KEYBOARD_LL`/`WH_MOUSE_LL` 含零 I/O 死通道放行守卫、Win32 `VK`→Android 键码映射、`WM_INPUT`、粘滞键抑制）、`edge.rs`（电脑阻力墙含幽灵屏防重叠保护 + `MiTVEdge` 异步写线程与有界 `READY` 超时 + `3.0x` 预激发对齐）、`dp_watcher.rs`（可强杀常驻 shell 监听 DP / HDMI 切换，带 3s 单次探测超时） | 平台层（Windows） |
+| `src/gdi.rs` / `src/flyout.rs` | 双缓冲 GDI+ Win11 圆角浮窗（自动跟随系统浅色/深色主题与任务栏配色）、矢量图标绘制、35ms 实时节流滑块（中断拖动/收起自动补交终值）、红点点击重连 | 平台层（Windows） |
+| `src/settings_ui.rs` / `src/keymap_ui.rs` | 原生 Win32 ComCtl32 v6 多屏设置窗口（含电脑回切信号源、深色标题栏、版本号、手动检查更新、诊断日志动态开关与「打开日志」按钮）与快捷键录制窗口，均支持 `WM_DPICHANGED` 动态缩放重排、实时合盖定位与 `IsDialogMessageW` 键盘导航（`Tab`/`Enter`/`Esc`） | 平台层（Windows） |
+| `src/main.rs` | 单实例互斥锁与二次启动唤起、系统托盘消息循环（`TaskbarCreated` 图标自愈 / `IsDialogMessageW` / `WM_INPUT` / `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST` / `WM_SETTINGCHANGE`）与主线程无死锁调度中枢 | 平台层（Windows） |
+| `assets/MiTVDaemon.java` | 电视端 ~3.4 KB 极轻常驻桥接进程，消除 `app_process` ART 虚拟机反复冷启动开销（异常自动解包 `InvocationTargetException`，`finally` 保证退出） | Android / MT9655 电视端 |
+| `assets/MiTVEdge.java` | 电视端 ~9.5 KB 完全自包含免 Root 3px 透明边沿悬浮传感器（内置 `SafeContentResolver` / `ShellContext` + 按需反射加载的 `ShellContextApi31`，零 `scrcpy-server` 类依赖，单调时钟节流），实现电视 → 电脑双向滑边与精确 `y` 坐标回传 | Android TV（免 Root） |
+| `extras/Fcitx5TvFix/` | 可选 Xposed / Vector 模块源码（Modern Xposed API 101 清单 + 逐 Hook 异常隔离）及预编译签名 `Fcitx5TvFix-v1.0.0.apk`（12.6 KB，CI 自动附带至每个 Release），修复 Fcitx5 在 HyperOS TV 非输入框界面的焦点与方向键拦截 | Android TV（仅 Root + Fcitx5） |
 
 ---
 
@@ -102,13 +102,13 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
 - **休眠唤醒、Wi-Fi 瞬断与换 IP 自愈**：
   - 收到 `PBT_APMSUSPEND` 时，程序释放钩子和长连接。唤醒后，程序对 `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND` 做 3 秒防抖，清理失效的 ADB 连接并探测信号源。若电视仍在系统桌面或应用中，有可见电脑屏幕时恢复到 `TvStandby`，保留电脑焦点。没有可见电脑屏幕时进入 `TvLocked`。
   - Wi-Fi 瞬断导致控制通道意外断开（`WM_CONTROL_EXITED`）时，立刻归还电脑键鼠控制权，后台按 `1s → 2s → 4s` 退避执行 `adb disconnect` + `connect` 强制重连；若原 IP 连续失败（如路由器重启 DHCP 重分 IP），自动按网段执行一次 `lan_scan::rediscover_xiaomi_tv`（仅采纳已验证的小米/红米电视机型），找回新 IP 后自动更新落盘 `config.ini`、托盘提示并静默重连（点击切源或手动重连红点遇到失联时同样自动找回）。
-- **全链路防卡死保护（零阻塞钩子 & 死通道兜底）**：
+- **全链路防卡死保护（零阻塞钩子、无死锁主线程 & 死通道兜底）**：
   - `ScrcpyControlClient` 通过有界无阻塞队列（自动合并连续鼠标位移，队满时保留松键/松鼠标与 `ReleaseAllInputs` 防卡键）+ 独立写线程发送 TCP 报文，并设置 **`1.2s` 写超时**，避免 `adb forward` 环回口进入 TCP 零窗口死等拖死 Windows 低级钩子；写超时与读 EOF 统一经 `DisconnectNotifier` 精确触发一次 `WM_CONTROL_EXITED`，杜绝漏报。
-  - 低级键鼠钩子在吞键/吞点击前执行 `is_tv_channel_live_or_bail()` 检查，通道异常时立即放行给 Windows 并触发退出；后台连接经 `StartControlParams` 无锁运行，`close()`（通过 `Condvar` 等待写线程释放键鼠包，上限 180ms） / 边沿传感器 / 常驻 shell 启停全部异步化，`DeviceController` 通过 `daemon_alive` 原子标志断开背光队列与守护进程锁链，透明幽灵触发窗内置 `rects_overlap()` 保护严禁覆盖可见电脑屏。
+  - 低级键鼠钩子在吞键/吞点击前执行零 I/O 的 `is_tv_channel_live_or_bail()` 检查，通道异常时立即放行给 Windows 并由主线程记录日志和退出；主线程通过 `TAKEOVER_UI`（`RefCell` + `DEFERRED_TAKEOVER_EVENTS` 可重入排空队列）替代跨线程 `Mutex<TakeoverSession>`，彻底消除 Win32 同步消息重入死锁；后台连接经无锁 `ControlStarter` 运行，`close()`（通过 `Condvar` 等待写线程释放键鼠包，上限 180ms；退出时走 `close_sync()` + `Drop` 兜底） / 边沿传感器（异步写线程 + 3.5s `READY` 超时） / 可强杀 `dp_watcher`（3s 单次探测超时）全部异步化，`DeviceController` 通过 `clear_daemon_locked` 与超时读线程断开背光队列与守护进程锁链，透明幽灵触发窗内置 `rects_overlap()` 保护严禁覆盖可见电脑屏。
 
 ### 2.4 `MiTVEdge` 文本协议（stdin / stdout）
 
-`MiTVEdge.jar` 完全自包含（仅需 `CLASSPATH=/data/local/tmp/MiTVEdge.jar`，不依赖 `scrcpy-server.jar` 内部类），在 `com.android.shell`（`uid 2000` + `appops set com.android.shell SYSTEM_ALERT_WINDOW allow`）下免 Root 运行，内置轻量 `SafeContentResolver`（动态 `IContentProvider` 代理）、`ShellContext` 与 `ActivityThread` 初始化逻辑，兼容 Android 10–15+ `app_process` 挂载 `TYPE_APPLICATION_OVERLAY`：
+`MiTVEdge.jar` 完全自包含（仅需 `CLASSPATH=/data/local/tmp/MiTVEdge.jar`，不依赖 `scrcpy-server.jar` 内部类），在 `com.android.shell`（`uid 2000` + `appops set com.android.shell SYSTEM_ALERT_WINDOW allow`）及系统/Root 会话下均统一包装内置轻量 `SafeContentResolver`（动态 `IContentProvider` 代理）与 `ShellContext`（Android 12+ 按需反射加载 `ShellContextApi31` 提供 `AttributionSource`，避免 Android 10/11 字节码验证失败），兼容 Android 10–15+ `app_process` 挂载 `TYPE_APPLICATION_OVERLAY`：
 
 | 方向 | 报文 | 说明 |
 | :--- | :--- | :--- |
@@ -179,17 +179,17 @@ Key.Power=Ctrl+Alt+P
 
 ## 4. macOS 移植接入指南（欢迎 PR）
 
-`Cargo.toml` 已将 `windows-sys` 隔离在 `[target.'cfg(windows)'.dependencies]` 下。且直连控制协议层 `src/scrcpy_proto.rs` 与核心层 `adb.rs` / `config.rs` / `keymap.rs` 均不依赖重型桌面框架，移植 macOS 只需补齐 3 个原生适配模块：
+`Cargo.toml` 已将 `windows-sys` 隔离在 `[target.'cfg(windows)'.dependencies]` 下。本地 ADB 协议客户端 `src/adb_proto.rs` 与日志解析器 `src/scrcpy_proto/server_log.rs` 已 100% 平台无关；直连控制协议层 `src/scrcpy_proto.rs` 与核心层 `adb.rs` / `config.rs` / `keymap.rs` 也已清理完跨模块 Win32 键码耦合（仅余少量 `#[cfg(windows)]` 进程/注册表/键码表隔离工作），移植 macOS 只需补齐 3 个原生适配模块：
 
 1. **状态栏与浮窗**：使用 `NSStatusBar` + `NSPopover`（SwiftUI 或 `objc2-app-kit`）。
-2. **多屏拓扑与键鼠捕获**：使用 `CGGetActiveDisplayList` + `CGEventTapCreate`（辅助功能授权）捕获相对鼠标增量与热键，直接喂给跨平台的 `ScrcpyControlClient`（无需再切换输入法或维护隐形 `scrcpy` 窗口）。
+2. **多屏拓扑与键鼠捕获**：使用 `CGGetActiveDisplayList` + `CGEventTapCreate`（辅助功能授权）捕获相对鼠标增量与热键，直接喂给 `ScrcpyControlClient`（无需再切换输入法或维护隐形 `scrcpy` 窗口）。
 3. **剪贴板桥接**：使用 `NSPasteboard` 并过滤 `org.nspasteboard.ConcealedType` / `TransientType`。
 
 ---
 
 ## 5. 发布检查清单
 
-1. 在 Windows 上运行 `cargo test`，确认全部通过（共 76 项）。运行 `cargo build --release`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，并验证 ComCtl32 v6 和 PerMonitorV2 清单。
-2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
+1. 在 Windows 上运行 `cargo test`，确认全部通过（共 91 项）。运行 `cargo build --release`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，验证 ComCtl32 v6 和 PerMonitorV2 清单，校验标签与 `Cargo.toml`/`assets/app.manifest`/`extras/scoop/mikvm.json` 版本一致，并对锁定版本的 `scrcpy` 压缩包校验 SHA-256。
+2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`*.log.old`、`HANDOFF.md`、`.handoffs/`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
-4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.0.apk` 与 `SHA256SUMS.txt`。
+4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将在独立受控的 `release` job 中自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.0.apk` 与 `SHA256SUMS.txt`。

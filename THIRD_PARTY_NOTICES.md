@@ -6,7 +6,7 @@ MiKVM includes or interoperates with the following open-source projects:
 - Repository: https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch
 - License: MIT
 - Used components / references:
-  - `assets/VolDirectTool.jar` (direct Android AudioManager volume control via `app_process`)
+  - `assets/VolDirectTool.jar` (legacy archived reference; no longer deployed or packaged, replaced by `MiTVDaemon.jar` and rootless `cmd media_session volume`)
   - Input source switching commands and tray flyout UI inspiration
 
 ## 2. Mimonitor_Toolbox (MIT License)

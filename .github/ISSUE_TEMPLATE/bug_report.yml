@@ -6,14 +6,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈！MiKVM 默认已在程序同目录记录诊断日志 `mikvm.log`（仅含局域网 IP，不含剪贴板文本与按键明文，满 512 KB 自动轮转）。
+        感谢反馈！MiKVM 默认已在数据目录（程序同目录，若位于只读安装目录则自动回退到 `%LOCALAPPDATA%\MiKVM\`）记录诊断日志 `mikvm.log`（仅含局域网 IP，不含剪贴板文本与按键明文，满 512 KB 自动轮转）。
         你可以在托盘浮窗点击 **「ADB 设置...」 → 「打开日志」** 快速找到日志文件。
 
   - type: input
     id: version
     attributes:
       label: MiKVM 版本
-      placeholder: 例如 v2.2.0 (full.zip / lite.zip / 源码编译)
+      placeholder: 例如 v2.3.4 (full.zip / lite.zip / 源码编译)
     validations:
       required: true
 

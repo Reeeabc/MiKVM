@@ -40,8 +40,8 @@ Compile with Java 8 bytecode (`javac --release 8 -d target\dex_tmp\out assets\<N
   - Keep the GitHub Release title strictly as pure **`vX.Y.Z`** (enforced automatically by `name: ${{ github.ref_name }}`); any tag summary line is automatically placed as `## <summary>` at the top of Release Notes.
   - Keep Release Notes **clean, concise, and user-facing** (crisp highlights + download guide; avoid verbose low-level implementation details — they are also fetched directly into the in-app update dialog via `releases.atom`, which truncates at 12 lines / 520 chars).
 - Automatically produces and attaches to GitHub Releases:
-  - `MiKVM-windows-x64-full.zip` (bundles official `adb` + `scrcpy-server` under `scrcpy/`)
-  - `MiKVM-windows-x64-lite.zip` (~200 KB binary + `assets/*.jar` + docs)
+  - `MiKVM-windows-x64-full.zip` (bundles pinned & SHA-256 verified official `adb` + `scrcpy-server` under `scrcpy/`)
+  - `MiKVM-windows-x64-lite.zip` (~200 KB compressed archive containing ~600 KB `MiKVM.exe` + 3 active `assets/*.jar` + docs)
   - `Fcitx5TvFix-v1.0.0.apk` (optional HyperOS TV Xposed/Vector module for Fcitx5 Android)
   - `SHA256SUMS.txt`
 - `build.rs` embeds `assets/app.manifest` (ComCtl32 v6 + PerMonitorV2 DPI) via `windres` (GNU) or `rc` (MSVC).
@@ -57,40 +57,41 @@ MiKVM/
 ├── .agents/skills/                # Project-level engineering skills (tdd, codebase-design, diagnosing-bugs, code-review)
 ├── assets/
 │   ├── app.manifest               # Win11 visual styles + PerMonitorV2 DPI manifest
-│   ├── MiTVDaemon.java / .jar     # 3.2 KB on-demand stdin/stdout TV daemon (6–9ms backlight/volume)
-│   ├── MiTVEdge.java / .jar       # 9.1 KB self-contained rootless 3px TV edge hover sensor (Phase 2)
+│   ├── MiTVDaemon.java / .jar     # ~3.4 KB on-demand stdin/stdout TV daemon (6–9ms backlight/volume)
+│   ├── MiTVEdge.java / .jar       # ~9.5 KB self-contained rootless 3px TV edge hover sensor (Phase 2, Android 10–15+)
 │   ├── MtkDirectTool.jar          # Fallback MTK hardware backlight tool (MIT, Mimonitor_Toolbox)
-│   └── VolDirectTool.jar          # Legacy archived volume tool (MIT; no longer deployed, replaced by `cmd media_session volume`)
+│   └── VolDirectTool.jar          # Legacy archived volume tool (MIT; no longer deployed or packaged, replaced by `cmd media_session volume`)
 ├── docs/
 │   ├── ARCHITECTURE.md            # Detailed human-facing architecture & macOS porting guide
 │   └── screenshots/               # README showcase media (demo.gif, flyout.jpg, settings-v2.3.jpg, keymap.jpg)
 ├── extras/
-│   ├── Fcitx5TvFix/               # Optional Xposed/Vector module source + signed Fcitx5TvFix-v1.0.0.apk (12.6 KB)
+│   ├── Fcitx5TvFix/               # Optional Xposed/Vector module source (API 101 metadata) + signed Fcitx5TvFix-v1.0.0.apk (12.6 KB)
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # Windows tests (76), manifest check, tag-driven Release Notes and 4 assets
+│   └── workflows/release.yml      # Least-privilege CI: Windows tests (91), version/manifest/DLL/scrcpy SHA-256 gates, tag-only release job
 └── src/
-    ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
-    ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + lock-free panic hook
-    ├── config.rs                  # config.ini atomic loader/saver, portable or %LOCALAPPDATA%\MiKVM read-only fallback, theme query, autostart
+    ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, IsDialogMessageW, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
+    ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + OnceLock lock-free panic hook
+    ├── config.rs                  # config.ini atomic/hardlink-safe loader/saver, portable or %LOCALAPPDATA%\MiKVM fallback, theme query, autostart
     ├── sys_dll.rs                 # Shared System32-only dynamic DLL loader (`LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` + RAII `FreeLibrary`)
     ├── ddc.rs                     # Optional DDC/CI VCP 0x10 fallback via dynamic dxva2.dll (DDC-capable monitors only; 27U MT9655 lacks DDC/CI)
-    ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + ADB CNXN banner check (TUN-safe) + prop ranking
-    ├── adb_proto.rs               # Direct TCP client for local ADB server (127.0.0.1:5037: get-state, connect, disconnect, shell,v2)
-    ├── adb.rs                     # ADB runner (5037 direct first + adb.exe fallback), status query, MiTVDaemon, MIN_BACKLIGHT=1 guard
+    ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + 24-byte ADB CNXN check + single-flight CAS rediscovery
+    ├── adb_proto.rs               # Direct TCP client for local ADB server (127.0.0.1:5037: get-state, connect, disconnect, shell,v2 with total cap)
+    ├── adb.rs                     # ADB runner (5037 direct first + Stdio::null start-server + bounded adb.exe fallback), internal AdbTransport seam, MiTVDaemon, MIN_BACKLIGHT=1 guard
     ├── adb/deploy.rs              # Bounded, size-checked staging for the 3 active helper JARs and scrcpy-server
-    ├── adb/source.rs              # One-shot input switch and bounded live focus verification
-    ├── update.rs                  # On-demand update checker & self-updater via dynamic winhttp.dll (302 + releases.atom + SHA-256 verified lite.zip)
-    ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier), UHID mouse
-    ├── display.rs                 # QueryDisplayConfig topology, overlap seam_span, Xiaomi EDID 0xA961, lid/sleep/resume & deferred Extend restore
-    ├── clipboard.rs               # Win32 CF_UNICODETEXT sync with password-manager privacy format filtering
+    ├── adb/source.rs              # One-shot input switch and bounded live focus verification (`parse_focus`)
+    ├── update.rs                  # On-demand update checker & atomic `.upd.bak` rollback self-updater via dynamic winhttp.dll + strict System32 + SHA-256
+    ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier + close_sync/Drop), UHID mouse
+    ├── scrcpy_proto/server_log.rs # Bounded PID-correlated scrcpy-server & Android exception log analyzer (max 4 lines / 200 chars)
+    ├── display.rs                 # QueryDisplayConfig topology (cross-GPU RECT dedup), overlap seam_span, Xiaomi EDID 0xA961, lid/sleep/resume & deferred Extend restore
+    ├── clipboard.rs               # Win32 CF_UNICODETEXT sync (owner HWND + retry) with password-manager privacy format filtering
     ├── takeover/                  # Modular 4-state multi-screen KVM subsystem
-    │   ├── mod.rs                 # TakeoverSession state machine, lock-free StartControlParams, deferred lid-open Extend restore, auto-recovery
-    │   ├── state.rs               # Shared lock-free atomics, TakeoverMode, HELD_MODS, SWALLOWED_VKS bitset
-    │   ├── hooks.rs               # WH_KEYBOARD_LL, WH_MOUSE_LL (with dead-channel bailout), WM_INPUT, SendInput flush, StickyKeysGuard
-    │   ├── edge.rs                # PC elastic edge trigger (with ghost overlap guard), TvEdgeSensor (MiTVEdge), 3.0x primed alignment
-    │   └── dp_watcher.rs          # Persistent adb shell watcher (with auto-respawn) for DP / HDMI input changes
+    │   ├── mod.rs                 # UI-thread TakeoverSession (`TAKEOVER_UI` + re-entrant queue), lock-free ControlStarter, decoupled watch_gen, auto-recovery
+    │   ├── state.rs               # Shared lock-free atomics, TakeoverMode, TvStripSide, HELD_MODS (incl. MOD_WIN), SWALLOWED_VKS bitset
+    │   ├── hooks.rs               # WH_KEYBOARD_LL, WH_MOUSE_LL (zero-I/O dead-channel bailout), Win32 VK->Android mapping, WM_INPUT, SendInput flush, StickyKeysGuard
+    │   ├── edge.rs                # PC elastic edge trigger (with ghost overlap guard), async TvEdgeSensor (MiTVEdge), 3.0x primed alignment
+    │   └── dp_watcher.rs          # Killable persistent adb shell watcher (3s per-probe timeout) for DP / HDMI input changes
     ├── keymap.rs                  # KeyChord, KeyAction (12 actions incl. ToggleFocus), parser/formatter, presets 1/2
     ├── keymap_ui.rs               # Native Win32 click-to-record shortcut editor (multi-monitor & WM_DPICHANGED aware)
     ├── flyout.rs                  # Double-buffered GDI+ Win11 rounded flyout (Light/Dark theme auto-sync, MIN_BACKLIGHT=1 floor)
@@ -102,9 +103,9 @@ MiKVM/
 
 ## 4. Critical Engineering Invariants & Pitfalls (DO NOT BREAK)
 
-1. **Zero `RefCell` Re-entrancy Across Win32 Calls (`panic = "abort"` crashes immediately!)**
-   - `FLYOUT_STATE`, `SETTINGS_STATE`, `KEYMAP_STATE`, and `APP_HOST` are `thread_local! { RefCell<Option<...>> }`.
-   - **Rule**: NEVER call any Win32 API that synchronously dispatches window messages (`ShowWindow`, `SetWindowPos`, `SetForegroundWindow`, `DestroyWindow`, `ReleaseCapture`, `SetCapture`, `SetWindowTextW`, `Shell_NotifyIconW`, `emit_action`) while holding `.borrow()` or `.borrow_mut()`. Extract needed fields/handles, drop the borrow, THEN invoke Win32.
+1. **Zero `RefCell` Re-entrancy & Zero Cross-Thread UI Mutex Deadlocks (`panic = "abort"` crashes immediately!)**
+   - `FLYOUT_STATE`, `SETTINGS_STATE`, `KEYMAP_STATE`, `APP_HOST`, and `TAKEOVER_UI` are `thread_local! { RefCell<Option<...>> }`.
+   - **Rule**: NEVER call any Win32 API that synchronously dispatches window messages (`ShowWindow`, `SetWindowPos`, `SetForegroundWindow`, `DestroyWindow`, `ReleaseCapture`, `SetCapture`, `SetWindowTextW`, `Shell_NotifyIconW`, `SetDisplayConfig`, `emit_action`) while holding `.borrow()`, `.borrow_mut()`, or a non-reentrant `Mutex` shared with `host_wnd_proc`. Extract needed fields/handles, drop the borrow, THEN invoke Win32. Re-entrant `TAKEOVER_UI` events are queued into `DEFERRED_TAKEOVER_EVENTS` and drained cleanly on the UI thread.
    - Store UI callbacks (`FlyoutState::on_action`, `SettingsState::on_saved`) as `Arc<dyn Fn(...)>` and clone the `Arc` before dropping the `RefCell` borrow — never extract raw `*const dyn Fn` pointers out of a `RefCell`.
 
 2. **Win32 Window Class Brush Lifetime**
@@ -113,8 +114,8 @@ MiKVM/
 3. **Direct `scrcpy-server` Control Engine, Zero-Block Async Writer & Modifier Isolation**
    - **NEVER perform blocking TCP I/O, blocking subprocess waits, or long mutex locks on the UI thread or inside low-level hooks!** `ScrcpyControlClient` uses a bounded non-blocking `WriteQueue` (capacity 256, coalescing consecutive `MouseMove` deltas, and retaining critical release events when full) drained by a dedicated writer thread over `Arc<TcpStream>` with a **`1200ms` write timeout** — this prevents `127.0.0.1` `adb forward` TCP Zero-Window Probing from stalling hooks and triggering Windows' 300ms `LowLevelHooksTimeout` eviction.
    - **Exact-once `DisconnectNotifier`**: Both writer errors/timeouts and reader EOF MUST funnel through `DisconnectNotifier::notify_unexpected_disconnect()` + `socket.shutdown(Shutdown::Both)`. Never flip `alive = false` on a write error without invoking `on_disconnect()`, or the reader thread's `alive.swap(false)` will silently swallow `WM_CONTROL_EXITED`!
-   - **Lock-free connect & async teardown**: Extract `StartControlParams` under a brief lock and run `TakeoverSession::run_start_control_blocking` WITHOUT holding `takeover.lock()`. Keep `ScrcpyControlClient::close()` (waits up to 180ms via `Condvar` for writer flush, plus 2s bounded `adb forward --remove`), `stop_edge_sensor()`, and `start/stop_persistent_shell_async()` strictly off the UI thread.
-   - Swallowing physical `Ctrl`/`Shift`/`Alt` keys in `WH_KEYBOARD_LL` prevents Windows from updating `GetAsyncKeyState`. Therefore `TvFocused`/`TvLocked` MUST track modifiers exclusively via lock-free `HELD_MODS` (`tv_held_mod_mask()` / `android_metastate_from_held()`), NEVER reading `GetAsyncKeyState` during TV capture!
+   - **Lock-free connect & async teardown**: Extract `StartControlParams` via the lock-free cloneable `ControlStarter` and run `TakeoverSession::run_start_control_blocking` off the UI thread. Keep `ScrcpyControlClient::close()` (waits up to 180ms via `Condvar` for writer flush, plus 2s bounded `adb forward --remove`; `stop_for_exit()` uses `close_sync()` + `Drop` safety net), `stop_edge_sensor()`, and `start/stop_persistent_shell_async()` strictly off the UI thread.
+   - Swallowing physical `Ctrl`/`Shift`/`Alt` keys in `WH_KEYBOARD_LL` prevents Windows from updating `GetAsyncKeyState`. Therefore `TvFocused`/`TvLocked` MUST track modifiers exclusively via lock-free `HELD_MODS` (`tv_held_mod_mask()` / `android_metastate_from_held()`, including `MOD_WIN`), NEVER reading `GetAsyncKeyState` during TV capture!
    - Conversely, when switching PC → TV via a combo hotkey (e.g., `Ctrl+Alt+S` / `Ctrl+Shift+S`), call `release_pc_modifiers_and_swallow()` (`SendInput(KEYEVENTF_KEYUP)` + `0xFF` Alt/Win menu mask) *before* flipping `MODE_ATOMIC`, otherwise Windows gets stuck with `Ctrl`/`Shift` held down when the user releases the keys while in `TvFocused`!
    - Suppress Windows 5x-Shift StickyKeys popup via `StickyKeysGuard` (`SPI_SETSTICKYKEYS` without registry write) strictly while capturing TV, and restore on standby/exit.
    - Because there is no focus-stealing `scrcpy.exe` window, Windows IMEs are never disturbed (`src/ime.rs` is retired).
@@ -122,8 +123,8 @@ MiKVM/
 4. **Unified `WH_KEYBOARD_LL` / `WH_MOUSE_LL` & Dead-Channel Bailout (Never Re-introduce `RegisterHotKey`)**
    - Windows reserves `VK_F12` for debuggers and blocks `RegisterHotKey` on it.
    - `TvStandby` keeps `WH_KEYBOARD_LL` active *only* for `KeyAction::is_standby_global()` (`ReturnDp` and `ToggleFocus`), passing all other keys straight to Windows; `Idle` uninstalls hooks completely.
-   - **Dead-channel bailout guard**: Before swallowing any PC keystroke or mouse event in `TvFocused`/`TvLocked`, hooks check `is_tv_channel_live_or_bail()` — if `GLOBAL_CLIENT` is missing or `!is_alive()`, they immediately post `WM_CONTROL_EXITED` (once) and pass the input straight through via `CallNextHookEx` so PC input can never be swallowed into a dead channel!
-   - Use lock-free 256-bit `SWALLOWED_VKS` (`[AtomicU64; 4]`) and `try_lock()` inside hook callbacks; NEVER block inside a low-level hook.
+   - **Dead-channel bailout guard**: Before swallowing any PC keystroke or mouse event in `TvFocused`/`TvLocked`, hooks check `is_tv_channel_live_or_bail()` — if `GLOBAL_CLIENT` is missing or `!is_alive()`, they immediately post `WM_CONTROL_EXITED` (once, with `wParam=1` so the UI thread logs the bailout with zero disk I/O inside the hook) and pass the input straight through via `CallNextHookEx` so PC input can never be swallowed into a dead channel!
+   - Use lock-free 256-bit `SWALLOWED_VKS` (`[AtomicU64; 4]`) and `try_lock()` inside hook callbacks; NEVER block or call `diag_log!` inside a low-level hook. Include `MOD_WIN` in both `standby_mod_mask()` and `tv_held_mod_mask()` so Windows shortcuts (`Win+Shift+S`, `Win+D`) are never hijacked.
    - **Keydown routing order (`decide_tv_keydown`)**: In `TvFocused`/`TvLocked`, skip repeated modifiers already in `SWALLOWED_VKS`, then match hotkeys FIRST so `action.is_repeatable()` (`VolUp`/`VolDown`/`BrightnessUp`/`BrightnessDown`) auto-repeats cleanly while held; only swallow unmatched already-swallowed keys right before forwarding `ACTION_DOWN` to Android TV (preventing stuck keys when a switch hotkey is held across `TvStandby -> TvFocused`).
 
 5. **Single-Frame Primed Burst PC → TV `y`-Alignment (`3.000x` VelocityControl)**
@@ -132,12 +133,12 @@ MiKVM/
    - Wi-Fi ADB hover confirmation latency can spike to `62–125ms` — keep `wait_edge_seq` timeout at `160ms` (never shrink below `140ms`).
 
 6. **`MiTVEdge.jar` Self-Contained Rootless Overlay & Anti-Drop Hover Protocol**
-   - Under `uid 2000` (`adb shell`), `MiTVEdge.jar` runs **100% standalone** via `appops set com.android.shell SYSTEM_ALERT_WINDOW allow` + `CLASSPATH=/data/local/tmp/MiTVEdge.jar /system/bin/app_process /data/local/tmp MiTVEdge <side>` with zero dependency on `scrcpy-server.jar` internal classes (it ships its own `SafeContentResolver` with a dynamic `IContentProvider` proxy, `ShellContext`, and `ActivityThread` `mBoundApplication` / `mConfigurationController` bootstrap).
-   - NEVER throttle away large hover jumps in `MiTVEdge.java`: always emit immediately on `ACTION_HOVER_ENTER` or `|r10k - lastEmittedR10k| >= 60`, otherwise multi-packet bursts lose their final landed coordinate!
-   - Cache `last_side` in both Rust `TvEdgeSensor` and Java `updateSideOnMain` so PC ↔ TV switches never trigger redundant `wmUpdateView` relayouts.
+   - Under both rootless `uid 2000` (`adb shell` + `appops set com.android.shell SYSTEM_ALERT_WINDOW allow`) and system/root sessions, `MiTVEdge.jar` runs **100% standalone** via `CLASSPATH=/data/local/tmp/MiTVEdge.jar /system/bin/app_process /data/local/tmp MiTVEdge <side>` with zero dependency on `scrcpy-server.jar` internal classes (it ships its own `SafeContentResolver` with a dynamic `IContentProvider` proxy, `ShellContext` with API 31+ `ShellContextApi31` loaded reflectively only when `AttributionSource` exists for Android 10–15+ compatibility, and `ActivityThread` `mBoundApplication` / `mConfigurationController` bootstrap).
+   - NEVER throttle away large hover jumps in `MiTVEdge.java`: always emit immediately on `ACTION_HOVER_ENTER` or `|r10k - lastEmittedR10k| >= 60` (using monotonic `System.nanoTime()` for the 16ms sub-threshold throttle), otherwise multi-packet bursts lose their final landed coordinate!
+   - Cache `last_side` in both Rust `TvEdgeSensor` (using an async non-blocking writer thread and bounded 3.5s `READY` timeout) and Java `updateSideOnMain` (updating `currentSide` only after `wmUpdateView` succeeds) so PC ↔ TV switches never trigger redundant `wmUpdateView` relayouts.
 
 7. **Multi-Monitor Ghost-Screen Handling, Overlap Seam Mapping & `TvEdgeSide` Persistence (`QueryDisplayConfig`)**
-   - Redmi G Pro 27U keeps DP HPD continuously active even when switched to Android TV. Use `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` + Xiaomi EDID `0xA961` / `"Mi Monitor"` matching to separate `visible_pc_monitors` from `tv_ghost_monitor`, deduplicating Clone/Duplicate mode by `source_key`.
+   - Redmi G Pro 27U keeps DP HPD continuously active even when switched to Android TV. Use `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)` + explicit `TvMonitorHint` (prioritized over Xiaomi EDID `0xA961` / `"Mi Monitor"`, excluding internal panels `!is_internal`) to separate `visible_pc_monitors` from `tv_ghost_monitor`, deduplicating Clone/Duplicate mode by both `source_key` and desktop `RECT` (cross-GPU iGPU+dGPU safe).
    - `DisplayTopology::seam_span` computes the actual shared overlap interval between the TV ghost screen and all adjacent PC monitors on that seam (handling staggered dual-screen, top/bottom, and 3-screen layouts); both `compute_pc_entry_ratio_10k` and `DisplayTopology::point_on_pc_edge` map strictly against `seam_span`.
    - `persist_detected_edge_side()` auto-saves Extend-mode `TvEdgeSide` to `config.ini` whenever it changes (at startup, on `WM_DISPLAYCHANGE`, and BEFORE `AutoInternalOnTv` collapses to single-screen).
    - **Deferred lid-open Extend restore**: When `AutoInternalOnTv=True` and the user returns to DP or HDMI while the laptop lid is closed, `SavedDisplayConfig::restore_or_defer(false)` preserves the Extend snapshot instead of discarding it, and `TakeoverSession` restores Extend via a debounced `TIMER_DEFERRED_DISPLAY_RESTORE` (650ms initial / 250ms post-`WM_DISPLAYCHANGE` / 1000ms fallback retry) after `LidChanged(true)`. Register `register_lid_notification()` only after `APP_HOST` is populated so closed-lid startup receives initial lid state.
@@ -147,12 +148,12 @@ MiKVM/
 8. **PC Return Source, External Input Watcher, Device Rediscovery & `MiTVDaemon.jar` Lifecycle**
    - `Key.ReturnDp` and the tray's return action both use `PcSource` (`Auto`, `Dp`, `Hdmi1`, `Hdmi2`). In `Auto`, the UI uses the last known external input or DP. If the cache is empty, the worker calls `resolve_pc_source_or_query()` to check the TV's last input before falling back to DP. Explicit flyout input buttons bypass this choice.
    - On a single panel, prepare control before HOME when auto-takeover is enabled. With a visible PC screen, switch first and allow a tray retry. Wait for live source confirmation before publishing a new capture session. Never replay shell commands on a lost acknowledgement or missing exit packet.
-   - `start_dp_return_watcher()` reuses a persistent `adb shell` stream (auto-respawning after pipe drops) to detect `ExternalSourceActivity` for any DP or HDMI input, tagging `WM_DP_RETURNED` with the active `recovery_gen` so stale events can never tear down a newer session. `WM_DP_RETURNED` ends control and refreshes status without issuing another source switch.
-   - A failed first status refresh can trigger one automatic LAN scan per launch (`STARTUP_AUTO_SCAN_DONE`). `REDISCOVER_IN_PROGRESS` prevents overlapping scans from refresh and source-switch requests. `lan_scan` verifies a 31-byte ADB `CNXN` handshake (`CNXN`/`AUTH` banner) on every open port 5555 so Clash/TUN transparent proxies synthesizing TCP SYN-ACKs cannot flood ADB server with `offline` zombies; failed/non-TV probes are disconnected immediately, and `select_rediscovered_tv` strictly requires verified Xiaomi/Redmi TV models (`is_tv_model && adb_ready`). `DeviceController::test_connect` polls `get-state` up to 800ms after `adb connect` and retries once after `disconnect` on stale `offline` sockets.
-   - On `PBT_APMSUSPEND`, release active TV hooks and sockets immediately (`suspended_was_active |= was_active` so duplicate suspend broadcasts never clear it). On resume (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`, debounced for 3 seconds) or unexpected `WM_CONTROL_EXITED`, active sessions retry `DeviceController::reconnect_force()` (`adb disconnect` + `connect`) with bounded backoff. If all retries fail, `lan_scan::rediscover_xiaomi_tv()` runs once, accepts only verified Xiaomi/Redmi TV models and saves a changed address to `config.ini`. Manual source clicks and explicit red-dot reconnect also invoke LAN rediscovery on failure.
+   - `start_dp_return_watcher()` reuses a killable persistent `adb shell` stream (`DpWatchHandle`, auto-respawning after pipe drops with a 3s per-probe timeout) to detect `ExternalSourceActivity` for any DP or HDMI input, tagging `WM_DP_RETURNED` with a dedicated `watch_gen` (decoupled from `recovery_gen` so failed retry attempts never disable the active watcher). `WM_DP_RETURNED` ends control and refreshes status without issuing another source switch.
+   - A failed first status refresh can trigger one automatic LAN scan per launch (`STARTUP_AUTO_SCAN_DONE`). `REDISCOVER_IN_PROGRESS` (owned via RAII guard inside `lan_scan::rediscover_xiaomi_tv()`) prevents overlapping scans across refresh, source-switch, and recovery threads, and `apply_rediscovered_address` uses `expected_old_addr` CAS so manual Settings edits are never overwritten. `lan_scan` verifies the full 24-byte ADB `CNXN` header (`CNXN`/`AUTH` + `magic == !cmd`) on every open port 5555 so Clash/TUN transparent proxies synthesizing TCP SYN-ACKs cannot flood ADB server with `offline` zombies; failed/non-TV probes are disconnected immediately, and `select_rediscovered_tv` strictly requires verified Xiaomi/Redmi TV models (`is_tv_model && adb_ready`). `DeviceController::test_connect` and `reconnect_force` poll `get-state` up to 800ms after `adb connect` (preserving typed `DeviceState::Unauthorized`) and retry once after `disconnect` on stale `offline` sockets.
+   - On `PBT_APMSUSPEND`, release active TV hooks and sockets immediately (`suspended_was_active |= was_active` so duplicate suspend broadcasts never clear it) and clear `last_resume_tick = 0`. On resume (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`, debounced for 3 seconds) or unexpected `WM_CONTROL_EXITED`, active sessions retry `DeviceController::reconnect_force()` (`adb disconnect` + `connect`) with bounded backoff (reloading live `TvAddress` on each run). If all retries fail, `lan_scan::rediscover_xiaomi_tv()` runs once, accepts only verified Xiaomi/Redmi TV models and saves a changed address to `config.ini` via CAS. Manual source clicks and explicit red-dot reconnect also invoke LAN rediscovery on failure.
    - A recovered TV session enters `TvStandby` when a PC screen is visible and `TvLocked` otherwise. If the TV is already on DP or HDMI, recovery exits via `WM_DP_RETURNED`.
-   - `ActivityThread.systemMain()` spawns non-daemon binder threads inside `app_process`. Both `MiTVDaemon.java` and `MiTVEdge.java` MUST call `System.exit(0)` after `Q`/EOF!
-   - `DeviceController` keeps `MiTVDaemon` warm ONLY while flyout is open or a TV session is active, and auto-shuts it down after 25s idle (`DAEMON_IDLE_SECS = 25`), plus non-blocking `stop_daemon_now()` (`try_lock`) on exit. `slider_worker_loop` checks `daemon_alive: AtomicBool` instead of acquiring `daemon.lock()` while holding `queue.lock()` (eliminating UI/hook stalls on hung pipes).
+   - `ActivityThread.systemMain()` spawns non-daemon binder threads inside `app_process`. Both `MiTVDaemon.java` (`finally` guard) and `MiTVEdge.java` MUST call `System.exit(0)` after `Q`/EOF!
+   - `DeviceController` keeps `MiTVDaemon` warm ONLY while flyout is open or a TV session is active, and auto-shuts it down after 25s idle (`DAEMON_IDLE_SECS = 25`), reading replies through a reader thread + `mpsc::recv_timeout` with an independently killable child handle (`stop_daemon_now()`) and `clear_daemon_locked` unconditionally resetting `daemon_alive: AtomicBool` (eliminating 1000 Hz idle spin and hung-pipe stalls). Cold-starting the local ADB server uses `Stdio::null()` so `adb fork-server` never inherits `run_adb` pipes.
    - Keep `dxva2.dll` (`src/ddc.rs`), `iphlpapi.dll` (`src/lan_scan.rs`), `winhttp.dll` (`src/update.rs`), and `uxtheme.dll` (`src/gdi.rs`) dynamically loaded through `src/sys_dll.rs` (`LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32` + RAII `FreeLibrary`) so MinGW GNU and MSVC builds stay 100% warning-free with zero DLL sideloading risk or extra static link libraries. Note Redmi G Pro 27U MT9655 HyperOS firmware returns `ERROR_GEN_FAILURE` on DDC/CI, and hardware backlight control enforces `MIN_BACKLIGHT = 1` so the panel never blacks out at 0%.
 
 9. **Agent Hidden-Desktop Constraint (Windows)**

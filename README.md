@@ -54,7 +54,7 @@
 | `Home` / 鼠标中键或前进侧键 | 主页 |
 | `F12` / `F11` | 小米菜单键 `≡` / 小爱机身远场语音（免 Root） |
 | `PgUp` / `PgDn` / `Ctrl + Alt + M` | 电视音量 `+` / `-` / 静音 |
-| `Ctrl + Alt + ↑ / ↓`（预设 2 为 `F10 / F9`） | 显示器硬件亮度 `+` / `-` |
+| `Ctrl + Alt + ↑ / ↓` | 显示器硬件亮度 `+` / `-` |
 | `Ctrl + Alt + P` | 电源息屏待机 |
 
 录制时会检查常见 Windows 快捷键。遇到 `Alt + Tab`、`Alt + F4` 等组合会先询问，取消后保留原绑定。`Ctrl + Alt + Del` 和 Win 组合键不可绑定。「切回电脑」必须保留一个快捷键。多屏待命时只有「切回电脑」和「切换键鼠焦点」会拦截电脑按键，录制这两项时会额外提示常用软件快捷键冲突。
@@ -151,14 +151,14 @@ copy target\release\MiKVM.exe .\MiKVM.exe
 
 ## macOS 支持计划
 
-目前正式发布版为经过真机充分验证的 **Windows 10 / 11 原生版**。项目已在 `Cargo.toml` 中隔离 Windows 依赖，且核心控制通道 `src/scrcpy_proto.rs`、`adb_proto.rs` 与 `adb.rs` / `config.rs` / `keymap.rs` 完全跨平台，欢迎拥有 macOS 与 Redmi G Pro 27U 的开发者通过 PR 贡献 macOS 适配层。急用的 macOS 用户现阶段也可参考同生态的 [redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)。
+目前正式发布版为经过真机充分验证的 **Windows 10 / 11 原生版**。项目已在 `Cargo.toml` 中隔离 Windows 依赖，其中本地 ADB 协议客户端（`src/adb_proto.rs`）与日志解析器（`src/scrcpy_proto/server_log.rs`）完全平台无关，直连控制通道（`src/scrcpy_proto.rs`）与核心配置/快捷键逻辑也仅余少量 Win32 进程和键码适配点，欢迎拥有 macOS 与 Redmi G Pro 27U 的开发者通过 PR 贡献 macOS 适配层。急用的 macOS 用户现阶段也可参考同生态的 [redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)。
 
 ---
 
 ## 致谢与许可
 
 - 本项目采用 [MIT License](LICENSE) 开源。
-- 信号源指令、面板交互灵感及 `VolDirectTool.jar` 来自 [HanHan666666/redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)（MIT）。
+- 信号源指令、面板交互灵感及历史归档的 `VolDirectTool.jar` 来自 [HanHan666666/redmi-g-pro-27u-monitorswitch](https://github.com/HanHan666666/redmi-g-pro-27u-monitorswitch)（MIT）。
 - `MtkDirectTool.jar` 及 MTK 背光寄存器读写方案来自 [YiHoooong/Mimonitor_Toolbox](https://github.com/YiHoooong/Mimonitor_Toolbox)（MIT）。
 - 电视端直连控制服务基于 [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy)（Apache-2.0）。
 - 详细第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
