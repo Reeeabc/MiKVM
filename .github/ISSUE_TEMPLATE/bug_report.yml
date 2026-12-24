@@ -13,7 +13,7 @@ body:
     id: version
     attributes:
       label: MiKVM 版本
-      placeholder: 例如 v2.3.4 (full.zip / lite.zip / 源码编译)
+      placeholder: 例如 v2.3.5 (full.zip / lite.zip / 源码编译)
     validations:
       required: true
 
