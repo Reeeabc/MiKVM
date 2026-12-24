@@ -147,13 +147,36 @@ thread_local! {
     static APP_HOST: RefCell<Option<AppHost>> = const { RefCell::new(None) };
     // UI-thread-only TakeoverSession + re-entrant event queue: prevents same-thread SRWLOCK
     // deadlock AND RefCell double-borrow aborts when SetDisplayConfig / SetForegroundWindow /
-    // ShowWindow synchronously deliver inter-thread SendMessages (WM_DISPLAYCHANGE, WM_POWERBROADCAST).
+    // ShowWindow / Shell_NotifyIconW synchronously deliver inter-thread SendMessages.
     static TAKEOVER_UI: RefCell<Option<TakeoverSession>> = const { RefCell::new(None) };
     static DEFERRED_TAKEOVER_EVENTS: RefCell<std::collections::VecDeque<DeferredTakeoverEvent>> =
         const { RefCell::new(std::collections::VecDeque::new()) };
+    static DISPATCHING_TAKEOVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
+    let reentrant = DISPATCHING_TAKEOVER.with(|flag| {
+        if flag.get() {
+            true
+        } else {
+            flag.set(true);
+            false
+        }
+    });
+    if reentrant {
+        // Re-entrant Win32 callback while an outer TakeoverSession call or tray update is in
+        // progress: queue behind pending deferred events to preserve strict FIFO order.
+        DEFERRED_TAKEOVER_EVENTS.with(|q| q.borrow_mut().push_back(initial));
+        return;
+    }
+    struct DispatchGuard;
+    impl Drop for DispatchGuard {
+        fn drop(&mut self) {
+            DISPATCHING_TAKEOVER.with(|f| f.set(false));
+        }
+    }
+    let _guard = DispatchGuard;
+
     let mut queued = Some(initial);
     loop {
         let Some(ev) = queued.take().or_else(|| {
@@ -163,7 +186,8 @@ fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
         };
 
         let mut post_update_tray = false;
-        let mut post_refresh_silent = false;
+        let mut post_refresh_silent_if_visible = false;
+        let mut post_refresh_silent_always = false;
         let mut post_refresh_force = false;
         let mut post_recovery_balloon = false;
 
@@ -182,7 +206,7 @@ fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
                             PowerEvent::LidChanged(lid) => to.on_lid_state_changed(lid),
                             PowerEvent::Suspend => to.on_power_suspend_ui(),
                             PowerEvent::Resume => {
-                                post_refresh_silent = to.on_power_resume_ui();
+                                post_refresh_silent_if_visible = to.on_power_resume_ui();
                             }
                         }
                         post_update_tray = true;
@@ -209,7 +233,9 @@ fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
                     DeferredTakeoverEvent::DpReturned { generation, from_recovery } => {
                         if to.on_dp_returned_ui(generation, from_recovery) {
                             post_update_tray = true;
-                            post_refresh_silent = true;
+                            // A physical remote may have switched to a different HDMI input while
+                            // the flyout is hidden; refresh unconditionally so PcSource::Auto updates.
+                            post_refresh_silent_always = true;
                         }
                     }
                     DeferredTakeoverEvent::ToggleFocus => {
@@ -247,8 +273,6 @@ fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
         });
 
         if let Some(ev) = deferred {
-            // Re-entrant Win32 callback while an outer TakeoverSession call is in progress:
-            // queue and return immediately; the outer loop drains it right after dropping its borrow.
             DEFERRED_TAKEOVER_EVENTS.with(|q| q.borrow_mut().push_back(ev));
             return;
         }
@@ -269,7 +293,9 @@ fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
         }
         if post_refresh_force && is_flyout_visible() {
             trigger_refresh(false);
-        } else if post_refresh_silent && is_flyout_visible() {
+        } else if post_refresh_silent_always
+            || (post_refresh_silent_if_visible && is_flyout_visible())
+        {
             trigger_refresh(true);
         }
     }

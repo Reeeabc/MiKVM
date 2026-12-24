@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::BOOL;
+use windows_sys::Win32::Foundation::{GetLastError, BOOL, ERROR_INSUFFICIENT_BUFFER};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -254,6 +254,14 @@ fn parse_json_quoted_string(s: &str, start_quote: usize) -> Option<(String, usiz
     None
 }
 
+fn is_valid_ascii_host(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
 fn is_trusted_github_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     h == "github.com"
@@ -264,18 +272,29 @@ fn is_trusted_github_host(host: &str) -> bool {
 
 fn parse_https_redirect(location: &str, current_host: &str) -> Option<(String, String)> {
     let trimmed = location.trim();
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        let (host_port, path) = match rest.find('/') {
+    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        let rest = &trimmed[8..];
+        let (host_port, tail) = match rest.find(['/', '?', '#']) {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
         };
-        // Reject userinfo or non-default port redirects
-        if host_port.contains('@') || host_port.contains(':') || !is_trusted_github_host(host_port) {
+        // Reject userinfo, non-default ports, backslashes, whitespace, or any non-hostname chars
+        if !is_valid_ascii_host(host_port) || !is_trusted_github_host(host_port) {
             return None;
         }
-        Some((host_port.to_string(), path.to_string()))
-    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") && is_trusted_github_host(current_host) {
-        Some((current_host.to_string(), trimmed.to_string()))
+        let path = if tail.starts_with('/') {
+            tail.to_string()
+        } else {
+            format!("/{}", tail)
+        };
+        Some((host_port.to_ascii_lowercase(), path))
+    } else if trimmed.starts_with('/')
+        && !trimmed.starts_with("//")
+        && !trimmed.starts_with("/\\")
+        && is_valid_ascii_host(current_host)
+        && is_trusted_github_host(current_host)
+    {
+        Some((current_host.to_ascii_lowercase(), trimmed.to_string()))
     } else {
         None
     }
@@ -350,7 +369,8 @@ unsafe fn query_status_code(api: &'static WinHttpApi, req: HInternet) -> Result<
 }
 
 unsafe fn query_location_header(api: &'static WinHttpApi, req: HInternet) -> Option<String> {
-    let mut loc_buf = [0u16; 1024];
+    const MAX_LOCATION_BYTES: u32 = 16 * 1024;
+    let mut loc_buf = vec![0u16; 1024];
     let mut loc_bytes = (loc_buf.len() * 2) as u32;
     if (api.query_headers)(
         req,
@@ -361,7 +381,26 @@ unsafe fn query_location_header(api: &'static WinHttpApi, req: HInternet) -> Opt
         ptr::null_mut(),
     ) == 0
     {
-        return None;
+        if GetLastError() != ERROR_INSUFFICIENT_BUFFER
+            || loc_bytes == 0
+            || loc_bytes > MAX_LOCATION_BYTES
+        {
+            return None;
+        }
+        let needed_u16 = (loc_bytes as usize).div_ceil(2);
+        loc_buf.resize(needed_u16, 0);
+        loc_bytes = (loc_buf.len() * 2) as u32;
+        if (api.query_headers)(
+            req,
+            WINHTTP_QUERY_LOCATION,
+            ptr::null(),
+            loc_buf.as_mut_ptr() as *mut c_void,
+            &mut loc_bytes,
+            ptr::null_mut(),
+        ) == 0
+        {
+            return None;
+        }
     }
     let len_u16 = (loc_bytes as usize / 2).min(loc_buf.len());
     Some(from_wide(&loc_buf[..len_u16]))
@@ -1055,77 +1094,141 @@ pub fn prepare_self_update(tag: &str) -> Result<PreparedUpdate, String> {
     })
 }
 
-/// Spawns a detached hidden PowerShell helper that waits for this process to exit cleanly,
-/// swaps `MiKVM.exe` FIRST with `.bak` rollback protection, mirrors remaining files recursively,
-/// and ALWAYS relaunches `MiKVM.exe` (rolling back if locked so the app never disappears silently).
-pub fn spawn_updater_helper(prep: &PreparedUpdate) -> Result<(), String> {
-    const SCRIPT_BODY: &str = "\u{FEFF}param(\r\n\
-        [int]$OldPid,\r\n\
-        [string]$StagingDir,\r\n\
-        [string]$InstallDir,\r\n\
-        [string]$TargetExe,\r\n\
-        [string]$TempRoot\r\n\
-    )\r\n\
-    $ErrorActionPreference = 'Stop'\r\n\
+const APPLY_UPDATE_SCRIPT: &str = "\u{FEFF}param(\r\n\
+    [int]$OldPid,\r\n\
+    [string]$StagingDir,\r\n\
+    [string]$InstallDir,\r\n\
+    [string]$TargetExe,\r\n\
+    [string]$TempRoot,\r\n\
+    [string]$LogPath,\r\n\
+    [int]$MaxRetries = 24,\r\n\
+    [int]$RetryDelayMs = 250,\r\n\
+    [switch]$NoLaunch\r\n\
+)\r\n\
+$ErrorActionPreference = 'Stop'\r\n\
+function Write-UpdLog([string]$msg) {\r\n\
+    if (-not $LogPath) { return }\r\n\
+    try {\r\n\
+        $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')\r\n\
+        $utf8 = [System.Text.UTF8Encoding]::new($false)\r\n\
+        [System.IO.File]::AppendAllText($LogPath, \"[$ts] [UPDATER] $msg`r`n\", $utf8)\r\n\
+    } catch {}\r\n\
+}\r\n\
+if ($OldPid -gt 0) {\r\n\
     try {\r\n\
         $proc = Get-Process -Id $OldPid -ErrorAction SilentlyContinue\r\n\
         if ($proc) {\r\n\
             $proc.WaitForExit(15000) | Out-Null\r\n\
         }\r\n\
     } catch {}\r\n\
-    Start-Sleep -Milliseconds 250\r\n\
-    $stagedExe = Join-Path $StagingDir 'MiKVM.exe'\r\n\
-    $bakExe = \"$TargetExe.upd.bak\"\r\n\
-    $swappedExe = $false\r\n\
-    $copiedAll = $false\r\n\
-    for ($i = 0; $i -lt 24; $i++) {\r\n\
-        try {\r\n\
-            if (-not $swappedExe) {\r\n\
-                if (Test-Path -LiteralPath $bakExe) {\r\n\
-                    Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue\r\n\
-                }\r\n\
-                if (Test-Path -LiteralPath $TargetExe) {\r\n\
-                    Move-Item -LiteralPath $TargetExe -Destination $bakExe -Force\r\n\
-                }\r\n\
-                Copy-Item -LiteralPath $stagedExe -Destination $TargetExe -Force\r\n\
-                $swappedExe = $true\r\n\
+}\r\n\
+if ($RetryDelayMs -gt 0) { Start-Sleep -Milliseconds $RetryDelayMs }\r\n\
+$stagedExe = Join-Path $StagingDir 'MiKVM.exe'\r\n\
+$bakExe = \"$TargetExe.upd.bak\"\r\n\
+$backedUpExe = $false\r\n\
+$swappedExe = $false\r\n\
+$copiedAll = $false\r\n\
+$auxBackups = @{}\r\n\
+$lastErr = ''\r\n\
+for ($i = 0; $i -lt $MaxRetries; $i++) {\r\n\
+    try {\r\n\
+        if (-not $backedUpExe) {\r\n\
+            if (Test-Path -LiteralPath $bakExe) {\r\n\
+                Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue\r\n\
             }\r\n\
-            $rootPrefix = $StagingDir.TrimEnd('\\', '/')\r\n\
-            Get-ChildItem -LiteralPath $StagingDir -Recurse -File -Force | ForEach-Object {\r\n\
-                $rel = $_.FullName.Substring($rootPrefix.Length).TrimStart('\\', '/')\r\n\
-                if ($rel -ieq 'MiKVM.exe') { return }\r\n\
-                $dest = Join-Path $InstallDir $rel\r\n\
-                $parent = Split-Path -Parent $dest\r\n\
-                if ($parent -and -not (Test-Path -LiteralPath $parent)) {\r\n\
-                    New-Item -ItemType Directory -Path $parent -Force | Out-Null\r\n\
-                }\r\n\
-                Copy-Item -LiteralPath $_.FullName -Destination $dest -Force\r\n\
+            if (Test-Path -LiteralPath $TargetExe) {\r\n\
+                Move-Item -LiteralPath $TargetExe -Destination $bakExe -Force\r\n\
+                $backedUpExe = $true\r\n\
             }\r\n\
-            $copiedAll = $true\r\n\
-            break\r\n\
-        } catch {\r\n\
-            Start-Sleep -Milliseconds 250\r\n\
+        }\r\n\
+        if (-not $swappedExe) {\r\n\
+            [System.IO.File]::Copy($stagedExe, $TargetExe, $true)\r\n\
+            $swappedExe = $true\r\n\
+        }\r\n\
+        $rootPrefix = $StagingDir.TrimEnd('\\', '/')\r\n\
+        Get-ChildItem -LiteralPath $StagingDir -Recurse -File -Force | ForEach-Object {\r\n\
+            $rel = $_.FullName.Substring($rootPrefix.Length).TrimStart('\\', '/')\r\n\
+            if ($rel -ieq 'MiKVM.exe') { return }\r\n\
+            $dest = Join-Path $InstallDir $rel\r\n\
+            $parent = Split-Path -Parent $dest\r\n\
+            if ($parent -and -not (Test-Path -LiteralPath $parent)) {\r\n\
+                New-Item -ItemType Directory -Path $parent -Force | Out-Null\r\n\
+            }\r\n\
+            if ((Test-Path -LiteralPath $dest -PathType Leaf) -and (-not $auxBackups.ContainsKey($dest))) {\r\n\
+                $auxBak = \"$dest.upd.bak\"\r\n\
+                [System.IO.File]::Copy($dest, $auxBak, $true)\r\n\
+                $auxBackups[$dest] = $auxBak\r\n\
+            }\r\n\
+            [System.IO.File]::Copy($_.FullName, $dest, $true)\r\n\
+        }\r\n\
+        $copiedAll = $true\r\n\
+        break\r\n\
+    } catch {\r\n\
+        $lastErr = $_.Exception.Message\r\n\
+        if ($RetryDelayMs -gt 0) { Start-Sleep -Milliseconds $RetryDelayMs }\r\n\
+    }\r\n\
+}\r\n\
+if ($copiedAll) {\r\n\
+    if (Test-Path -LiteralPath $bakExe) {\r\n\
+        Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue\r\n\
+    }\r\n\
+    foreach ($auxBak in $auxBackups.Values) {\r\n\
+        if (Test-Path -LiteralPath $auxBak) {\r\n\
+            Remove-Item -LiteralPath $auxBak -Force -ErrorAction SilentlyContinue\r\n\
         }\r\n\
     }\r\n\
-    if ($copiedAll) {\r\n\
-        Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue\r\n\
-    } elseif ($swappedExe -and (Test-Path -LiteralPath $bakExe)) {\r\n\
+} else {\r\n\
+    Write-UpdLog \"Update failed after retries (backedUpExe=$backedUpExe swappedExe=$swappedExe): $lastErr\"\r\n\
+    foreach ($kv in $auxBackups.GetEnumerator()) {\r\n\
         try {\r\n\
-            Move-Item -LiteralPath $bakExe -Destination $TargetExe -Force\r\n\
-        } catch {}\r\n\
+            if (Test-Path -LiteralPath $kv.Value) {\r\n\
+                if (Test-Path -LiteralPath $kv.Key) {\r\n\
+                    Remove-Item -LiteralPath $kv.Key -Force -ErrorAction SilentlyContinue\r\n\
+                }\r\n\
+                Move-Item -LiteralPath $kv.Value -Destination $kv.Key -Force\r\n\
+            }\r\n\
+        } catch {\r\n\
+            Write-UpdLog \"Rollback aux failed ($($kv.Key)): $($_.Exception.Message)\"\r\n\
+        }\r\n\
     }\r\n\
+    if ($backedUpExe -and (Test-Path -LiteralPath $bakExe)) {\r\n\
+        try {\r\n\
+            if (Test-Path -LiteralPath $TargetExe) {\r\n\
+                Remove-Item -LiteralPath $TargetExe -Force -ErrorAction SilentlyContinue\r\n\
+            }\r\n\
+            Move-Item -LiteralPath $bakExe -Destination $TargetExe -Force\r\n\
+            Write-UpdLog \"Rolled back MiKVM.exe from $bakExe\"\r\n\
+        } catch {\r\n\
+            Write-UpdLog \"Rollback MiKVM.exe failed: $($_.Exception.Message)\"\r\n\
+        }\r\n\
+    }\r\n\
+}\r\n\
+if (-not $NoLaunch) {\r\n\
     if (Test-Path -LiteralPath $TargetExe) {\r\n\
-        Start-Process -FilePath $TargetExe -WorkingDirectory $InstallDir\r\n\
+        try {\r\n\
+            Start-Process -FilePath $TargetExe -WorkingDirectory $InstallDir\r\n\
+        } catch {\r\n\
+            Write-UpdLog \"Relaunch failed: $($_.Exception.Message)\"\r\n\
+        }\r\n\
+    } else {\r\n\
+        Write-UpdLog \"TargetExe missing after update/rollback: $TargetExe\"\r\n\
     }\r\n\
     Start-Sleep -Seconds 2\r\n\
-    try {\r\n\
-        Remove-Item -LiteralPath $TempRoot -Recurse -Force -ErrorAction SilentlyContinue\r\n\
-    } catch {}\r\n";
+}\r\n\
+try {\r\n\
+    Remove-Item -LiteralPath $TempRoot -Recurse -Force -ErrorAction SilentlyContinue\r\n\
+} catch {}\r\n";
 
+/// Spawns a detached hidden PowerShell helper that waits for this process to exit cleanly,
+/// backs up and swaps `MiKVM.exe` FIRST with `.upd.bak` rollback protection (never deleting
+/// a live backup across retries), mirrors remaining files with per-file backups, logs any
+/// rollback failure, and ALWAYS relaunches `MiKVM.exe`.
+pub fn spawn_updater_helper(prep: &PreparedUpdate) -> Result<(), String> {
     let script_path = prep.temp_root.join("apply_update.ps1");
-    fs::write(&script_path, SCRIPT_BODY.as_bytes())
+    fs::write(&script_path, APPLY_UPDATE_SCRIPT.as_bytes())
         .map_err(|e| format!("生成更新脚本失败：{}", e))?;
 
+    let log_path = crate::diag::log_path().unwrap_or_else(|| prep.install_dir.join("mikvm.log"));
     let ps_exe = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe")
         .ok_or_else(|| "未找到系统 System32 PowerShell，无法启动更新助手".to_string())?;
     Command::new(&ps_exe)
@@ -1149,6 +1252,8 @@ pub fn spawn_updater_helper(prep: &PreparedUpdate) -> Result<(), String> {
         .arg(&prep.target_exe)
         .arg("-TempRoot")
         .arg(&prep.temp_root)
+        .arg("-LogPath")
+        .arg(&log_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1270,15 +1375,33 @@ mod tests {
 
     #[test]
     fn updater_hardening_checks_redirects_unicode_json_atom_miss_and_long_notes() {
-        // 1. Redirect host whitelist blocks HTTP downgrade & third-party hosts
-        assert!(parse_https_redirect(
-            "https://objects.githubusercontent.com/github-production-release-asset/foo.zip",
-            "github.com"
-        )
-        .is_some());
+        // 1. Redirect host whitelist blocks HTTP downgrade, host-delimiter spoofing, & third-party hosts
+        assert_eq!(
+            parse_https_redirect(
+                "https://objects.githubusercontent.com/github-production-release-asset/foo.zip",
+                "github.com"
+            ),
+            Some((
+                "objects.githubusercontent.com".to_string(),
+                "/github-production-release-asset/foo.zip".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_https_redirect("HTTPS://GitHub.com?foo=bar", "github.com"),
+            Some(("github.com".to_string(), "/?foo=bar".to_string()))
+        );
         assert!(parse_https_redirect("http://github.com/Reeeabc/MiKVM", "github.com").is_none());
         assert!(parse_https_redirect("https://evil.example.com/payload.zip", "github.com").is_none());
+        assert!(parse_https_redirect("https://evil.com?.github.com/payload.zip", "github.com").is_none());
+        assert!(parse_https_redirect("https://evil.com#.github.com/payload.zip", "github.com").is_none());
+        assert!(parse_https_redirect("https://evil.com\\.github.com/payload.zip", "github.com").is_none());
         assert!(parse_https_redirect("//evil.example.com/payload.zip", "github.com").is_none());
+        assert!(parse_https_redirect("/\\evil.example.com/payload.zip", "github.com").is_none());
+
+        // 1b. Updater script keeps backup intact across Copy-Item retries and logs rollback
+        assert!(APPLY_UPDATE_SCRIPT.contains("$backedUpExe"));
+        assert!(APPLY_UPDATE_SCRIPT.contains("if ($backedUpExe -and (Test-Path -LiteralPath $bakExe))"));
+        assert!(APPLY_UPDATE_SCRIPT.contains("Write-UpdLog"));
 
         // 2. JSON extractor decodes \uXXXX and ignores keys nested inside string values
         let json = r#"{"body":"fake \"tag_name\":\"v9.9.9\" \u003cok\u003e","tag_name":"v2.5.0"}"#;
@@ -1297,5 +1420,112 @@ mod tests {
         let clipped = format_notes_summary(&huge).unwrap();
         assert!(clipped.lines().next().unwrap().chars().count() == MAX_NOTES_CHARS);
         assert!(clipped.contains("……"));
+    }
+
+    #[test]
+    fn apply_update_script_rolls_back_exe_and_aux_on_failure_and_logs() {
+        let Some(ps_exe) = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe") else {
+            return;
+        };
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("mikvm_upd_test_{}_{}", std::process::id(), stamp));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+
+        let run_script = |case_dir: &Path, staging: &Path, install: &Path, temp_root: &Path, log: &Path| {
+            let script = case_dir.join("apply_update.ps1");
+            fs::write(&script, APPLY_UPDATE_SCRIPT.as_bytes()).unwrap();
+            let out = Command::new(&ps_exe)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script)
+                .args(["-OldPid", "-1"])
+                .arg("-StagingDir")
+                .arg(staging)
+                .arg("-InstallDir")
+                .arg(install)
+                .arg("-TargetExe")
+                .arg(install.join("MiKVM.exe"))
+                .arg("-TempRoot")
+                .arg(temp_root)
+                .arg("-LogPath")
+                .arg(log)
+                .args(["-MaxRetries", "2", "-RetryDelayMs", "10", "-NoLaunch"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "apply_update.ps1 failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Case 1: Move-Item $TargetExe -> .upd.bak succeeds, Copy-Item stagedExe fails across 2 retries.
+        // Backup must NEVER be deleted across retries, original exe must be rolled back, and log written.
+        let c1 = base.join("case1_exe_copy_fail");
+        let c1_stage = c1.join("tmp\\stage");
+        let c1_inst = c1.join("install");
+        let c1_log = c1.join("mikvm.log");
+        fs::create_dir_all(&c1_stage).unwrap();
+        fs::create_dir_all(&c1_inst).unwrap();
+        fs::write(c1_inst.join("MiKVM.exe"), b"OLD_EXE_BYTES").unwrap();
+        // Deliberately omit staged MiKVM.exe so Copy-Item throws on every retry after Move-Item succeeded
+        run_script(&c1, &c1_stage, &c1_inst, &c1.join("tmp"), &c1_log);
+        assert_eq!(fs::read(c1_inst.join("MiKVM.exe")).unwrap(), b"OLD_EXE_BYTES");
+        assert!(!c1_inst.join("MiKVM.exe.upd.bak").exists());
+        let log1 = fs::read_to_string(&c1_log).unwrap();
+        assert!(log1.contains("[UPDATER] Update failed after retries"));
+        assert!(log1.contains("Rolled back MiKVM.exe"));
+
+        // Case 2: EXE + first aux file succeed, second aux file fails (dest is a directory).
+        // Both MiKVM.exe AND first aux file must roll back cleanly (zero torn state).
+        let c2 = base.join("case2_aux_fail");
+        let c2_stage = c2.join("tmp\\stage");
+        let c2_inst = c2.join("install");
+        let c2_log = c2.join("mikvm.log");
+        fs::create_dir_all(c2_stage.join("assets")).unwrap();
+        fs::create_dir_all(c2_inst.join("assets\\z_blocker.jar")).unwrap(); // directory blocks Copy-Item
+        fs::write(c2_inst.join("MiKVM.exe"), b"OLD_EXE_2").unwrap();
+        fs::write(c2_inst.join("assets\\a_good.jar"), b"OLD_JAR_2").unwrap();
+        fs::write(c2_stage.join("MiKVM.exe"), b"NEW_EXE_2").unwrap();
+        fs::write(c2_stage.join("assets\\a_good.jar"), b"NEW_JAR_2").unwrap();
+        fs::write(c2_stage.join("assets\\z_blocker.jar"), b"NEW_BLOCKER").unwrap();
+        run_script(&c2, &c2_stage, &c2_inst, &c2.join("tmp"), &c2_log);
+        assert_eq!(fs::read(c2_inst.join("MiKVM.exe")).unwrap(), b"OLD_EXE_2");
+        assert_eq!(fs::read(c2_inst.join("assets\\a_good.jar")).unwrap(), b"OLD_JAR_2");
+        assert!(!c2_inst.join("MiKVM.exe.upd.bak").exists());
+        assert!(!c2_inst.join("assets\\a_good.jar.upd.bak").exists());
+
+        // Case 3: Normal update replaces EXE and aux files cleanly with no lingering .upd.bak files.
+        let c3 = base.join("case3_success");
+        let c3_stage = c3.join("tmp\\stage");
+        let c3_inst = c3.join("install");
+        let c3_log = c3.join("mikvm.log");
+        fs::create_dir_all(c3_stage.join("assets")).unwrap();
+        fs::create_dir_all(c3_inst.join("assets")).unwrap();
+        fs::write(c3_inst.join("MiKVM.exe"), b"OLD_EXE_3").unwrap();
+        fs::write(c3_inst.join("assets\\a.jar"), b"OLD_JAR_3").unwrap();
+        fs::write(c3_stage.join("MiKVM.exe"), b"NEW_EXE_3").unwrap();
+        fs::write(c3_stage.join("assets\\a.jar"), b"NEW_JAR_3").unwrap();
+        run_script(&c3, &c3_stage, &c3_inst, &c3.join("tmp"), &c3_log);
+        assert_eq!(fs::read(c3_inst.join("MiKVM.exe")).unwrap(), b"NEW_EXE_3");
+        assert_eq!(fs::read(c3_inst.join("assets\\a.jar")).unwrap(), b"NEW_JAR_3");
+        assert!(!c3_inst.join("MiKVM.exe.upd.bak").exists());
+        assert!(!c3_inst.join("assets\\a.jar.upd.bak").exists());
+        assert!(!c3_log.exists());
     }
 }

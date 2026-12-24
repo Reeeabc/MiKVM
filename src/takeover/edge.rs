@@ -216,9 +216,12 @@ impl TvEdgeSensor {
     }
 
     pub(super) fn shutdown(self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = self.cmd_tx.try_send(EdgeSensorCmd::Quit);
-        let child_opt = self.child.lock().ok().and_then(|mut g| g.take());
+        let Self { child, cmd_tx, stop } = self;
+        stop.store(true, Ordering::Release);
+        let _ = cmd_tx.try_send(EdgeSensorCmd::Quit);
+        // Drop sender before waiting so even a full channel immediately signals disconnect to the writer thread.
+        drop(cmd_tx);
+        let child_opt = child.lock().ok().and_then(|mut g| g.take());
         if let Some(mut child) = child_opt {
             let deadline = Instant::now() + Duration::from_millis(300);
             loop {

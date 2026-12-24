@@ -320,6 +320,7 @@ pub struct ScrcpyControlClient {
     queue: Arc<WriteQueue>,
     notifier: Arc<DisconnectNotifier>,
     writer_done: Arc<(Mutex<bool>, Condvar)>,
+    teardown_started: AtomicBool,
 }
 
 impl ScrcpyControlClient {
@@ -496,6 +497,7 @@ impl ScrcpyControlClient {
             queue: Arc::clone(&queue),
             notifier: Arc::clone(&notifier),
             writer_done: Arc::clone(&writer_done),
+            teardown_started: AtomicBool::new(false),
         });
 
         // 6. Spawn dedicated non-blocking TCP writer thread (keeps WH_KEYBOARD_LL / WH_MOUSE_LL 100% I/O-free!)
@@ -685,6 +687,9 @@ impl ScrcpyControlClient {
     /// signals the writer thread to release inputs & destroy UHID, then finishes socket shutdown,
     /// child kill, and `adb forward --remove` asynchronously on a short-lived background thread.
     pub fn close(&self) {
+        if self.teardown_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let was_alive = self.notifier.mark_user_closed();
         self.queue.request_shutdown();
 
@@ -712,6 +717,9 @@ impl ScrcpyControlClient {
     /// Bounded synchronous teardown used strictly on process exit so `adb forward --remove`
     /// and UHID cleanup complete before `ExitProcess` terminates detached threads.
     pub fn close_sync(&self) {
+        if self.teardown_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let was_alive = self.notifier.mark_user_closed();
         self.queue.request_shutdown();
         Self::run_teardown(
@@ -729,6 +737,11 @@ impl ScrcpyControlClient {
 
 impl Drop for ScrcpyControlClient {
     fn drop(&mut self) {
+        // If `close()` or `close_sync()` already owns teardown, never truncate the socket or
+        // block the UI thread in `child.wait()` before the writer flushes input releases.
+        if self.teardown_started.load(Ordering::Acquire) {
+            return;
+        }
         self.notifier.mark_user_closed();
         self.queue.request_shutdown();
         let _ = self.socket.shutdown(Shutdown::Both);
@@ -1244,6 +1257,62 @@ mod tests {
         // Must contain TYPE_INJECT_KEYCODE (0), TYPE_UHID_INPUT (13), and trailing TYPE_UHID_DESTROY (14)
         assert!(wire.contains(&TYPE_INJECT_KEYCODE));
         assert!(wire.contains(&TYPE_UHID_INPUT));
+        assert_eq!(wire.get(wire.len().saturating_sub(3)), Some(&TYPE_UHID_DESTROY));
+    }
+
+    #[test]
+    fn drop_after_async_close_preserves_writer_release_flush() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut srv, _) = listener.accept().unwrap();
+            srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut received = Vec::new();
+            let _ = srv.read_to_end(&mut received);
+            received
+        });
+
+        let socket = Arc::new(TcpStream::connect(addr).unwrap());
+        let queue = Arc::new(WriteQueue::new());
+        let notifier = Arc::new(DisconnectNotifier::new(|| {}));
+        let writer_done = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let w_sock = Arc::clone(&socket);
+        let w_q = Arc::clone(&queue);
+        let w_n = Arc::clone(&notifier);
+        let w_done = Arc::clone(&writer_done);
+        let wt = std::thread::spawn(move || {
+            // Brief delay simulates real scheduling where caller drops Arc<ScrcpyControlClient>
+            // immediately after `close()` returns, before the writer drains Shutdown.
+            std::thread::sleep(Duration::from_millis(25));
+            device_writer_loop(w_sock, w_q, w_n);
+            let (lock, cv) = &*w_done;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cv.notify_all();
+            }
+        });
+
+        let client = Arc::new(ScrcpyControlClient {
+            adb_path: PathBuf::new(),
+            tv_addr: "127.0.0.1:5555".to_string(),
+            local_port: 0,
+            server_child: Arc::new(Mutex::new(None)),
+            socket,
+            queue,
+            notifier,
+            writer_done,
+            teardown_started: AtomicBool::new(false),
+        });
+
+        client.send_keycode(ACTION_DOWN, 29, 0, 0);
+        client.close();
+        drop(client); // Must NOT prematurely shut down the socket!
+
+        wt.join().unwrap();
+        let wire = server.join().unwrap();
+        assert!(wire.contains(&TYPE_INJECT_KEYCODE));
         assert_eq!(wire.get(wire.len().saturating_sub(3)), Some(&TYPE_UHID_DESTROY));
     }
 }

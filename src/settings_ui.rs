@@ -14,7 +14,7 @@ use crate::update::{
 };
 use std::cell::RefCell;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -59,11 +59,20 @@ const WM_SCAN_DONE: u32 = WM_APP + 51;
 const WM_UPDATE_DONE: u32 = WM_APP + 52;
 const WM_APPLY_UPDATE_DONE: u32 = WM_APP + 53;
 
+static ACTIVE_SETTINGS_HWND: AtomicUsize = AtomicUsize::new(0);
 static SCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static SCAN_GEN: AtomicU64 = AtomicU64::new(0);
 static UPDATE_GEN: AtomicU64 = AtomicU64::new(0);
 static TEST_GEN: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn post_to_active_settings(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    let raw = ACTIVE_SETTINGS_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    PostMessageW(raw as HWND, msg, wp, lp) != 0
+}
 
 static SCAN_RESULT: Mutex<Option<(u64, Vec<DiscoveredDevice>)>> = Mutex::new(None);
 static UPDATE_RESULT: Mutex<Option<(u64, UpdateCheckResult)>> = Mutex::new(None);
@@ -194,6 +203,7 @@ where
             DeleteObject(edit_brush as _);
             return;
         }
+        ACTIVE_SETTINGS_HWND.store(hwnd as usize, Ordering::Release);
         apply_dwm_dark_titlebar(hwnd, pal.dark);
 
         let font = create_ui_font(SETTINGS_FONT_DIP, s);
@@ -328,14 +338,25 @@ where
         make_ctrl("BUTTON", "保存", 0, BS_DEFPUSHBUTTON | WS_TABSTOP, cw_dip - pad_dip - 142.0, btn_y, 68.0, 32.0, ID_BTN_SAVE);
         make_ctrl("BUTTON", "取消", 0, WS_TABSTOP, cw_dip - pad_dip - 68.0, btn_y, 68.0, 32.0, ID_BTN_CANCEL);
 
-        if SCAN_IN_PROGRESS.load(Ordering::Acquire) {
+        let scan_busy = SCAN_IN_PROGRESS.load(Ordering::Acquire);
+        let update_busy = UPDATE_IN_PROGRESS.load(Ordering::Acquire);
+        if scan_busy {
             EnableWindow(GetDlgItem(hwnd, ID_BTN_SCAN), 0);
+        }
+        if update_busy {
+            EnableWindow(GetDlgItem(hwnd, ID_BTN_UPDATE), 0);
+        }
+        if scan_busy && update_busy {
+            SetWindowTextW(
+                GetDlgItem(hwnd, ID_LBL_STATUS),
+                to_wide("上一次扫描与更新任务仍在后台执行，请稍候...").as_ptr(),
+            );
+        } else if scan_busy {
             SetWindowTextW(
                 GetDlgItem(hwnd, ID_LBL_STATUS),
                 to_wide("上一次局域网扫描仍在后台执行，请稍候...").as_ptr(),
             );
-        } else if UPDATE_IN_PROGRESS.load(Ordering::Acquire) {
-            EnableWindow(GetDlgItem(hwnd, ID_BTN_UPDATE), 0);
+        } else if update_busy {
             SetWindowTextW(
                 GetDlgItem(hwnd, ID_LBL_STATUS),
                 to_wide("上一次更新任务仍在后台执行，请稍候...").as_ptr(),
@@ -499,14 +520,12 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     let dev = SETTINGS_STATE.with(|c| c.borrow().as_ref().map(|s| Arc::clone(&s.dev)));
                     if let Some(dev) = dev {
                         let gen = SCAN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-                        let hwnd_raw = hwnd as usize;
                         std::thread::spawn(move || {
                             let found = scan_lan_adb_devices(&dev, &hint);
                             if let Ok(mut slot) = SCAN_RESULT.lock() {
                                 *slot = Some((gen, found));
                             }
-                            let posted = PostMessageW(hwnd_raw as HWND, WM_SCAN_DONE, gen as WPARAM, 0);
-                            if posted == 0 {
+                            if !post_to_active_settings(WM_SCAN_DONE, gen as WPARAM, 0) {
                                 if let Ok(mut slot) = SCAN_RESULT.lock() {
                                     if slot.as_ref().is_some_and(|(g, _)| *g == gen) {
                                         *slot = None;
@@ -537,11 +556,9 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     let dev = SETTINGS_STATE.with(|c| c.borrow().as_ref().map(|s| Arc::clone(&s.dev)));
                     if let Some(dev) = dev {
                         let gen = TEST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-                        let hwnd_raw = hwnd as usize;
                         std::thread::spawn(move || {
                             let ok = dev.test_connect(&addr);
-                            PostMessageW(
-                                hwnd_raw as HWND,
+                            let _ = post_to_active_settings(
                                 WM_TEST_DONE,
                                 if ok { 1 } else { 0 },
                                 gen as LPARAM,
@@ -618,14 +635,12 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         SetWindowTextW(lbl, to_wide("正在检查 GitHub 最新版本...").as_ptr());
                     }
                     let gen = UPDATE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-                    let hwnd_raw = hwnd as usize;
                     std::thread::spawn(move || {
                         let res = check_latest_release();
                         if let Ok(mut slot) = UPDATE_RESULT.lock() {
                             *slot = Some((gen, res));
                         }
-                        let posted = PostMessageW(hwnd_raw as HWND, WM_UPDATE_DONE, gen as WPARAM, 0);
-                        if posted == 0 {
+                        if !post_to_active_settings(WM_UPDATE_DONE, gen as WPARAM, 0) {
                             if let Ok(mut slot) = UPDATE_RESULT.lock() {
                                 if slot.as_ref().is_some_and(|(g, _)| *g == gen) {
                                     *slot = None;
@@ -813,7 +828,6 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                                         SetWindowTextW(lbl, to_wide(&dl_msg).as_ptr());
                                     }
                                     let dl_gen = UPDATE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-                                    let hwnd_raw = hwnd as usize;
                                     let tag_dl = latest.clone();
                                     let url_fb = url.clone();
                                     std::thread::spawn(move || {
@@ -823,13 +837,11 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                                                 old_p.cleanup();
                                             }
                                         }
-                                        let posted = PostMessageW(
-                                            hwnd_raw as HWND,
+                                        if !post_to_active_settings(
                                             WM_APPLY_UPDATE_DONE,
                                             dl_gen as WPARAM,
                                             0,
-                                        );
-                                        if posted == 0 {
+                                        ) {
                                             if let Ok(mut slot) = APPLY_UPDATE_RESULT.lock() {
                                                 if slot.as_ref().is_some_and(|(g, _, _)| *g == dl_gen) {
                                                     if let Some((_, Ok(p), _)) = slot.take() {
@@ -964,6 +976,12 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             0
         }
         WM_DESTROY => {
+            let _ = ACTIVE_SETTINGS_HWND.compare_exchange(
+                hwnd as usize,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             // Reclaim any posted-but-undispatched background results so closing Settings mid-flight
             // never leaks downloaded update staging dirs or leaves *_IN_PROGRESS stuck true forever.
             if let Ok(mut slot) = SCAN_RESULT.lock() {

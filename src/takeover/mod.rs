@@ -449,20 +449,19 @@ impl TakeoverSession {
         self.enter_mode(TakeoverMode::Idle);
         reset_dead_client_guard();
         self.stop_edge_sensor(sync_for_exit);
-        self.stop_dp_return_watcher();
+        self.stop_dp_return_watcher(sync_for_exit);
         self.dev.stop_persistent_shell_async();
         self.dev.set_keep_warm(false);
 
         if let Ok(mut gg) = GLOBAL_CLIENT.lock() {
             *gg = None;
         }
-        if let Ok(mut g) = self.client.lock() {
-            if let Some(c) = g.take() {
-                if sync_for_exit {
-                    c.close_sync();
-                } else {
-                    c.close();
-                }
+        let taken = self.client.lock().ok().and_then(|mut g| g.take());
+        if let Some(c) = taken {
+            if sync_for_exit {
+                c.close_sync();
+            } else {
+                c.close();
             }
         }
     }
@@ -1166,7 +1165,7 @@ impl TakeoverSession {
     }
 
     pub fn start_dp_return_watcher(&self) {
-        self.stop_dp_return_watcher();
+        self.stop_dp_return_watcher(false);
         let watch_gen = self.watch_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let dev = Arc::clone(&self.dev);
         let adb_path = self.adb_path.clone();
@@ -1181,11 +1180,14 @@ impl TakeoverSession {
         }
     }
 
-    fn stop_dp_return_watcher(&self) {
+    fn stop_dp_return_watcher(&self, sync_for_exit: bool) {
         self.watch_gen.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut g) = self.watch_handle.lock() {
-            if let Some(handle) = g.take() {
-                handle.cancel();
+        let handle = self.watch_handle.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = handle {
+            if sync_for_exit {
+                handle.cancel_sync();
+            } else {
+                handle.cancel_async();
             }
         }
     }

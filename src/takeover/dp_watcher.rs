@@ -35,16 +35,18 @@ pub(super) struct DpWatchHandle {
 }
 
 impl DpWatchHandle {
-    /// Signals the watcher to stop AND kills any active `adb shell` child immediately so a
-    /// half-open Wi-Fi pipe can never leave the watcher thread or an idle `adb.exe` wedged.
-    pub(super) fn cancel(&self) {
+    /// Signals the watcher to stop immediately without blocking the UI thread,
+    /// killing and reaping any active `adb shell` child asynchronously.
+    pub(super) fn cancel_async(&self) {
         self.stop.store(true, Ordering::Release);
-        if let Ok(mut g) = self.child.lock() {
-            if let Some(mut ch) = g.take() {
-                let _ = ch.kill();
-                let _ = ch.wait();
-            }
-        }
+        let slot = Arc::clone(&self.child);
+        std::thread::spawn(move || kill_watch_child(&slot));
+    }
+
+    /// Bounded synchronous cancellation used strictly on process exit.
+    pub(super) fn cancel_sync(&self) {
+        self.stop.store(true, Ordering::Release);
+        kill_watch_child(&self.child);
     }
 }
 

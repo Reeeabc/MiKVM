@@ -199,8 +199,11 @@ impl AdbTransport for LiveAdbTransport {
             Err(AdbProtoErr::Timeout) => DeviceState::Unknown,
             Err(AdbProtoErr::ServerUnavailable) => {
                 if self.ensure_server_started_null() {
-                    if let Ok(st) = adb_proto::get_state(addr, timeout_ms) {
-                        return parse_device_state(&st, "");
+                    match adb_proto::get_state(addr, timeout_ms) {
+                        Ok(st) => return parse_device_state(&st, ""),
+                        Err(AdbProtoErr::Fail(msg)) => return parse_device_state("", &msg),
+                        Err(AdbProtoErr::Timeout) => return DeviceState::Unknown,
+                        Err(_) => {}
                     }
                 }
                 let (_, out, err) = self.run_adb(&["-s", addr, "get-state"], timeout_ms);
@@ -241,10 +244,10 @@ impl AdbTransport for LiveAdbTransport {
     }
 
     fn disconnect_raw(&self, addr: &str, timeout_ms: u64) {
-        if matches!(
-            adb_proto::disconnect(addr, timeout_ms),
-            Err(AdbProtoErr::ServerUnavailable) | Err(AdbProtoErr::Io(_))
-        ) {
+        // When the local ADB server isn't running (`ServerUnavailable`), there are no
+        // connections to disconnect; never fall back to piped `adb.exe disconnect`,
+        // which would cold-start `adb fork-server` with inherited stdout/stderr pipes.
+        if matches!(adb_proto::disconnect(addr, timeout_ms), Err(AdbProtoErr::Io(_))) {
             let _ = self.run_adb(&["disconnect", addr], timeout_ms);
         }
     }

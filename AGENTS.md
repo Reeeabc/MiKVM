@@ -65,11 +65,11 @@ MiKVM/
 │   ├── ARCHITECTURE.md            # Detailed human-facing architecture & macOS porting guide
 │   └── screenshots/               # README showcase media (demo.gif, flyout.jpg, settings-v2.3.jpg, keymap.jpg)
 ├── extras/
-│   ├── Fcitx5TvFix/               # Optional Xposed/Vector module source (API 101 metadata) + signed Fcitx5TvFix-v1.0.0.apk (12.6 KB)
+│   ├── Fcitx5TvFix/               # Optional Xposed/Vector module source (API 101 metadata + build.ps1) + signed Fcitx5TvFix-v1.0.0.apk (12.6 KB)
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # Least-privilege CI: Windows tests (91), version/manifest/DLL/scrcpy SHA-256 gates, tag-only release job
+│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows tests (93), version/manifest/DLL/scrcpy SHA-256 gates, tag-only release job
 └── src/
     ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, IsDialogMessageW, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
     ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + OnceLock lock-free panic hook
