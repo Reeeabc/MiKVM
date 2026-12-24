@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, SetBkColor, SetTextColor, HBRUSH, HFONT,
+    CreateSolidBrush, DeleteObject, FillRect, InvalidateRect, SetBkColor, SetTextColor, HBRUSH,
+    HFONT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
@@ -127,6 +128,35 @@ pub fn active_dialog_hwnd_when_not_recording() -> HWND {
             .map(|s| s.hwnd)
             .unwrap_or(ptr::null_mut())
     })
+}
+
+pub fn refresh_keymap_theme() {
+    let pal = ThemePalette::current();
+    let new_bg = unsafe { CreateSolidBrush(pal.win32_bg_bgr) };
+    let swapped = KEYMAP_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        let st = b.as_mut()?;
+        st.palette = pal;
+        let old_bg = std::mem::replace(&mut st.bg_brush, new_bg);
+        Some((st.hwnd, old_bg, st.controls.clone()))
+    });
+    unsafe {
+        if let Some((hwnd, old_bg, controls)) = swapped {
+            if !old_bg.is_null() {
+                DeleteObject(old_bg as _);
+            }
+            if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                apply_dwm_dark_titlebar(hwnd, pal.dark);
+                for ctrl in &controls {
+                    apply_dark_control_theme(ctrl.hwnd, pal.dark);
+                    InvalidateRect(ctrl.hwnd, ptr::null(), 1);
+                }
+                InvalidateRect(hwnd, ptr::null(), 1);
+            }
+        } else if !new_bg.is_null() {
+            DeleteObject(new_bg as _);
+        }
+    }
 }
 
 pub fn show_keymap_window<F>(cfg: Arc<Mutex<AppConfig>>, on_saved: F)
@@ -570,7 +600,7 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 }
                 ID_BTN_SAVE | IDOK => {
                     uninstall_recorder_hook();
-                    let cb = KEYMAP_STATE.with(|c| {
+                    let save_res: Result<Option<Box<dyn Fn()>>, String> = KEYMAP_STATE.with(|c| {
                         let mut b = c.borrow_mut();
                         if let Some(st) = b.as_mut() {
                             st.recording = None;
@@ -581,16 +611,28 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                                 );
                             }
                             if let Ok(mut cfg) = st.cfg.lock() {
+                                let prev = cfg.keymap.clone();
                                 cfg.keymap = st.draft.clone();
-                                cfg.save();
+                                if let Err(e) = cfg.save_explicit() {
+                                    cfg.keymap = prev;
+                                    return Err(e);
+                                }
                             }
-                            return st.on_saved.take();
+                            return Ok(st.on_saved.take());
                         }
-                        None
+                        Ok(None)
                     });
-                    DestroyWindow(hwnd);
-                    if let Some(f) = cb {
-                        f();
+                    match save_res {
+                        Ok(cb) => {
+                            DestroyWindow(hwnd);
+                            if let Some(f) = cb {
+                                f();
+                            }
+                        }
+                        Err(err) => {
+                            diag_log!("CFG", "keymap save failed: {}", err);
+                            set_msg(hwnd, &format!("保存快捷键失败：{}", err));
+                        }
                     }
                     0
                 }

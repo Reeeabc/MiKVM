@@ -157,6 +157,9 @@ impl Default for DeviceStatus {
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub path: PathBuf,
+    /// Set when an existing `config.ini` could not be read (encoding/lock/permission error);
+    /// suppresses background auto-saves so defaults never silently clobber the user's file.
+    pub load_error: Option<String>,
     pub tv_address: String,
     pub auto_takeover_on_tv: bool,
     pub edge_switch: bool,
@@ -179,6 +182,7 @@ impl AppConfig {
     pub fn load(path: PathBuf) -> Self {
         let mut cfg = Self {
             path,
+            load_error: None,
             tv_address: "192.168.1.200:5555".to_string(),
             auto_takeover_on_tv: true,
             edge_switch: true,
@@ -196,12 +200,18 @@ impl AppConfig {
             hdmi2_input: 24,
             keymap: KeyMap::default(),
         };
-        if !cfg.path.exists() {
-            cfg.save();
-            return cfg;
-        }
-        if let Ok(text) = fs::read_to_string(&cfg.path) {
-            for raw in text.lines() {
+        let text = match fs::read_to_string(&cfg.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = cfg.save();
+                return cfg;
+            }
+            Err(e) => {
+                cfg.load_error = Some(e.to_string());
+                return cfg;
+            }
+        };
+        for raw in text.lines() {
                 let line = raw.trim_start_matches('\u{FEFF}').trim();
                 if line.is_empty() || line.starts_with('#') {
                     continue;
@@ -279,12 +289,11 @@ impl AppConfig {
                         }
                     }
                 }
-            }
         }
         cfg
     }
 
-    pub fn save(&self) {
+    fn format_ini_content(&self) -> String {
         let mut content = format!(
             "# MiKVM 配置文件 (Redmi G Pro 27U / MiTV 软件 KVM 与切源工具)\r\n\
              TvAddress={}\r\n\
@@ -323,16 +332,20 @@ impl AppConfig {
             let val = self.keymap.get(act).map(|c| c.format()).unwrap_or_default();
             content.push_str(&format!("{}={}\r\n", act.ini_key(), val));
         }
+        content
+    }
+
+    fn write_content_to_disk(&self, content: &str) -> Result<(), String> {
         // Scoop/symlink/hardlink-persisted config.ini must be updated in place, because
         // MoveFileExW(MOVEFILE_REPLACE_EXISTING) unlinks the link and breaks persistence.
         if is_linked_file(&self.path) {
-            let _ = fs::write(&self.path, &content);
-            return;
+            return fs::write(&self.path, content)
+                .map_err(|e| format!("写入配置文件失败：{}", e));
         }
         // Write atomically via temp file + MoveFileExW(MOVEFILE_REPLACE_EXISTING) so crashes
         // mid-write never leave a truncated config.ini.
         let tmp_path = self.path.with_extension("ini.tmp");
-        if fs::write(&tmp_path, &content).is_ok() {
+        if fs::write(&tmp_path, content).is_ok() {
             const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
             #[link(name = "kernel32")]
             extern "system" {
@@ -344,11 +357,39 @@ impl AppConfig {
                 MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) != 0
             };
             if moved {
-                return;
+                return Ok(());
             }
             let _ = fs::remove_file(&tmp_path);
         }
-        let _ = fs::write(&self.path, content);
+        fs::write(&self.path, content).map_err(|e| format!("写入配置文件失败：{}", e))
+    }
+
+    /// Background/automatic save: refuses to overwrite when startup failed to read an existing
+    /// `config.ini` so transient lock/encoding errors never silently destroy user settings.
+    pub fn save(&self) -> Result<(), String> {
+        if let Some(ref reason) = self.load_error {
+            return Err(format!(
+                "原配置读取失败（{}），已跳过自动保存以保护原文件",
+                reason
+            ));
+        }
+        let content = self.format_ini_content();
+        self.write_content_to_disk(&content)
+    }
+
+    /// User-initiated explicit save (Settings / Keymap dialogs): backs up an unreadable prior
+    /// `config.ini` to `config.ini.bak` before saving and clears `load_error` on success.
+    pub fn save_explicit(&mut self) -> Result<(), String> {
+        if self.load_error.is_some() && self.path.exists() {
+            let bak = self.path.with_extension("ini.bak");
+            if !bak.exists() {
+                let _ = fs::copy(&self.path, &bak);
+            }
+        }
+        let content = self.format_ini_content();
+        self.write_content_to_disk(&content)?;
+        self.load_error = None;
+        Ok(())
     }
 
     pub fn normalize_address(raw: &str) -> String {
@@ -680,7 +721,7 @@ mod tests {
 
         let mut cfg = cfg;
         cfg.block_edge_on_fullscreen = true;
-        cfg.save();
+        cfg.save().expect("save updated config");
         let reloaded = AppConfig::load(path.clone());
         assert_eq!(reloaded.tv_address, cfg.tv_address);
         assert!(reloaded.block_edge_on_fullscreen);
@@ -711,7 +752,7 @@ mod tests {
         let mut cfg = AppConfig::load(path.clone());
         assert_eq!(cfg.pc_source, PcSource::Auto);
         cfg.pc_source = PcSource::Hdmi1;
-        cfg.save();
+        cfg.save().expect("save pc_source");
         let reloaded = AppConfig::load(path.clone());
         assert_eq!(reloaded.pc_source, PcSource::Hdmi1);
         let _ = fs::remove_file(&path);
@@ -767,7 +808,7 @@ mod tests {
         assert!(is_linked_file(&linked_ini));
 
         cfg.tv_address = "10.9.8.7:5555".to_string();
-        cfg.save();
+        cfg.save().expect("save hardlinked config");
 
         // Hardlink must remain intact so the Scoop persist target receives the update
         let persisted = fs::read_to_string(&persist_ini).unwrap();
@@ -775,6 +816,37 @@ mod tests {
         assert!(!is_cargo_target_output_dir(&dir));
         assert!(is_cargo_target_output_dir(&dir.join("target").join("release")));
         assert!(is_cargo_target_output_dir(&dir.join("target").join("debug")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_config_blocks_auto_save_and_explicit_save_creates_backup() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("mikvm_cfg_err_{}_{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.ini");
+        // Invalid UTF-8 bytes simulate a user saving config.ini in GBK / corrupted encoding
+        let raw_bad = b"TvAddress=10.0.0.5:5555\r\n# \xC4\xE3\xBA\xC3\r\n";
+        fs::write(&path, raw_bad).unwrap();
+
+        let mut cfg = AppConfig::load(path.clone());
+        assert!(cfg.load_error.is_some());
+        // Background auto-save MUST fail and leave the original bytes untouched
+        assert!(cfg.save().is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw_bad);
+
+        // Explicit user save backs up original file to config.ini.bak and clears load_error
+        cfg.tv_address = "10.0.0.9:5555".to_string();
+        cfg.save_explicit().expect("explicit save should succeed");
+        assert!(cfg.load_error.is_none());
+        assert_eq!(fs::read(dir.join("config.ini.bak")).unwrap(), raw_bad);
+        let reloaded = AppConfig::load(path.clone());
+        assert!(reloaded.load_error.is_none());
+        assert_eq!(reloaded.tv_address, "10.0.0.9:5555");
 
         let _ = fs::remove_dir_all(&dir);
     }

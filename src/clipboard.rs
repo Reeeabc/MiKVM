@@ -97,30 +97,33 @@ pub fn read_pc_clipboard_text() -> Option<String> {
 }
 
 /// Writes UTF-8 text to Windows clipboard owned by `owner` and returns the new sequence number.
+/// Prepares and fills the `HGLOBAL` buffer BEFORE opening/emptying the clipboard so allocation
+/// failures never wipe the user's existing clipboard contents.
 pub fn write_pc_clipboard_text(owner: HWND, text: &str) -> Option<u32> {
     let wide = to_wide(text);
     let bytes = wide.len() * 2;
     unsafe {
-        if !open_clipboard_with_retry(owner) {
-            return None;
-        }
-        if EmptyClipboard() == 0 {
-            CloseClipboard();
-            return None;
-        }
         let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
         if hmem.is_null() {
-            CloseClipboard();
             return None;
         }
         let dst = GlobalLock(hmem) as *mut u16;
         if dst.is_null() {
             GlobalFree(hmem);
-            CloseClipboard();
             return None;
         }
         ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
         GlobalUnlock(hmem);
+
+        if !open_clipboard_with_retry(owner) {
+            GlobalFree(hmem);
+            return None;
+        }
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            GlobalFree(hmem);
+            return None;
+        }
         if SetClipboardData(CF_UNICODETEXT_FMT, hmem).is_null() {
             GlobalFree(hmem);
             CloseClipboard();

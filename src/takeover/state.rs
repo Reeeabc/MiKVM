@@ -22,6 +22,7 @@ pub const WM_TV_EDGE_EXIT: u32 = WM_APP + 18;
 pub const WM_RECOVERY_FAILED: u32 = WM_APP + 19;
 pub const WM_TV_IP_UPDATED: u32 = WM_APP + 20;
 pub const WM_DIAG_SNAPSHOT: u32 = WM_APP + 21;
+pub const WM_EDGE_SENSOR_EXITED: u32 = WM_APP + 22;
 
 // Physical modifier bitmask tracked inside WH_KEYBOARD_LL (needed because swallowing
 // modifier keys in a low-level hook prevents Windows from updating GetAsyncKeyState!)
@@ -106,7 +107,8 @@ impl TvStripSide {
 
 pub(super) static MODE_ATOMIC: AtomicU8 = AtomicU8::new(TakeoverMode::Idle as u8);
 pub(super) static LID_OPEN_ATOMIC: AtomicBool = AtomicBool::new(true);
-pub(super) static RECOVERING_ATOMIC: AtomicBool = AtomicBool::new(false);
+// 0 = idle; non-zero = active recovery generation (prevents stale cancelled workers from clearing newer recovery state)
+pub(super) static RECOVERING_GEN: AtomicU32 = AtomicU32::new(0);
 pub(super) static EDGE_SWITCH_ATOMIC: AtomicBool = AtomicBool::new(true);
 pub(super) static BLOCK_EDGE_ON_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 pub(super) static EDGE_RES_PC: AtomicI32 = AtomicI32::new(120);
@@ -178,7 +180,22 @@ pub fn is_lid_open() -> bool {
 }
 
 pub fn is_recovering() -> bool {
-    RECOVERING_ATOMIC.load(Ordering::Acquire)
+    RECOVERING_GEN.load(Ordering::Acquire) != 0
+}
+
+pub(super) fn set_recovering_gen(gen: u32) {
+    RECOVERING_GEN.store(gen, Ordering::Release);
+}
+
+pub(super) fn clear_recovering_all() {
+    RECOVERING_GEN.store(0, Ordering::Release);
+}
+
+pub(super) fn clear_recovering_if_gen(gen: u32) -> bool {
+    gen != 0
+        && RECOVERING_GEN
+            .compare_exchange(gen, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
 }
 
 pub fn is_channel_running() -> bool {

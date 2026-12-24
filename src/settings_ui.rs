@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, SetBkColor, SetTextColor, HBRUSH, HFONT,
+    CreateSolidBrush, DeleteObject, FillRect, InvalidateRect, SetBkColor, SetTextColor, HBRUSH,
+    HFONT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
@@ -65,6 +66,13 @@ static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static SCAN_GEN: AtomicU64 = AtomicU64::new(0);
 static UPDATE_GEN: AtomicU64 = AtomicU64::new(0);
 static TEST_GEN: AtomicU64 = AtomicU64::new(0);
+
+struct AtomicFlagReset(&'static AtomicBool);
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 unsafe fn post_to_active_settings(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     let raw = ACTIVE_SETTINGS_HWND.load(Ordering::Acquire);
@@ -114,6 +122,54 @@ pub fn active_dialog_hwnd() -> HWND {
             .map(|s| s.hwnd)
             .unwrap_or(ptr::null_mut())
     })
+}
+
+pub fn refresh_settings_theme() {
+    let pal = ThemePalette::current();
+    let (new_bg, new_edit) = unsafe {
+        (
+            CreateSolidBrush(pal.win32_bg_bgr),
+            CreateSolidBrush(pal.win32_edit_bg_bgr),
+        )
+    };
+    let swapped = SETTINGS_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        let st = b.as_mut()?;
+        st.palette = pal;
+        let old_bg = std::mem::replace(&mut st.bg_brush, new_bg);
+        let old_edit = std::mem::replace(&mut st.edit_brush, new_edit);
+        Some((st.hwnd, old_bg, old_edit, st.controls.clone()))
+    });
+    unsafe {
+        if let Some((hwnd, old_bg, old_edit, controls)) = swapped {
+            if !old_bg.is_null() {
+                DeleteObject(old_bg as _);
+            }
+            if !old_edit.is_null() {
+                DeleteObject(old_edit as _);
+            }
+            if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                apply_dwm_dark_titlebar(hwnd, pal.dark);
+                let cmb = GetDlgItem(hwnd, ID_CMB_PC_SOURCE);
+                for ctrl in &controls {
+                    if ctrl.hwnd == cmb {
+                        apply_dark_combobox_theme(ctrl.hwnd, pal.dark);
+                    } else {
+                        apply_dark_control_theme(ctrl.hwnd, pal.dark);
+                    }
+                    InvalidateRect(ctrl.hwnd, ptr::null(), 1);
+                }
+                InvalidateRect(hwnd, ptr::null(), 1);
+            }
+        } else {
+            if !new_bg.is_null() {
+                DeleteObject(new_bg as _);
+            }
+            if !new_edit.is_null() {
+                DeleteObject(new_edit as _);
+            }
+        }
+    }
 }
 
 pub fn show_settings_window<F, E>(
@@ -521,7 +577,11 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     if let Some(dev) = dev {
                         let gen = SCAN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                         std::thread::spawn(move || {
+                            let _reset = AtomicFlagReset(&SCAN_IN_PROGRESS);
                             let found = scan_lan_adb_devices(&dev, &hint);
+                            if SCAN_GEN.load(Ordering::Acquire) != gen {
+                                return;
+                            }
                             if let Ok(mut slot) = SCAN_RESULT.lock() {
                                 *slot = Some((gen, found));
                             }
@@ -530,9 +590,6 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                                     if slot.as_ref().is_some_and(|(g, _)| *g == gen) {
                                         *slot = None;
                                     }
-                                }
-                                if SCAN_GEN.load(Ordering::Acquire) == gen {
-                                    SCAN_IN_PROGRESS.store(false, Ordering::Release);
                                 }
                             }
                         });
@@ -636,7 +693,11 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     }
                     let gen = UPDATE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                     std::thread::spawn(move || {
+                        let _reset = AtomicFlagReset(&UPDATE_IN_PROGRESS);
                         let res = check_latest_release();
+                        if UPDATE_GEN.load(Ordering::Acquire) != gen {
+                            return;
+                        }
                         if let Ok(mut slot) = UPDATE_RESULT.lock() {
                             *slot = Some((gen, res));
                         }
@@ -646,20 +707,36 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                                     *slot = None;
                                 }
                             }
-                            if UPDATE_GEN.load(Ordering::Acquire) == gen {
-                                UPDATE_IN_PROGRESS.store(false, Ordering::Release);
-                            }
                         }
                     });
                     0
                 }
                 ID_BTN_SAVE | IDOK => {
+                    let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
                     let raw = get_edit_text(hwnd, ID_EDIT_ADDR);
                     let addr = AppConfig::normalize_address(&raw);
+                    if addr.is_empty() {
+                        if !lbl.is_null() {
+                            SetWindowTextW(lbl, to_wide("请输入有效的电视无线 ADB 地址").as_ptr());
+                        }
+                        return 0;
+                    }
+                    let raw_res_pc = get_edit_text(hwnd, ID_EDIT_RES_PC);
+                    let raw_res_tv = get_edit_text(hwnd, ID_EDIT_RES_TV);
+                    let Some(res_pc) = raw_res_pc.trim().parse::<i32>().ok().filter(|v| (0..=300).contains(v)) else {
+                        if !lbl.is_null() {
+                            SetWindowTextW(lbl, to_wide("电脑撞边推力需填写 0~300 的整数").as_ptr());
+                        }
+                        return 0;
+                    };
+                    let Some(res_tv) = raw_res_tv.trim().parse::<i32>().ok().filter(|v| (0..=300).contains(v)) else {
+                        if !lbl.is_null() {
+                            SetWindowTextW(lbl, to_wide("电视滑回推力需填写 0~300 的整数").as_ptr());
+                        }
+                        return 0;
+                    };
                     let auto_to = SendMessageW(GetDlgItem(hwnd, ID_CHK_TAKEOVER), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     let edge_sw = SendMessageW(GetDlgItem(hwnd, ID_CHK_EDGE), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
-                    let res_pc = get_edit_text(hwnd, ID_EDIT_RES_PC).trim().parse::<i32>().ok().map(|v| v.clamp(0, 300));
-                    let res_tv = get_edit_text(hwnd, ID_EDIT_RES_TV).trim().parse::<i32>().ok().map(|v| v.clamp(0, 300));
                     let pc_src_idx = SendMessageW(GetDlgItem(hwnd, ID_CMB_PC_SOURCE), CB_GETCURSEL, 0, 0) as i32;
                     let pc_src = PcSource::from_combo_index(pc_src_idx);
                     let clip_sync = SendMessageW(GetDlgItem(hwnd, ID_CHK_CLIP), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
@@ -667,40 +744,51 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     let auto_start = SendMessageW(GetDlgItem(hwnd, ID_CHK_AUTOSTART), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
                     let debug_log = SendMessageW(GetDlgItem(hwnd, ID_CHK_DEBUG_LOG), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
 
-                    let cb: Option<Arc<dyn Fn()>> = SETTINGS_STATE.with(|c| {
+                    let save_res: Result<Option<Arc<dyn Fn()>>, String> = SETTINGS_STATE.with(|c| {
                         let mut b = c.borrow_mut();
                         if let Some(st) = b.as_mut() {
                             if let Ok(mut cfg) = st.cfg.lock() {
-                                if !addr.is_empty() && !addr.eq_ignore_ascii_case(&cfg.tv_address) {
-                                    cfg.tv_address = addr;
+                                let prev = cfg.clone();
+                                let addr_changed = !addr.eq_ignore_ascii_case(&cfg.tv_address);
+                                cfg.tv_address = addr;
+                                cfg.auto_takeover_on_tv = auto_to;
+                                cfg.edge_switch = edge_sw;
+                                cfg.edge_resistance_pc = res_pc;
+                                cfg.edge_resistance_tv = res_tv;
+                                cfg.pc_source = pc_src;
+                                cfg.clipboard_sync = clip_sync;
+                                cfg.auto_internal_on_tv = auto_int;
+                                cfg.debug_log = debug_log;
+                                if let Err(e) = cfg.save_explicit() {
+                                    *cfg = prev;
+                                    return Err(e);
+                                }
+                                if addr_changed {
                                     // A deployment worker may hold the daemon lock while reading
                                     // the configuration. Never wait on it here on the UI thread.
                                     let dev = Arc::clone(&st.dev);
                                     std::thread::spawn(move || dev.reset_stale_connections());
                                 }
-                                cfg.auto_takeover_on_tv = auto_to;
-                                cfg.edge_switch = edge_sw;
-                                if let Some(v) = res_pc {
-                                    cfg.edge_resistance_pc = v;
-                                }
-                                if let Some(v) = res_tv {
-                                    cfg.edge_resistance_tv = v;
-                                }
-                                cfg.pc_source = pc_src;
-                                cfg.clipboard_sync = clip_sync;
-                                cfg.auto_internal_on_tv = auto_int;
-                                cfg.debug_log = debug_log;
-                                cfg.save();
                             }
                             set_autostart(auto_start);
-                            return st.on_saved.take();
+                            return Ok(st.on_saved.take());
                         }
-                        None
+                        Ok(None)
                     });
-                    crate::diag::set_enabled(debug_log);
-                    DestroyWindow(hwnd);
-                    if let Some(f) = cb {
-                        f();
+                    match save_res {
+                        Ok(cb) => {
+                            crate::diag::set_enabled(debug_log);
+                            DestroyWindow(hwnd);
+                            if let Some(f) = cb {
+                                f();
+                            }
+                        }
+                        Err(err) => {
+                            diag_log!("CFG", "settings save failed: {}", err);
+                            if !lbl.is_null() {
+                                SetWindowTextW(lbl, to_wide(&format!("保存失败：{}", err)).as_ptr());
+                            }
+                        }
                     }
                     0
                 }
@@ -736,8 +824,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         None
                     }
                 });
-            if SCAN_GEN.load(Ordering::Acquire) == gen {
-                SCAN_IN_PROGRESS.store(false, Ordering::Release);
+            if gen != SCAN_GEN.load(Ordering::Acquire) {
+                return 0;
             }
             let btn = GetDlgItem(hwnd, ID_BTN_SCAN);
             if !btn.is_null() {
@@ -782,8 +870,8 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         None
                     }
                 });
-            if UPDATE_GEN.load(Ordering::Acquire) == gen {
-                UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+            if gen != UPDATE_GEN.load(Ordering::Acquire) {
+                return 0;
             }
             let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
             if !btn.is_null() {
@@ -831,7 +919,14 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                                     let tag_dl = latest.clone();
                                     let url_fb = url.clone();
                                     std::thread::spawn(move || {
+                                        let _reset = AtomicFlagReset(&UPDATE_IN_PROGRESS);
                                         let prep = prepare_self_update(&tag_dl);
+                                        if UPDATE_GEN.load(Ordering::Acquire) != dl_gen {
+                                            if let Ok(p) = prep {
+                                                p.cleanup();
+                                            }
+                                            return;
+                                        }
                                         if let Ok(mut slot) = APPLY_UPDATE_RESULT.lock() {
                                             if let Some((_, Ok(old_p), _)) = slot.replace((dl_gen, prep, url_fb)) {
                                                 old_p.cleanup();
@@ -848,9 +943,6 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                                                         p.cleanup();
                                                     }
                                                 }
-                                            }
-                                            if UPDATE_GEN.load(Ordering::Acquire) == dl_gen {
-                                                UPDATE_IN_PROGRESS.store(false, Ordering::Release);
                                             }
                                         }
                                     });
@@ -896,8 +988,11 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         None
                     }
                 });
-            if UPDATE_GEN.load(Ordering::Acquire) == gen {
-                UPDATE_IN_PROGRESS.store(false, Ordering::Release);
+            if gen != UPDATE_GEN.load(Ordering::Acquire) {
+                if let Some((Ok(prep), _)) = payload {
+                    prep.cleanup();
+                }
+                return 0;
             }
             let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
             if !btn.is_null() {
@@ -982,30 +1077,22 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
+            // Bump all async operation generations so in-flight workers started by this closed
+            // window instance can NEVER inject stale results into a newly reopened Settings window.
+            SCAN_GEN.fetch_add(1, Ordering::AcqRel);
+            UPDATE_GEN.fetch_add(1, Ordering::AcqRel);
+            TEST_GEN.fetch_add(1, Ordering::AcqRel);
             // Reclaim any posted-but-undispatched background results so closing Settings mid-flight
-            // never leaks downloaded update staging dirs or leaves *_IN_PROGRESS stuck true forever.
+            // never leaks downloaded update staging dirs.
             if let Ok(mut slot) = SCAN_RESULT.lock() {
-                if let Some((gen, _)) = slot.take() {
-                    if SCAN_GEN.load(Ordering::Acquire) == gen {
-                        SCAN_IN_PROGRESS.store(false, Ordering::Release);
-                    }
-                }
+                *slot = None;
             }
             if let Ok(mut slot) = UPDATE_RESULT.lock() {
-                if let Some((gen, _)) = slot.take() {
-                    if UPDATE_GEN.load(Ordering::Acquire) == gen {
-                        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
-                    }
-                }
+                *slot = None;
             }
             if let Ok(mut slot) = APPLY_UPDATE_RESULT.lock() {
-                if let Some((gen, res, _)) = slot.take() {
-                    if let Ok(p) = res {
-                        p.cleanup();
-                    }
-                    if UPDATE_GEN.load(Ordering::Acquire) == gen {
-                        UPDATE_IN_PROGRESS.store(false, Ordering::Release);
-                    }
+                if let Some((_, Ok(p), _)) = slot.take() {
+                    p.cleanup();
                 }
             }
             SETTINGS_STATE.with(|c| {

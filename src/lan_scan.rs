@@ -4,8 +4,8 @@ use crate::sys_dll::SystemDll;
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 const WORKER_COUNT: usize = 32;
@@ -15,23 +15,19 @@ const MAX_SUBNETS: usize = 3;
 const MIB_IPADDR_DISCONNECTED: u16 = 0x0008;
 const MIB_IPADDR_DELETED: u16 = 0x0040;
 
-static REDISCOVER_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static LAN_SCAN_GATE: Mutex<()> = Mutex::new(());
 
-struct RediscoverGuard;
+struct RediscoverGuard {
+    _lock: MutexGuard<'static, ()>,
+}
 
 impl RediscoverGuard {
     fn try_acquire() -> Option<Self> {
-        if REDISCOVER_IN_PROGRESS.swap(true, Ordering::AcqRel) {
-            None
-        } else {
-            Some(Self)
-        }
+        LAN_SCAN_GATE.try_lock().ok().map(|_lock| Self { _lock })
     }
-}
 
-impl Drop for RediscoverGuard {
-    fn drop(&mut self) {
-        REDISCOVER_IN_PROGRESS.store(false, Ordering::Release);
+    fn acquire_blocking() -> Option<Self> {
+        LAN_SCAN_GATE.lock().ok().map(|_lock| Self { _lock })
     }
 }
 
@@ -353,6 +349,33 @@ fn probe_subnet_adb_hosts(
     result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdbPropProbe {
+    ConfirmedTv,
+    ConfirmedNonTv,
+    Unknown,
+}
+
+fn classify_prop_probe(rc: i32, raw: &str) -> (String, bool, bool, AdbPropProbe) {
+    if rc != 0 {
+        return (
+            "ADB 已连接 (属性探测超时)".to_string(),
+            false,
+            false,
+            AdbPropProbe::Unknown,
+        );
+    }
+    let (label, is_xiaomi, is_tv_model) = classify_adb_props(raw);
+    let probe = if is_tv_model {
+        AdbPropProbe::ConfirmedTv
+    } else if raw.trim().trim_matches('|').trim().is_empty() {
+        AdbPropProbe::Unknown
+    } else {
+        AdbPropProbe::ConfirmedNonTv
+    };
+    (label, is_xiaomi, is_tv_model, probe)
+}
+
 fn identify_adb_host(
     dev: &Arc<DeviceController>,
     ip: Ipv4Addr,
@@ -361,27 +384,42 @@ fn identify_adb_host(
 ) -> DiscoveredDevice {
     let addr = format!("{}:{}", ip, port);
     let adb_ready = dev.probe_adb_addr(&addr);
-    let (label, is_xiaomi, is_tv_model) = if adb_ready {
-        let (_, out, _) = dev.shell_at(
-            &addr,
-            "echo \"$(getprop ro.product.model)|$(getprop ro.product.manufacturer)|$(getprop ro.product.device)\"",
-            2000,
-        );
-        classify_adb_props(&out)
+    let (label, is_xiaomi, is_tv_model, probe) = if adb_ready {
+        const PROP_CMD: &str =
+            "echo \"$(getprop ro.product.model)|$(getprop ro.product.manufacturer)|$(getprop ro.product.device)\"";
+        let (rc, out, _) = dev.shell_at(&addr, PROP_CMD, 2000);
+        let first = classify_prop_probe(rc, &out);
+        if first.3 == AdbPropProbe::Unknown {
+            // Busy/waking TV can miss a 2s shell window; retry once before treating as unknown.
+            let (rc2, out2, _) = dev.shell_at(&addr, PROP_CMD, 3000);
+            classify_prop_probe(rc2, &out2)
+        } else {
+            first
+        }
     } else {
-        ("端口开放 (待确认 ADB)".to_string(), false, false)
+        (
+            "端口开放 (待确认 ADB)".to_string(),
+            false,
+            false,
+            AdbPropProbe::Unknown,
+        )
     };
-    // Avoid leaving unrelated ADB connections open in the local ADB server
-    if adb_ready && !is_tv_model && !addr.eq_ignore_ascii_case(keep_addr.trim()) {
+    // Only disconnect hosts POSITIVELY confirmed as non-TV devices; never disconnect an ADB-ready
+    // host merely because `getprop` timed out (could be the waking TV on a new DHCP IP!).
+    if adb_ready
+        && probe == AdbPropProbe::ConfirmedNonTv
+        && !addr.eq_ignore_ascii_case(keep_addr.trim())
+    {
         dev.disconnect_addr(&addr);
     }
     diag_log!(
         "SCAN",
-        "candidate addr={} ready={} xiaomi={} tv={} label={}",
+        "candidate addr={} ready={} xiaomi={} tv={} probe={:?} label={}",
         addr,
         adb_ready,
         is_xiaomi,
         is_tv_model,
+        probe,
         label
     );
     DiscoveredDevice {
@@ -396,6 +434,9 @@ fn identify_adb_host(
 /// Scans local private `/24` LAN subnets for hosts with wireless ADB port (default 5555) open,
 /// verifies ADB connectivity, and ranks Xiaomi/Redmi TV/monitors first.
 pub fn scan_lan_adb_devices(dev: &Arc<DeviceController>, hint_addr: &str) -> Vec<DiscoveredDevice> {
+    let Some(_scan_guard) = RediscoverGuard::acquire_blocking() else {
+        return Vec::new();
+    };
     let (hint_ip, port) = extract_hint_ipv4_and_port(hint_addr);
     let locals = enumerate_local_private_ipv4s();
     let prefixes = build_subnet_prefixes(&locals, hint_ip);
@@ -503,7 +544,9 @@ pub fn apply_rediscovered_address(
             && !c.tv_address.eq_ignore_ascii_case(&found.addr)
         {
             c.tv_address = found.addr.clone();
-            c.save();
+            if let Err(e) = c.save() {
+                diag_log!("CFG", "auto-save rediscovered TvAddress skipped/failed: {}", e);
+            }
             true
         } else {
             false
@@ -526,6 +569,23 @@ pub fn apply_rediscovered_address(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prop_probe_distinguishes_timeout_from_confirmed_non_tv() {
+        let (_, xi, tv, p_timeout) = classify_prop_probe(-1, "");
+        assert!(!xi && !tv && p_timeout == AdbPropProbe::Unknown);
+
+        let (_, _, _, p_empty) = classify_prop_probe(0, " || ");
+        assert_eq!(p_empty, AdbPropProbe::Unknown);
+
+        let (lbl_phone, xi_p, tv_p, p_phone) = classify_prop_probe(0, "Xiaomi 14|Xiaomi|houji");
+        assert_eq!(lbl_phone, "Xiaomi 14");
+        assert!(xi_p && !tv_p && p_phone == AdbPropProbe::ConfirmedNonTv);
+
+        let (lbl_tv, xi_t, tv_t, p_tv) = classify_prop_probe(0, "MiTV-MFFU1|Xiaomi|beekeeper");
+        assert_eq!(lbl_tv, "MiTV-MFFU1");
+        assert!(xi_t && tv_t && p_tv == AdbPropProbe::ConfirmedTv);
+    }
 
     #[test]
     fn private_ipv4_filtering() {

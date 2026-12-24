@@ -298,9 +298,31 @@ impl AdbTransport for LiveAdbTransport {
 }
 
 struct PersistentShell {
-    child: Child,
+    child: Arc<Mutex<Option<Child>>>,
     stdin: ChildStdin,
+    gen: u64,
 }
+
+impl PersistentShell {
+    fn is_running(&self) -> bool {
+        self.child
+            .lock()
+            .ok()
+            .and_then(|mut g| g.as_mut().map(|c| matches!(c.try_wait(), Ok(None))))
+            .unwrap_or(false)
+    }
+
+    fn kill_and_wait(self) {
+        drop(self.stdin);
+        let child_opt = self.child.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut child) = child_opt {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+const DAEMON_FAIL_BACKOFF_SECS: u64 = 60;
 
 struct DaemonProc {
     child: Arc<Mutex<Option<Child>>>,
@@ -411,10 +433,14 @@ pub struct DeviceController {
     cfg: Arc<Mutex<AppConfig>>,
     transport: Arc<dyn AdbTransport>,
     shell: Mutex<Option<PersistentShell>>,
-    fast_cmd_tx: Mutex<Option<mpsc::SyncSender<String>>>,
+    shell_child: Mutex<Option<Arc<Mutex<Option<Child>>>>>,
+    shell_enabled: AtomicBool,
+    shell_gen: std::sync::atomic::AtomicU64,
+    fast_cmd_tx: Mutex<Option<mpsc::SyncSender<(u64, String)>>>,
     daemon: Mutex<Option<DaemonProc>>,
     daemon_child: Mutex<Option<Arc<Mutex<Option<Child>>>>>,
     daemon_alive: AtomicBool,
+    daemon_backoff: Mutex<Option<(String, Instant)>>,
     jars_verified: Mutex<Option<String>>,
     deploying_jars: Mutex<()>,
     keep_warm: AtomicBool,
@@ -474,10 +500,14 @@ impl DeviceController {
             cfg,
             transport,
             shell: Mutex::new(None),
+            shell_child: Mutex::new(None),
+            shell_enabled: AtomicBool::new(false),
+            shell_gen: std::sync::atomic::AtomicU64::new(0),
             fast_cmd_tx: Mutex::new(None),
             daemon: Mutex::new(None),
             daemon_child: Mutex::new(None),
             daemon_alive: AtomicBool::new(false),
+            daemon_backoff: Mutex::new(None),
             jars_verified: Mutex::new(None),
             deploying_jars: Mutex::new(()),
             keep_warm: AtomicBool::new(false),
@@ -548,8 +578,33 @@ impl DeviceController {
         if let Ok(mut g) = self.jars_verified.lock() {
             *g = None;
         }
+        self.clear_daemon_backoff();
         self.daemon_fail_logged.store(false, Ordering::Relaxed);
         self.stop_daemon_now();
+    }
+
+    fn is_daemon_backed_off(&self, addr: &str, now: Instant) -> bool {
+        if let Ok(g) = self.daemon_backoff.lock() {
+            if let Some((ref backed_addr, until)) = *g {
+                return backed_addr.eq_ignore_ascii_case(addr.trim()) && now < until;
+            }
+        }
+        false
+    }
+
+    fn record_daemon_unavailable(&self, addr: &str, now: Instant) {
+        if let Ok(mut g) = self.daemon_backoff.lock() {
+            *g = Some((
+                addr.trim().to_string(),
+                now + Duration::from_secs(DAEMON_FAIL_BACKOFF_SECS),
+            ));
+        }
+    }
+
+    fn clear_daemon_backoff(&self) {
+        if let Ok(mut g) = self.daemon_backoff.lock() {
+            *g = None;
+        }
     }
 
     pub fn set_keep_warm(self: &Arc<Self>, warm: bool) {
@@ -803,6 +858,9 @@ impl DeviceController {
             return false;
         }
         let addr = self.tv_address();
+        if self.is_daemon_backed_off(&addr, Instant::now()) {
+            return false;
+        }
         if self.query_device_state(&addr, 600) != DeviceState::Device {
             return false;
         }
@@ -861,6 +919,7 @@ impl DeviceController {
             .recv_timeout(Duration::from_millis(DAEMON_READY_TIMEOUT_MS))
             .unwrap_or_default();
         if ready_line.trim() == "READY" {
+            self.clear_daemon_backoff();
             self.daemon_fail_logged.store(false, Ordering::Relaxed);
             *guard = Some(DaemonProc {
                 child: child_arc,
@@ -872,10 +931,14 @@ impl DeviceController {
         } else {
             drop(stdin);
             kill_shared_child(&self.daemon_child);
+            // Negative-cache daemon unavailability for this device address so rootless sliders
+            // never re-spawn `su 1000` / wait READY timeout on every 35ms tick.
+            self.record_daemon_unavailable(&addr, Instant::now());
             if !self.daemon_fail_logged.swap(true, Ordering::Relaxed) {
                 diag_log!(
                     "ADB",
-                    "MiTVDaemon unavailable (rootless or failed), first_line='{}'",
+                    "MiTVDaemon unavailable (rootless or failed), backing off {}s; first_line='{}'",
+                    DAEMON_FAIL_BACKOFF_SECS,
                     ready_line.trim()
                 );
             }
@@ -1041,14 +1104,19 @@ impl DeviceController {
         if crate::ddc::set_brightness(&hint, v) {
             return false;
         }
-        // Fallback if MiTVDaemon & DDC/CI both unavailable (rooted MTK direct tool)
-        if self.ensure_connected() {
+        // Fallback if MiTVDaemon & DDC/CI both unavailable (rooted MTK direct tool).
+        // Skip spawning `su 1000` on every slider tick when rootless backoff is active for this device.
+        let addr = self.tv_address();
+        if !self.is_daemon_backed_off(&addr, Instant::now()) && self.ensure_connected() {
             let cmd = format!(
                 "su 1000 -c 'CLASSPATH=/data/local/tmp/MtkDirectTool.jar /system/bin/app_process /data/local/tmp MtkDirectTool set g_disp__disp_back_light {} 3' >/dev/null 2>&1",
                 v
             );
             let (rc, _, _) = self.shell(&cmd, 3000);
-            return rc == 0;
+            if rc == 0 {
+                return true;
+            }
+            self.record_daemon_unavailable(&addr, Instant::now());
         }
         false
     }
@@ -1168,14 +1236,31 @@ impl DeviceController {
         st
     }
 
-    fn ensure_persistent_shell_locked(&self, guard: &mut Option<PersistentShell>) {
-        if let Some(ref mut ps) = *guard {
-            if matches!(ps.child.try_wait(), Ok(None)) {
-                return;
+    fn clear_persistent_shell_locked(&self, guard: &mut Option<PersistentShell>) {
+        if let Ok(mut ch) = self.shell_child.lock() {
+            *ch = None;
+        }
+        if let Some(ps) = guard.take() {
+            ps.kill_and_wait();
+        }
+    }
+
+    fn ensure_persistent_shell_locked(&self, guard: &mut Option<PersistentShell>, expected_gen: u64) -> bool {
+        if !self.shell_enabled.load(Ordering::Acquire)
+            || self.shell_gen.load(Ordering::Acquire) != expected_gen
+        {
+            return false;
+        }
+        if let Some(ref ps) = *guard {
+            if ps.gen == expected_gen && ps.is_running() {
+                return true;
             }
         }
-        *guard = None;
+        self.clear_persistent_shell_locked(guard);
         let addr = self.tv_address();
+        if addr.is_empty() || !self.adb_path.exists() {
+            return false;
+        }
         if let Ok(mut child) = Command::new(&self.adb_path)
             .args(["-s", &addr, "shell"])
             .stdin(Stdio::piped())
@@ -1185,80 +1270,130 @@ impl DeviceController {
             .spawn()
         {
             if let Some(stdin) = child.stdin.take() {
-                *guard = Some(PersistentShell { child, stdin });
+                // Re-check lifecycle generation before publishing so a concurrent stop never leaks a child.
+                if !self.shell_enabled.load(Ordering::Acquire)
+                    || self.shell_gen.load(Ordering::Acquire) != expected_gen
+                {
+                    drop(stdin);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                let child_arc = Arc::new(Mutex::new(Some(child)));
+                if let Ok(mut ch) = self.shell_child.lock() {
+                    *ch = Some(Arc::clone(&child_arc));
+                }
+                *guard = Some(PersistentShell {
+                    child: child_arc,
+                    stdin,
+                    gen: expected_gen,
+                });
+                return true;
             } else {
                 let _ = child.kill();
                 let _ = child.wait();
             }
         }
+        false
     }
 
-    fn start_persistent_shell(&self) {
-        if let Ok(mut guard) = self.shell.lock() {
-            self.ensure_persistent_shell_locked(&mut guard);
+    fn ensure_fast_cmd_worker(self: &Arc<Self>) -> Option<mpsc::SyncSender<(u64, String)>> {
+        let mut slot = self.fast_cmd_tx.lock().ok()?;
+        if let Some(ref existing) = *slot {
+            return Some(existing.clone());
         }
+        let (tx, rx) = mpsc::sync_channel::<(u64, String)>(FAST_SHELL_QUEUE_CAP);
+        let dev = Arc::clone(self);
+        std::thread::spawn(move || {
+            while let Ok((cmd_gen, line_cmd)) = rx.recv() {
+                if !dev.shell_enabled.load(Ordering::Acquire)
+                    || dev.shell_gen.load(Ordering::Acquire) != cmd_gen
+                {
+                    continue;
+                }
+                let mut sent = false;
+                if let Ok(mut guard) = dev.shell.lock() {
+                    if dev.ensure_persistent_shell_locked(&mut guard, cmd_gen) {
+                        if let Some(ps) = guard.as_mut() {
+                            let line = format!("{}\n", line_cmd);
+                            if ps.stdin.write_all(line.as_bytes()).is_ok()
+                                && ps.stdin.flush().is_ok()
+                            {
+                                sent = true;
+                            } else {
+                                dev.clear_persistent_shell_locked(&mut guard);
+                            }
+                        }
+                    }
+                }
+                if !sent
+                    && dev.shell_enabled.load(Ordering::Acquire)
+                    && dev.shell_gen.load(Ordering::Acquire) == cmd_gen
+                {
+                    let _ = dev.shell(&line_cmd, 2500);
+                }
+            }
+        });
+        *slot = Some(tx.clone());
+        Some(tx)
     }
 
     pub fn start_persistent_shell_async(self: &Arc<Self>) {
+        // Flip lifecycle state synchronously on the caller thread so stop/start ordering is total
+        // and pre-warm the fast-cmd worker thread off the low-level hook path.
+        self.shell_enabled.store(true, Ordering::Release);
+        let gen = self.shell_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let _ = self.ensure_fast_cmd_worker();
         let dev = Arc::clone(self);
-        std::thread::spawn(move || dev.start_persistent_shell());
+        std::thread::spawn(move || {
+            if let Ok(mut guard) = dev.shell.lock() {
+                let _ = dev.ensure_persistent_shell_locked(&mut guard, gen);
+            }
+        });
     }
 
     fn stop_persistent_shell(&self) {
+        // Mark disabled & bump generation FIRST, then kill the shared child handle WITHOUT waiting
+        // for `self.shell` so a blocked `stdin.write_all` unblocks immediately!
+        self.shell_enabled.store(false, Ordering::Release);
+        self.shell_gen.fetch_add(1, Ordering::AcqRel);
+        kill_shared_child(&self.shell_child);
         if let Ok(mut guard) = self.shell.lock() {
-            if let Some(mut ps) = guard.take() {
-                drop(ps.stdin);
-                let _ = ps.child.kill();
-                let _ = ps.child.wait();
-            }
+            self.clear_persistent_shell_locked(&mut guard);
         }
     }
 
     pub fn stop_persistent_shell_async(self: &Arc<Self>) {
+        // Synchronously invalidate generation & disable before async kill/reap so queued worker
+        // commands or a racing start thread can NEVER respawn an idle `adb.exe shell`.
+        self.shell_enabled.store(false, Ordering::Release);
+        self.shell_gen.fetch_add(1, Ordering::AcqRel);
         let dev = Arc::clone(self);
-        std::thread::spawn(move || dev.stop_persistent_shell());
+        std::thread::spawn(move || {
+            kill_shared_child(&dev.shell_child);
+            if let Ok(mut guard) = dev.shell.lock() {
+                // Only clear if no newer start_persistent_shell_async happened in the meantime.
+                if !dev.shell_enabled.load(Ordering::Acquire) {
+                    dev.clear_persistent_shell_locked(&mut guard);
+                }
+            }
+        });
     }
 
-    /// Dispatches fast key/voice shell commands through a single bounded worker thread
-    /// instead of spawning a fresh OS thread on every keypress.
+    /// Dispatches fast key/voice shell commands through the bounded worker thread
+    /// without spawning threads or blocking on I/O inside low-level hooks.
     fn send_shell_cmd_fast(self: &Arc<Self>, cmd: String) {
-        let tx = {
-            let Ok(mut slot) = self.fast_cmd_tx.lock() else {
-                return;
-            };
-            if let Some(ref existing) = *slot {
-                existing.clone()
-            } else {
-                let (tx, rx) = mpsc::sync_channel::<String>(FAST_SHELL_QUEUE_CAP);
-                let dev = Arc::clone(self);
-                std::thread::spawn(move || {
-                    while let Ok(line_cmd) = rx.recv() {
-                        let mut sent = false;
-                        if let Ok(mut guard) = dev.shell.lock() {
-                            dev.ensure_persistent_shell_locked(&mut guard);
-                            if let Some(ps) = guard.as_mut() {
-                                let line = format!("{}\n", line_cmd);
-                                if ps.stdin.write_all(line.as_bytes()).is_ok()
-                                    && ps.stdin.flush().is_ok()
-                                {
-                                    sent = true;
-                                } else if let Some(mut failed) = guard.take() {
-                                    drop(failed.stdin);
-                                    let _ = failed.child.kill();
-                                    let _ = failed.child.wait();
-                                }
-                            }
-                        }
-                        if !sent {
-                            let _ = dev.shell(&line_cmd, 2500);
-                        }
-                    }
-                });
-                *slot = Some(tx.clone());
-                tx
-            }
+        if !self.shell_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let gen = self.shell_gen.load(Ordering::Acquire);
+        let tx = match self.fast_cmd_tx.try_lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => None,
         };
-        let _ = tx.try_send(cmd);
+        if let Some(tx) = tx {
+            let _ = tx.try_send((gen, cmd));
+        }
     }
 
     pub fn send_tv_key_fast(self: &Arc<Self>, keycode: i32) {
@@ -1471,5 +1606,39 @@ mod tests {
         );
         assert_eq!(parse_daemon_get_reply("G 45 80"), (Some(45), Some(80)));
         assert_eq!(parse_daemon_get_reply("G -1 120"), (None, None));
+    }
+
+    #[test]
+    fn daemon_backoff_is_scoped_by_address_and_clears_on_reset() {
+        let fake = Arc::new(FakeAdbTransport::new(vec![], vec![], vec![]));
+        let dev = make_test_controller(fake);
+        let now = Instant::now();
+        assert!(!dev.is_daemon_backed_off("192.168.1.200:5555", now));
+
+        dev.record_daemon_unavailable("192.168.1.200:5555", now);
+        assert!(dev.is_daemon_backed_off("192.168.1.200:5555", now + Duration::from_secs(10)));
+        // Different TV address is NOT blocked by the old address's negative cache
+        assert!(!dev.is_daemon_backed_off("192.168.1.201:5555", now + Duration::from_secs(10)));
+        // Expired backoff allows retry
+        assert!(!dev.is_daemon_backed_off(
+            "192.168.1.200:5555",
+            now + Duration::from_secs(DAEMON_FAIL_BACKOFF_SECS + 1)
+        ));
+
+        dev.reset_stale_connections();
+        assert!(!dev.is_daemon_backed_off("192.168.1.200:5555", now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn persistent_shell_rejects_stale_generation_after_stop() {
+        let fake = Arc::new(FakeAdbTransport::new(vec![], vec![], vec![]));
+        let dev = Arc::new(make_test_controller(fake));
+        dev.shell_enabled.store(true, Ordering::Release);
+        let g1 = dev.shell_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        dev.stop_persistent_shell();
+        assert!(!dev.shell_enabled.load(Ordering::Acquire));
+        let mut guard = dev.shell.lock().unwrap();
+        assert!(!dev.ensure_persistent_shell_locked(&mut guard, g1));
+        assert!(guard.is_none());
     }
 }

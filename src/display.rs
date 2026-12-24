@@ -346,20 +346,11 @@ fn classify_tv_targets(raw: &[RawTarget], tv_hint: &str) -> Vec<bool> {
             matched_brand = true;
         }
     }
-    if matched_brand {
-        return flags;
-    }
-
-    // Pass 3: if there is exactly one external monitor, treat it as the target display.
-    let ext_indices: Vec<usize> = raw
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| !t.is_internal)
-        .map(|(i, _)| i)
-        .collect();
-    if ext_indices.len() == 1 {
-        flags[ext_indices[0]] = true;
-    }
+    // Do NOT guess an unmatched sole external display as the TV: on a laptop + ordinary
+    // non-Xiaomi external monitor using MiKVM over Wi-Fi ADB with a separate TV, guessing would
+    // classify the real PC monitor as an invisible ghost TV screen and cover it with a topmost
+    // edge-trigger window. Non-Xiaomi wired smart monitors remain supported via explicit `TvMonitorHint`.
+    let _ = matched_brand;
     flags
 }
 
@@ -554,8 +545,27 @@ fn build_display_topology(
                 EdgeSide::Bottom => adj_pc.rect.bottom - 1,
             };
         } else {
-            // PC screen only / Duplicate mode: no ghost screen exists, place a 2px strip on the outer border
-            let pc = &visible_pc_monitors[0];
+            // PC screen only / Duplicate / wireless TV with no active video path: no ghost screen
+            // exists, so place a 2px strip on the OUTERMOST visible PC monitor in `fallback_side`
+            // (never on an interior seam between two real PC monitors).
+            let pc = match fallback_side {
+                EdgeSide::Left => visible_pc_monitors
+                    .iter()
+                    .min_by_key(|m| m.rect.left)
+                    .unwrap_or(&visible_pc_monitors[0]),
+                EdgeSide::Right => visible_pc_monitors
+                    .iter()
+                    .max_by_key(|m| m.rect.right)
+                    .unwrap_or(&visible_pc_monitors[0]),
+                EdgeSide::Top => visible_pc_monitors
+                    .iter()
+                    .min_by_key(|m| m.rect.top)
+                    .unwrap_or(&visible_pc_monitors[0]),
+                EdgeSide::Bottom => visible_pc_monitors
+                    .iter()
+                    .max_by_key(|m| m.rect.bottom)
+                    .unwrap_or(&visible_pc_monitors[0]),
+            };
             edge_side = Some(fallback_side);
             edge_trigger_is_ghost = false;
             pc_fence_rect = None; // No ghost monitor to fall into!
@@ -1240,8 +1250,9 @@ mod tests {
         assert!(topo_clone.tv_ghost_monitor.is_none());
         assert!(!topo_clone.edge_trigger_is_ghost);
 
-        // Xiaomi/Redmi laptop built-in panel must never be misclassified as external TV
-        let raw_xiaomi_laptop = vec![
+        // Xiaomi/Redmi laptop built-in panel + generic non-Xiaomi external monitor must NOT be
+        // misclassified as a ghost TV screen without positive hint/EDID/brand evidence.
+        let raw_xiaomi_laptop_generic_ext = vec![
             RawTarget {
                 source_key: (1, 0, 0),
                 friendly_name: "RedmiBook Pro".to_string(),
@@ -1257,8 +1268,47 @@ mod tests {
                 rect: RECT { left: 2560, top: 0, right: 6400, bottom: 2160 },
             },
         ];
-        let flags_laptop = classify_tv_targets(&raw_xiaomi_laptop, "Mi Monitor");
-        assert_eq!(flags_laptop, vec![false, true]);
+        let flags_generic = classify_tv_targets(&raw_xiaomi_laptop_generic_ext, "Mi Monitor");
+        assert_eq!(flags_generic, vec![false, false]);
+        let topo_generic = resolve_topology_from_targets(
+            &raw_xiaomi_laptop_generic_ext,
+            "Mi Monitor",
+            true,
+            EdgeSide::Right,
+            |r| (r, 1.0),
+        );
+        assert_eq!(topo_generic.visible_pc_monitors.len(), 2);
+        assert!(topo_generic.tv_ghost_monitor.is_none());
+        assert!(!topo_generic.edge_trigger_is_ghost);
+        // Outermost Right edge sits on the second PC monitor (x = 6398..6400), NOT the interior seam!
+        assert_eq!(
+            topo_generic.edge_trigger_rect.map(|r| (r.left, r.right)),
+            Some((6398, 6400))
+        );
+
+        // Explicit TvMonitorHint still allows matching a non-Xiaomi wired smart monitor
+        let flags_explicit = classify_tv_targets(&raw_xiaomi_laptop_generic_ext, "Generic Monitor");
+        assert_eq!(flags_explicit, vec![false, true]);
+
+        // Xiaomi/Redmi laptop built-in panel + external Xiaomi display selects ONLY the external TV
+        let raw_xiaomi_laptop_ext_tv = vec![
+            RawTarget {
+                source_key: (1, 0, 0),
+                friendly_name: "RedmiBook Pro".to_string(),
+                edid_mfg: EDID_MFG_XIAOMI,
+                is_internal: true,
+                rect: RECT { left: 0, top: 0, right: 2560, bottom: 1600 },
+            },
+            RawTarget {
+                source_key: (1, 0, 1),
+                friendly_name: "Redmi G Pro 27U".to_string(),
+                edid_mfg: EDID_MFG_XIAOMI,
+                is_internal: false,
+                rect: RECT { left: 2560, top: 0, right: 6400, bottom: 2160 },
+            },
+        ];
+        let flags_laptop_tv = classify_tv_targets(&raw_xiaomi_laptop_ext_tv, "Mi Monitor");
+        assert_eq!(flags_laptop_tv, vec![false, true]);
 
         // Two Xiaomi external monitors with an explicit TvMonitorHint select ONLY the hinted monitor
         let raw_dual_xiaomi = vec![

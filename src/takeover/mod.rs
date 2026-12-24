@@ -7,8 +7,8 @@ pub use hooks::handle_raw_input;
 pub use state::{
     current_mode, is_channel_running, is_lid_open, is_recovering, set_block_edge_on_fullscreen,
     TakeoverMode, WM_CONTROL_EXITED, WM_CONTROL_READY, WM_DIAG_SNAPSHOT, WM_DP_RETURNED,
-    WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED, WM_TRIGGER_RETURN_DP, WM_TRIGGER_TOGGLE_FOCUS,
-    WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
+    WM_EDGE_ENTER_TV, WM_EDGE_SENSOR_EXITED, WM_RECOVERY_FAILED, WM_TRIGGER_RETURN_DP,
+    WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
 };
 
 use crate::adb::{DeviceController, Focus};
@@ -44,6 +44,7 @@ pub const TIMER_DEFERRED_DISPLAY_RESTORE: usize = 1;
 const LID_OPEN_RESTORE_INITIAL_MS: u32 = 650;
 const LID_OPEN_RESTORE_DEBOUNCE_MS: u32 = 250;
 const LID_OPEN_RESTORE_RETRY_MS: u32 = 1000;
+const MAX_EDGE_SENSOR_RESTARTS: u8 = 3;
 
 pub struct TakeoverSession {
     scrcpy_dir: PathBuf,
@@ -55,6 +56,7 @@ pub struct TakeoverSession {
     client: Arc<Mutex<Option<Arc<ScrcpyControlClient>>>>,
     edge_sensor: Arc<Mutex<Option<TvEdgeSensor>>>,
     edge_sensor_gen: Arc<AtomicU32>,
+    edge_sensor_restarts: u8,
     watch_handle: Mutex<Option<DpWatchHandle>>,
     watch_gen: Arc<AtomicU32>,
     recovery_gen: Arc<AtomicU32>,
@@ -85,10 +87,19 @@ pub struct ControlStarter {
     recovery_gen: Arc<AtomicU32>,
 }
 
+fn next_nonzero_gen(counter: &AtomicU32) -> u32 {
+    loop {
+        let next = counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if next != 0 {
+            return next;
+        }
+    }
+}
+
 impl ControlStarter {
     pub fn start_control_params(&self) -> StartControlParams {
-        let generation = self.recovery_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        RECOVERING_ATOMIC.store(false, Ordering::Release);
+        let generation = next_nonzero_gen(&self.recovery_gen);
+        clear_recovering_all();
         StartControlParams {
             scrcpy_dir: self.scrcpy_dir.clone(),
             adb_path: self.adb_path.clone(),
@@ -155,7 +166,7 @@ impl TakeoverSession {
 
         let edge_hwnd = create_edge_trigger_window();
         LID_OPEN_ATOMIC.store(true, Ordering::Release);
-        RECOVERING_ATOMIC.store(false, Ordering::Release);
+        clear_recovering_all();
         let topo = query_display_topology(&tv_hint, true, fallback_side);
         persist_detected_edge_side(&cfg, &topo);
 
@@ -169,6 +180,7 @@ impl TakeoverSession {
             client: Arc::new(Mutex::new(None)),
             edge_sensor: Arc::new(Mutex::new(None)),
             edge_sensor_gen: Arc::new(AtomicU32::new(0)),
+            edge_sensor_restarts: 0,
             watch_handle: Mutex::new(None),
             watch_gen: Arc::new(AtomicU32::new(0)),
             recovery_gen: Arc::new(AtomicU32::new(0)),
@@ -308,10 +320,10 @@ impl TakeoverSession {
         if self.recovery_gen.load(Ordering::Acquire) != generation {
             return;
         }
-        let was_recovering = RECOVERING_ATOMIC.load(Ordering::Acquire);
+        let was_recovering = is_recovering();
         if !self.is_running() {
             if was_recovering {
-                let next_gen = self.recovery_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                let next_gen = next_nonzero_gen(&self.recovery_gen);
                 diag_log!("RESIL", "recovered channel dropped before ready; restarting recovery");
                 self.teardown_transport_keep_display(false);
                 self.spawn_recovery_worker(next_gen, &[1000, 2000, 4000], true);
@@ -320,7 +332,7 @@ impl TakeoverSession {
             }
             return;
         }
-        RECOVERING_ATOMIC.store(false, Ordering::Release);
+        clear_recovering_all();
         self.suspended_was_active = false;
         self.cancel_deferred_display_restore_timer();
         self.saved_display.cancel_pending_restore();
@@ -355,10 +367,36 @@ impl TakeoverSession {
         } else {
             self.enter_mode(TakeoverMode::TvLocked);
         }
-        self.start_edge_sensor_async();
+        self.edge_sensor_restarts = 0;
+        self.start_edge_sensor_async(0);
         if prefer_standby {
             self.start_dp_return_watcher();
         }
+    }
+
+    pub fn on_edge_sensor_exited_ui(&mut self, generation: u32) {
+        if self.edge_sensor_gen.load(Ordering::Acquire) != generation
+            || !self.mode().is_session_active()
+            || !self.is_running()
+        {
+            return;
+        }
+        if self.edge_sensor_restarts >= MAX_EDGE_SENSOR_RESTARTS {
+            diag_log!(
+                "EDGE",
+                "MiTVEdge exited unexpectedly; restart cap ({}) reached for this session",
+                MAX_EDGE_SENSOR_RESTARTS
+            );
+            return;
+        }
+        self.edge_sensor_restarts += 1;
+        diag_log!(
+            "EDGE",
+            "MiTVEdge exited unexpectedly; scheduling auto-restart {}/{}",
+            self.edge_sensor_restarts,
+            MAX_EDGE_SENSOR_RESTARTS
+        );
+        self.start_edge_sensor_async(1500);
     }
 
     /// Unexpected control channel disconnect (e.g. Wi-Fi drop):
@@ -367,7 +405,7 @@ impl TakeoverSession {
         if from_hook {
             diag_log!("HOOK", "dead TV channel detected in hook; passing input to PC & triggering exit");
         }
-        if !self.mode().is_session_active() || RECOVERING_ATOMIC.load(Ordering::Acquire) {
+        if !self.mode().is_session_active() || is_recovering() {
             return;
         }
         let Some(gen) = claim_disconnect(&self.client, &self.recovery_gen, |c| c.is_alive()) else {
@@ -380,12 +418,12 @@ impl TakeoverSession {
 
     /// PC entering sleep/hibernation: cleanly release hooks and close live sockets so wake never hangs.
     pub fn on_power_suspend_ui(&mut self) {
-        let was_active = self.mode().is_session_active() || RECOVERING_ATOMIC.load(Ordering::Acquire);
+        let was_active = self.mode().is_session_active() || is_recovering();
         diag_log!("POWER", "suspend was_active={}", was_active);
         self.suspended_was_active |= was_active;
         self.last_resume_tick = 0;
-        self.recovery_gen.fetch_add(1, Ordering::AcqRel);
-        RECOVERING_ATOMIC.store(false, Ordering::Release);
+        let _ = next_nonzero_gen(&self.recovery_gen);
+        clear_recovering_all();
         if was_active {
             self.teardown_transport_keep_display(false);
         }
@@ -417,7 +455,7 @@ impl TakeoverSession {
     /// Restores any saved Extend display layout if the session is currently `Idle` and not
     /// recovering (prevents stranding `AutoInternalOnTv` if a manual switch preempted recovery and failed).
     pub fn restore_display_if_idle(&mut self) {
-        if !self.mode().is_session_active() && !RECOVERING_ATOMIC.load(Ordering::Acquire) {
+        if !self.mode().is_session_active() && !is_recovering() {
             self.saved_display.restore_or_defer(self.is_lid_open());
         }
     }
@@ -436,7 +474,7 @@ impl TakeoverSession {
 
         if self.suspended_was_active {
             self.suspended_was_active = false;
-            let gen = self.recovery_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let gen = next_nonzero_gen(&self.recovery_gen);
             self.spawn_recovery_worker(gen, &[2000, 3000, 4000], false);
             return false;
         }
@@ -467,7 +505,7 @@ impl TakeoverSession {
     }
 
     fn spawn_recovery_worker(&self, gen: u32, backoffs_ms: &[u64], notify_on_fail: bool) {
-        RECOVERING_ATOMIC.store(true, Ordering::Release);
+        set_recovering_gen(gen);
 
         let gen_ref = Arc::clone(&self.recovery_gen);
         let cfg_ref = Arc::clone(&self.cfg);
@@ -508,9 +546,9 @@ impl TakeoverSession {
                 }
                 match dev.query_focus() {
                     Some(Focus::External) => {
-                        // Display already switched back to DP/HDMI while offline
-                        RECOVERING_ATOMIC.store(false, Ordering::Release);
-                        if !cancelled() {
+                        // Display already switched back to DP/HDMI while offline.
+                        // Guard with cancelled() + CAS on generation so a stale worker never clears a newer recovery!
+                        if !cancelled() && clear_recovering_if_gen(gen) {
                             unsafe {
                                 // lParam = 1 marks recovery-originated return (validated against recovery_gen)
                                 PostMessageW(host as HWND, WM_DP_RETURNED, gen as WPARAM, 1);
@@ -570,9 +608,8 @@ impl TakeoverSession {
                         };
                         match dev.query_focus() {
                             Some(Focus::External) => {
-                                notify_ip_updated("已自动更新地址");
-                                RECOVERING_ATOMIC.store(false, Ordering::Release);
-                                if !cancelled() {
+                                if !cancelled() && clear_recovering_if_gen(gen) {
+                                    notify_ip_updated("已自动更新地址");
                                     unsafe {
                                         PostMessageW(host as HWND, WM_DP_RETURNED, gen as WPARAM, 1);
                                     }
@@ -602,8 +639,7 @@ impl TakeoverSession {
                 }
             }
 
-            if !cancelled() {
-                RECOVERING_ATOMIC.store(false, Ordering::Release);
+            if !cancelled() && clear_recovering_if_gen(gen) {
                 unsafe {
                     PostMessageW(
                         host as HWND,
@@ -668,12 +704,13 @@ impl TakeoverSession {
         }
     }
 
-    fn start_edge_sensor_async(&self) {
+    fn start_edge_sensor_async(&self, delay_ms: u64) {
         let gen = self.edge_sensor_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let gen_ref = Arc::clone(&self.edge_sensor_gen);
         let slot = Arc::clone(&self.edge_sensor);
         let dev = Arc::clone(&self.dev);
         let adb_path = self.adb_path.clone();
+        let host = self.host_hwnd;
         let addr = self
             .cfg
             .lock()
@@ -687,10 +724,28 @@ impl TakeoverSession {
             if let Some(old) = prev {
                 old.shutdown();
             }
+            if delay_ms > 0 {
+                let mut slept = 0u64;
+                while slept < delay_ms {
+                    if gen_ref.load(Ordering::Acquire) != gen || !current_mode().is_session_active() {
+                        return;
+                    }
+                    let step = (delay_ms - slept).min(150);
+                    std::thread::sleep(Duration::from_millis(step));
+                    slept += step;
+                }
+            }
             if gen_ref.load(Ordering::Acquire) != gen || !current_mode().is_session_active() {
                 return;
             }
-            if let Some(sensor) = TvEdgeSensor::start(&dev, &adb_path, &addr, init_side) {
+            let gen_for_exit = gen;
+            if let Some(sensor) = TvEdgeSensor::start(&dev, &adb_path, &addr, init_side, move || {
+                if host != 0 {
+                    unsafe {
+                        PostMessageW(host as HWND, WM_EDGE_SENSOR_EXITED, gen_for_exit as WPARAM, 0);
+                    }
+                }
+            }) {
                 // Re-validate generation & active mode INSIDE `slot.lock()` to close the TOCTOU window
                 // against concurrent `stop_edge_sensor()` or mode/lid changes.
                 let displaced_or_cancelled = if let Ok(mut g) = slot.lock() {
@@ -976,10 +1031,15 @@ impl TakeoverSession {
                 if next == TakeoverMode::TvLocked {
                     TV_LAST_EXITED_BY_EDGE.store(false, Ordering::Release);
                 }
-                HELD_MODS.store(0, Ordering::Release);
-                TV_LBUTTON_DOWN.store(false, Ordering::Release);
-                let now = get_tick_count();
-                TV_ENTER_GRACE_UNTIL.store(now.wrapping_add(TV_ENTER_GRACE_MS), Ordering::Release);
+                // Preserve physically held modifiers & mouse button when switching between
+                // TvFocused <-> TvLocked (both actively capture input) so lid/hotplug events
+                // never drop held modifier metastates or orphan Android key-up events.
+                if !prev.is_tv_capturing() {
+                    HELD_MODS.store(0, Ordering::Release);
+                    TV_LBUTTON_DOWN.store(false, Ordering::Release);
+                    let now = get_tick_count();
+                    TV_ENTER_GRACE_UNTIL.store(now.wrapping_add(TV_ENTER_GRACE_MS), Ordering::Release);
+                }
                 self.sticky_keys.suppress();
                 self.release_fence();
                 self.hide_edge_trigger();
@@ -1193,8 +1253,8 @@ impl TakeoverSession {
     }
 
     pub fn stop(&mut self) {
-        self.recovery_gen.fetch_add(1, Ordering::AcqRel);
-        RECOVERING_ATOMIC.store(false, Ordering::Release);
+        let _ = next_nonzero_gen(&self.recovery_gen);
+        clear_recovering_all();
         self.suspended_was_active = false;
         self.cancel_deferred_display_restore_timer();
         self.teardown_transport_keep_display(false);
@@ -1202,8 +1262,8 @@ impl TakeoverSession {
     }
 
     pub fn stop_for_exit(&mut self) {
-        self.recovery_gen.fetch_add(1, Ordering::AcqRel);
-        RECOVERING_ATOMIC.store(false, Ordering::Release);
+        let _ = next_nonzero_gen(&self.recovery_gen);
+        clear_recovering_all();
         self.suspended_was_active = false;
         self.cancel_deferred_display_restore_timer();
         self.teardown_transport_keep_display(true);
@@ -1349,7 +1409,7 @@ fn claim_disconnect<T>(
     if slot.as_ref().is_some_and(is_alive) {
         return None;
     }
-    Some(generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1))
+    Some(next_nonzero_gen(generation))
 }
 
 fn publish_client(
@@ -1410,7 +1470,10 @@ fn persist_detected_edge_side(cfg: &Arc<Mutex<AppConfig>>, topo: &DisplayTopolog
     if let Ok(mut c) = cfg.lock() {
         if c.tv_edge_side != side {
             c.tv_edge_side = side;
-            c.save();
+            if let Err(e) = c.save() {
+                diag_log!("CFG", "auto-save TvEdgeSide skipped/failed: {}", e);
+                return false;
+            }
             diag_log!("TOPO", "auto-saved TvEdgeSide={}", side.as_str());
             return true;
         }
@@ -1423,6 +1486,31 @@ mod tests {
     use super::*;
     use crate::display::MonitorDesc;
     use windows_sys::Win32::Foundation::RECT;
+
+    #[test]
+    fn cancelled_recovery_generation_cannot_clear_newer_recovery_state() {
+        let gen_counter = AtomicU32::new(u32::MAX - 1);
+        let gen1 = next_nonzero_gen(&gen_counter);
+        let gen2 = next_nonzero_gen(&gen_counter);
+        assert_eq!(gen1, u32::MAX);
+        assert_eq!(gen2, 1); // skips 0 sentinel on wraparound
+
+        set_recovering_gen(gen1);
+        assert!(is_recovering());
+
+        // Newer recovery starts while gen1 is still blocked in query_focus()
+        set_recovering_gen(gen2);
+        assert!(is_recovering());
+
+        // Stale gen1 returns and tries to clear its own recovery flag -> MUST NOT clear gen2!
+        assert!(!clear_recovering_if_gen(gen1));
+        assert!(is_recovering());
+
+        // Active gen2 finishes -> clears cleanly
+        assert!(clear_recovering_if_gen(gen2));
+        assert!(!is_recovering());
+        clear_recovering_all();
+    }
 
     #[test]
     fn delayed_exit_leaves_a_live_replacement_and_its_ready_message_intact() {

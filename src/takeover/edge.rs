@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,14 +24,14 @@ const TIMER_EDGE_DWELL: usize = 601;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const EDGE_READY_TIMEOUT_MS: u64 = 3500;
 
-enum EdgeSensorCmd {
-    SetSide(&'static str),
-    Quit,
+struct EdgeMailbox {
+    desired_side: Option<&'static str>,
+    quit: bool,
 }
 
 pub(super) struct TvEdgeSensor {
     child: Arc<Mutex<Option<Child>>>,
-    cmd_tx: mpsc::SyncSender<EdgeSensorCmd>,
+    mailbox: Arc<(Mutex<EdgeMailbox>, Condvar)>,
     stop: Arc<AtomicBool>,
 }
 
@@ -92,12 +92,16 @@ impl TvEdgeSensor {
         None
     }
 
-    pub(super) fn start(
+    pub(super) fn start<FExit>(
         dev: &Arc<DeviceController>,
         adb_path: &PathBuf,
         addr: &str,
         initial_side: &'static str,
-    ) -> Option<Self> {
+        on_unexpected_exit: FExit,
+    ) -> Option<Self>
+    where
+        FExit: FnOnce() + Send + 'static,
+    {
         dev.ensure_jars_deployed();
         // 1. Try rootless com.android.shell overlay first (100% self-contained MiTVEdge.jar,
         //    zero dependency on scrcpy-server.jar internal classes)
@@ -147,28 +151,47 @@ impl TvEdgeSensor {
         let stop_r = Arc::clone(&stop);
         let child_arc = Arc::new(Mutex::new(Some(child)));
 
-        // Dedicated async command writer so UI-thread `set_side()` NEVER blocks on a stalled ADB pipe.
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EdgeSensorCmd>(16);
+        // Dedicated async command writer backed by a lossless coalescing mailbox so UI-thread
+        // `set_side()` NEVER blocks on a stalled ADB pipe and NEVER drops the latest side update.
+        let mailbox = Arc::new((
+            Mutex::new(EdgeMailbox {
+                desired_side: None,
+                quit: false,
+            }),
+            Condvar::new(),
+        ));
+        let mb_w = Arc::clone(&mailbox);
         std::thread::spawn(move || {
             let mut last_side: &'static str = initial_side;
-            while let Ok(cmd) = cmd_rx.recv() {
-                match cmd {
-                    EdgeSensorCmd::SetSide(side_cmd) => {
-                        if last_side == side_cmd {
-                            continue;
-                        }
-                        last_side = side_cmd;
-                        if stdin
-                            .write_all(format!("S {}\n", side_cmd).as_bytes())
-                            .is_err()
-                            || stdin.flush().is_err()
-                        {
-                            break;
-                        }
+            let (lock, cv) = &*mb_w;
+            loop {
+                let (next_side, quit) = {
+                    let Ok(mut g) = lock.lock() else {
+                        break;
+                    };
+                    while g.desired_side.is_none() && !g.quit {
+                        g = match cv.wait(g) {
+                            Ok(guard) => guard,
+                            Err(_) => return,
+                        };
                     }
-                    EdgeSensorCmd::Quit => {
-                        let _ = stdin.write_all(b"Q\n");
-                        let _ = stdin.flush();
+                    (g.desired_side.take(), g.quit)
+                };
+                if quit {
+                    let _ = stdin.write_all(b"Q\n");
+                    let _ = stdin.flush();
+                    break;
+                }
+                if let Some(side_cmd) = next_side {
+                    if last_side == side_cmd {
+                        continue;
+                    }
+                    last_side = side_cmd;
+                    if stdin
+                        .write_all(format!("S {}\n", side_cmd).as_bytes())
+                        .is_err()
+                        || stdin.flush().is_err()
+                    {
                         break;
                     }
                 }
@@ -176,11 +199,13 @@ impl TvEdgeSensor {
         });
 
         std::thread::spawn(move || {
+            let mut unexpected = false;
             while !stop_r.load(Ordering::Acquire) {
                 match lines_rx.recv() {
                     Err(_) => {
                         if !stop_r.load(Ordering::Acquire) {
                             diag_log!("EDGE", "MiTVEdge sensor stream ended unexpectedly");
+                            unexpected = true;
                         }
                         break;
                     }
@@ -201,26 +226,35 @@ impl TvEdgeSensor {
             }
             TV_EDGE_ACTIVE.store(false, Ordering::Release);
             TV_EDGE_PUSH_ACCUM.store(0, Ordering::Relaxed);
+            if unexpected && !stop_r.load(Ordering::Acquire) {
+                on_unexpected_exit();
+            }
         });
 
         Some(Self {
             child: child_arc,
-            cmd_tx,
+            mailbox,
             stop,
         })
     }
 
-    /// 100% non-blocking side sync safe to call directly on the UI thread.
+    /// Non-blocking lossless side sync safe to call directly on the UI thread.
     pub(super) fn set_side(&self, side_cmd: &'static str) {
-        let _ = self.cmd_tx.try_send(EdgeSensorCmd::SetSide(side_cmd));
+        let (lock, cv) = &*self.mailbox;
+        if let Ok(mut g) = lock.lock() {
+            g.desired_side = Some(side_cmd);
+            cv.notify_one();
+        }
     }
 
     pub(super) fn shutdown(self) {
-        let Self { child, cmd_tx, stop } = self;
+        let Self { child, mailbox, stop } = self;
         stop.store(true, Ordering::Release);
-        let _ = cmd_tx.try_send(EdgeSensorCmd::Quit);
-        // Drop sender before waiting so even a full channel immediately signals disconnect to the writer thread.
-        drop(cmd_tx);
+        let (lock, cv) = &*mailbox;
+        if let Ok(mut g) = lock.lock() {
+            g.quit = true;
+            cv.notify_one();
+        }
         let child_opt = child.lock().ok().and_then(|mut g| g.take());
         if let Some(mut child) = child_opt {
             let deadline = Instant::now() + Duration::from_millis(300);

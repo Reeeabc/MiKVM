@@ -469,6 +469,7 @@ fn vk_to_android_keycode(vk: u16, extended: bool) -> Option<i32> {
         VK_OEM_PERIOD => 56,// .
         VK_OEM_2 => 76,     // /
         VK_OEM_3 => 68,     // `
+        VK_OEM_102 => 73,   // ISO keyboard backslash / angle-bracket key
         VK_MULTIPLY => 155,
         VK_ADD => 157,
         VK_SUBTRACT => 156,
@@ -481,6 +482,14 @@ fn vk_to_android_keycode(vk: u16, extended: bool) -> Option<i32> {
         VK_MEDIA_STOP => 86,
         VK_MEDIA_NEXT_TRACK => 87,
         VK_MEDIA_PREV_TRACK => 88,
+        VK_BROWSER_BACK => 4,       // KEYCODE_BACK
+        VK_BROWSER_FORWARD => 125,  // KEYCODE_FORWARD
+        VK_BROWSER_HOME => 3,       // KEYCODE_HOME
+        VK_BROWSER_REFRESH => 285,  // KEYCODE_REFRESH
+        VK_BROWSER_SEARCH => 84,    // KEYCODE_SEARCH
+        VK_LAUNCH_MAIL => 65,       // KEYCODE_ENVELOPE
+        VK_SLEEP => 223,            // KEYCODE_SLEEP
+        VK_HELP => 259,             // KEYCODE_HELP
         _ => return None,
     };
     Some(kc)
@@ -894,6 +903,10 @@ mod tests {
         assert_eq!(vk_to_android_keycode(VK_RETURN, true), Some(160));
         assert_eq!(vk_to_android_keycode(VK_ESCAPE, false), Some(111));
         assert_eq!(vk_to_android_keycode(VK_BACK, false), Some(67));
+        assert_eq!(vk_to_android_keycode(VK_OEM_102, false), Some(73));
+        assert_eq!(vk_to_android_keycode(VK_BROWSER_BACK, false), Some(4));
+        assert_eq!(vk_to_android_keycode(VK_BROWSER_HOME, false), Some(3));
+        assert_eq!(vk_to_android_keycode(VK_BROWSER_SEARCH, false), Some(84));
         assert_eq!(vk_to_android_keycode(0xFFFF, false), None);
     }
 }

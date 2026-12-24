@@ -33,14 +33,16 @@ use crate::flyout::{
     update_flyout_status, was_just_hidden, FlyoutAction,
 };
 use crate::gdi::{create_tray_icon, GdipGuard};
+use crate::keymap_ui::refresh_keymap_theme;
 use crate::lan_scan::{apply_rediscovered_address, rediscover_xiaomi_tv};
-use crate::settings_ui::show_settings_window;
+use crate::settings_ui::{refresh_settings_theme, show_settings_window};
 use crate::takeover::{
     current_mode, handle_raw_input, is_channel_running, is_lid_open, is_recovering,
     log_diag_snapshot_ui, ControlStarter, TakeoverMode, TakeoverSession,
     TIMER_DEFERRED_DISPLAY_RESTORE, WM_CONTROL_EXITED, WM_CONTROL_READY, WM_DIAG_SNAPSHOT,
-    WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED, WM_TRIGGER_RETURN_DP,
-    WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
+    WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_EDGE_SENSOR_EXITED, WM_RECOVERY_FAILED,
+    WM_TRIGGER_RETURN_DP, WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT,
+    WM_TV_IP_UPDATED,
 };
 use std::cell::RefCell;
 use std::ptr;
@@ -136,6 +138,7 @@ enum DeferredTakeoverEvent {
     ToggleFocus,
     EdgeEnterTv(usize),
     TvEdgeExit(usize),
+    EdgeSensorExited { generation: u32 },
     TvClipboard(String),
     SyncConfig,
     Stop,
@@ -152,9 +155,13 @@ thread_local! {
     static DEFERRED_TAKEOVER_EVENTS: RefCell<std::collections::VecDeque<DeferredTakeoverEvent>> =
         const { RefCell::new(std::collections::VecDeque::new()) };
     static DISPATCHING_TAKEOVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_EXIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
+    if EXITING.load(Ordering::Acquire) {
+        return;
+    }
     let reentrant = DISPATCHING_TAKEOVER.with(|flag| {
         if flag.get() {
             true
@@ -250,6 +257,9 @@ fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
                         to.on_tv_edge_exit_ui(ratio);
                         post_update_tray = true;
                     }
+                    DeferredTakeoverEvent::EdgeSensorExited { generation } => {
+                        to.on_edge_sensor_exited_ui(generation);
+                    }
                     DeferredTakeoverEvent::TvClipboard(text) => {
                         to.on_tv_clipboard_ui(text);
                     }
@@ -274,6 +284,13 @@ fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
 
         if let Some(ev) = deferred {
             DEFERRED_TAKEOVER_EVENTS.with(|q| q.borrow_mut().push_back(ev));
+            return;
+        }
+
+        if PENDING_EXIT.with(|f| f.replace(false)) {
+            DEFERRED_TAKEOVER_EVENTS.with(|q| q.borrow_mut().clear());
+            drop(_guard);
+            exit_app();
             return;
         }
 
@@ -630,9 +647,16 @@ fn open_settings() {
 }
 
 fn exit_app() {
+    if DISPATCHING_TAKEOVER.with(|f| f.get()) {
+        // Re-entered synchronously while `TAKEOVER_UI` is borrowed (e.g. external WM_CLOSE or
+        // WM_ENDSESSION during SetDisplayConfig/SetForegroundWindow): defer until borrow ends.
+        PENDING_EXIT.with(|f| f.set(true));
+        return;
+    }
     if EXITING.swap(true, Ordering::AcqRel) {
         return;
     }
+    DEFERRED_TAKEOVER_EVENTS.with(|q| q.borrow_mut().clear());
     if let Some(mut to) = TAKEOVER_UI.with(|cell| cell.borrow_mut().take()) {
         to.stop_for_exit();
     }
@@ -644,6 +668,13 @@ fn exit_app() {
             remove_tray_icon(h.hwnd);
             DestroyIcon(h.idle_icon);
             DestroyIcon(h.active_icon);
+            if !h.hwnd.is_null() && IsWindow(h.hwnd) != 0 {
+                DestroyWindow(h.hwnd);
+            }
+            PostQuitMessage(0);
+        }
+    } else {
+        unsafe {
             PostQuitMessage(0);
         }
     }
@@ -776,6 +807,8 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     DestroyIcon(new_active);
                 }
                 refresh_flyout_theme();
+                refresh_settings_theme();
+                refresh_keymap_theme();
             }
             0
         }
@@ -825,6 +858,12 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_TV_EDGE_EXIT => {
             dispatch_takeover_event(DeferredTakeoverEvent::TvEdgeExit(wp));
+            0
+        }
+        WM_EDGE_SENSOR_EXITED => {
+            dispatch_takeover_event(DeferredTakeoverEvent::EdgeSensorExited {
+                generation: wp as u32,
+            });
             0
         }
         WM_TV_CLIPBOARD => {
@@ -916,6 +955,24 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             0
         }
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if wp != 0 {
+                diag_log!("APP", "WM_ENDSESSION received; performing graceful cleanup");
+                exit_app();
+            }
+            0
+        }
+        WM_CLOSE => {
+            diag_log!("APP", "WM_CLOSE received; performing graceful shutdown");
+            exit_app();
+            0
+        }
+        WM_DESTROY => {
+            exit_app();
+            PostQuitMessage(0);
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -950,9 +1007,17 @@ fn main() {
     let data_dir = resolve_data_dir(&base);
     let cfg_path = data_dir.join("config.ini");
     let loaded_cfg = AppConfig::load(cfg_path);
+    let cfg_load_err = loaded_cfg.load_error.clone();
     let cli_debug = std::env::args().any(|a| a.eq_ignore_ascii_case("--debug-log"));
     diag::init(data_dir.join("mikvm.log"), loaded_cfg.debug_log || cli_debug);
     diag::install_panic_hook();
+    if let Some(ref err) = cfg_load_err {
+        diag_log!(
+            "CFG",
+            "failed to load existing config.ini ({}); using defaults in read-only mode to avoid clobbering",
+            err
+        );
+    }
     diag_log!(
         "APP",
         "start ver={} data_dir={} addr={} pc_src={} edge={} block_fs={} res_pc={} res_tv={} auto_int={} debug={}",
@@ -984,8 +1049,12 @@ fn main() {
             lpszClassName: cls_w.as_ptr(),
             ..std::mem::zeroed()
         };
-        RegisterClassW(&wc);
-        CreateWindowExW(
+        if RegisterClassW(&wc) == 0 && GetLastError() != 1410 {
+            diag_log!("ERR", "RegisterClassW(MiKVMTrayHost) failed err={}", GetLastError());
+            CoUninitialize();
+            return;
+        }
+        let hwnd = CreateWindowExW(
             0,
             cls_w.as_ptr(),
             to_wide("MiKVM Host").as_ptr(),
@@ -998,7 +1067,13 @@ fn main() {
             ptr::null_mut(),
             hinst,
             ptr::null(),
-        )
+        );
+        if hwnd.is_null() {
+            diag_log!("ERR", "CreateWindowExW(MiKVMTrayHost) failed err={}", GetLastError());
+            CoUninitialize();
+            return;
+        }
+        hwnd
     };
 
     let dark_tb = is_system_dark_mode();
@@ -1041,7 +1116,9 @@ fn main() {
         FlyoutAction::ToggleBlockEdgeFullscreen(enabled) => {
             if let Ok(mut c) = cfg_for_flyout.lock() {
                 c.block_edge_on_fullscreen = enabled;
-                c.save();
+                if let Err(e) = c.save() {
+                    diag_log!("CFG", "save block_edge_on_fullscreen skipped/failed: {}", e);
+                }
             }
             crate::takeover::set_block_edge_on_fullscreen(enabled);
             diag_log!("EDGE", "block_edge_on_fullscreen toggled -> {}", enabled);
@@ -1068,6 +1145,12 @@ fn main() {
             diag_log!("TRAY", "initial NIM_ADD failed; scheduling retry timer");
             TRAY_RETRY_COUNT.store(0, Ordering::Relaxed);
             SetTimer(host_hwnd, TIMER_TRAY_RETRY, 1500, None);
+        } else if cfg_load_err.is_some() {
+            show_tray_balloon(
+                host_hwnd,
+                "MiKVM 配置读取失败",
+                "无法读取现有 config.ini，已按默认配置运行并禁止自动覆写。请在设置页手动保存或检查文件编码。",
+            );
         }
 
         let mut msg: MSG = std::mem::zeroed();
@@ -1084,6 +1167,10 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
+        // Ensure hooks, display config, daemon, and tray icon are cleaned up even if GetMessageW fails (-1).
+        if !EXITING.load(Ordering::Acquire) {
+            exit_app();
+        }
         CoUninitialize();
     }
 }

@@ -87,7 +87,11 @@ fn rotate_if_oversized(path: &Path, max_bytes: u64) {
         old_name.push(".old");
         let old_path = PathBuf::from(old_name);
         let _ = fs::remove_file(&old_path);
-        let _ = fs::rename(path, &old_path);
+        if fs::rename(path, &old_path).is_err() && len >= max_bytes.saturating_mul(2) {
+            // If `.old` is locked by another viewer so rotation keeps failing, truncate in place
+            // at the 2x hard cap so `mikvm.log` never grows without bound.
+            let _ = OpenOptions::new().write(true).truncate(true).open(path);
+        }
     }
 }
 
@@ -221,6 +225,19 @@ mod tests {
         let text_new = fs::read_to_string(&path).expect("read rotated");
         assert!(text_new.contains("third line after rotate"));
         assert!(old_path.exists());
+
+        // Hard-cap fallback: if `.old` is blocked (e.g. directory or locked file) and log exceeds 2x cap,
+        // `rotate_if_oversized` truncates in place instead of growing unbounded.
+        let path_cap = temp_log("cap");
+        let blocked_old = PathBuf::from(format!("{}.old", path_cap.display()));
+        fs::create_dir_all(&blocked_old).unwrap();
+        fs::write(&path_cap, vec![b'x'; 140]).unwrap();
+        append_line_to(&path_cap, "TEST", "fresh after hard cap", 64);
+        let capped_text = fs::read_to_string(&path_cap).expect("read capped");
+        assert!(capped_text.contains("fresh after hard cap"));
+        assert!(capped_text.len() < 100);
+        let _ = fs::remove_file(&path_cap);
+        let _ = fs::remove_dir_all(&blocked_old);
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&old_path);

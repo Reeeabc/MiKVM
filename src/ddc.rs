@@ -1,8 +1,7 @@
 use crate::display::find_tv_monitor_rect;
 use crate::sys_dll::SystemDll;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{BOOL, HANDLE, POINT};
 use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTONULL};
 
@@ -29,9 +28,28 @@ struct Dxva2Api {
     set_vcp: FnSetVcp,
 }
 
+type MonitorCacheKey = (isize, i32, i32, i32, i32);
+
 static DXVA2: OnceLock<Option<Dxva2Api>> = OnceLock::new();
-// 0 = unknown sentinel; lazily queried once before first set_brightness on non-100-max monitors.
-static CACHED_MAX_VCP: AtomicU32 = AtomicU32::new(0);
+// Cache max VCP value keyed by (HMONITOR, RECT) so multi-monitor / hotplug changes never
+// reuse a stale maximum from a different physical display.
+static CACHED_MAX_VCP: Mutex<Option<(MonitorCacheKey, u32)>> = Mutex::new(None);
+
+fn cached_max_for(key: MonitorCacheKey) -> u32 {
+    CACHED_MAX_VCP
+        .lock()
+        .ok()
+        .and_then(|g| g.filter(|(k, _)| *k == key).map(|(_, v)| v))
+        .unwrap_or(0)
+}
+
+fn store_cached_max(key: MonitorCacheKey, max: u32) {
+    if max > 0 {
+        if let Ok(mut g) = CACHED_MAX_VCP.lock() {
+            *g = Some((key, max));
+        }
+    }
+}
 
 fn load_dxva2() -> Option<&'static Dxva2Api> {
     DXVA2
@@ -72,6 +90,7 @@ fn percent_to_vcp(pct: i32, max: u32) -> u32 {
 
 struct PhysGuard<'a> {
     api: &'a Dxva2Api,
+    key: MonitorCacheKey,
     mons: Vec<PhysicalMonitor>,
 }
 
@@ -107,7 +126,8 @@ fn open_tv_physical_monitors<'a>(api: &'a Dxva2Api, tv_hint: &str) -> Option<Phy
         if (api.get_phys)(hmon, count, mons.as_mut_ptr()) == 0 {
             return None;
         }
-        Some(PhysGuard { api, mons })
+        let key = (hmon as isize, rect.left, rect.top, rect.right, rect.bottom);
+        Some(PhysGuard { api, key, mons })
     }
 }
 
@@ -129,7 +149,7 @@ pub fn get_brightness(tv_hint: &str) -> Option<i32> {
             )
         };
         if ok != 0 && max > 0 {
-            CACHED_MAX_VCP.store(max, Ordering::Relaxed);
+            store_cached_max(guard.key, max);
             if let Some(pct) = vcp_to_percent(cur, max) {
                 diag_log!("DDC", "get_brightness cur={} max={} pct={}", cur, max, pct);
                 return Some(pct);
@@ -147,7 +167,7 @@ pub fn set_brightness(tv_hint: &str, percent: i32) -> bool {
     let Some(guard) = open_tv_physical_monitors(api, tv_hint) else {
         return false;
     };
-    let mut max = CACHED_MAX_VCP.load(Ordering::Relaxed);
+    let mut max = cached_max_for(guard.key);
     if max == 0 {
         for pm in &guard.mons {
             let mut vcp_type: u32 = 0;
@@ -164,7 +184,7 @@ pub fn set_brightness(tv_hint: &str, percent: i32) -> bool {
             };
             if ok != 0 && m > 0 {
                 max = m;
-                CACHED_MAX_VCP.store(m, Ordering::Relaxed);
+                store_cached_max(guard.key, m);
                 break;
             }
         }
@@ -202,5 +222,15 @@ mod tests {
         assert_eq!(percent_to_vcp(-10, 100), 0);
         assert_eq!(percent_to_vcp(150, 100), 100);
         assert_eq!(percent_to_vcp(42, 0), 42);
+
+        // Cache key isolates distinct monitors
+        let k1 = (101, 0, 0, 2560, 1440);
+        let k2 = (202, 2560, 0, 6400, 2160);
+        store_cached_max(k1, 255);
+        assert_eq!(cached_max_for(k1), 255);
+        assert_eq!(cached_max_for(k2), 0);
+        store_cached_max(k2, 100);
+        assert_eq!(cached_max_for(k2), 100);
+        assert_eq!(cached_max_for(k1), 0);
     }
 }

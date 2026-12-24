@@ -126,9 +126,13 @@ impl DeviceController {
             return;
         }
         let deadline = Instant::now() + Duration::from_secs(15);
+        let pid = std::process::id();
+        // Also sweep orphaned `.mikvm-*.tmp` staging files from previous crashed runs
+        // (preserving any staging files owned by our own PID) in the same single shell call.
         let probe = format!(
-            "cd /data/local/tmp && for f in {}; do \
-             if [ -r \"$f\" ]; then echo \"$f=$(wc -c < \"$f\")\"; fi; done",
+            "cd /data/local/tmp && \
+             for t in *.mikvm-*.tmp; do case \"$t\" in '*.mikvm-*.tmp'|*.mikvm-{pid}-*.tmp) ;; *) rm -f \"$t\" ;; esac; done; \
+             for f in {}; do if [ -r \"$f\" ]; then echo \"$f=$(wc -c < \"$f\")\"; fi; done",
             JARS.join(" ")
         );
         let (rc, out, _) = self.shell_at(&addr, &probe, 2500);

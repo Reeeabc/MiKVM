@@ -169,10 +169,42 @@ fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
-fn is_prerelease(tag: &str) -> bool {
+fn prerelease_part(tag: &str) -> Option<&str> {
     let clean = tag.trim().trim_start_matches(['v', 'V']);
     let without_build = clean.split('+').next().unwrap_or(clean);
-    without_build.contains('-')
+    let (_, pre) = without_build.split_once('-')?;
+    if pre.is_empty() { None } else { Some(pre) }
+}
+
+fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater, // stable > prerelease
+        (Some(_), None) => Ordering::Less,
+        (Some(pa), Some(pb)) => {
+            let mut ia = pa.split('.');
+            let mut ib = pb.split('.');
+            loop {
+                match (ia.next(), ib.next()) {
+                    (Some(sa), Some(sb)) => {
+                        let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => na.cmp(&nb),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => sa.cmp(sb),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                }
+            }
+        }
+    }
 }
 
 fn is_newer_version(current: &str, latest: &str) -> bool {
@@ -181,8 +213,8 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
             if l != c {
                 l > c
             } else {
-                // Stable release is newer than a prerelease of the same major.minor.patch
-                is_prerelease(current) && !is_prerelease(latest)
+                compare_prerelease(prerelease_part(latest), prerelease_part(current))
+                    == std::cmp::Ordering::Greater
             }
         }
         _ => false,
@@ -240,7 +272,33 @@ fn parse_json_quoted_string(s: &str, start_quote: usize) -> Option<(String, usiz
                             hex.push(chars.next()?.1);
                         }
                         if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                            if let Some(c) = char::from_u32(code) {
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // UTF-16 high surrogate: look ahead for `\uXXXX` low surrogate
+                                let mut peek = chars.clone();
+                                if matches!(peek.next(), Some((_, '\\')))
+                                    && matches!(peek.next(), Some((_, 'u')))
+                                {
+                                    let mut hex2 = String::with_capacity(4);
+                                    for _ in 0..4 {
+                                        if let Some((_, ch2)) = peek.next() {
+                                            hex2.push(ch2);
+                                        }
+                                    }
+                                    if hex2.len() == 4 {
+                                        if let Ok(low) = u32::from_str_radix(&hex2, 16) {
+                                            if (0xDC00..=0xDFFF).contains(&low) {
+                                                let scalar = 0x10000
+                                                    + ((code - 0xD800) << 10)
+                                                    + (low - 0xDC00);
+                                                if let Some(c) = char::from_u32(scalar) {
+                                                    out.push(c);
+                                                    chars = peek;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if let Some(c) = char::from_u32(code) {
                                 out.push(c);
                             }
                         }
@@ -272,7 +330,11 @@ fn is_trusted_github_host(host: &str) -> bool {
 
 fn parse_https_redirect(location: &str, current_host: &str) -> Option<(String, String)> {
     let trimmed = location.trim();
-    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
         let rest = &trimmed[8..];
         let (host_port, tail) = match rest.find(['/', '?', '#']) {
             Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -439,12 +501,15 @@ unsafe fn open_and_send_https<'a>(
 
     // Always disable automatic redirects so every hop is checked against HTTPS + trusted GitHub hosts.
     let disable = WINHTTP_DISABLE_REDIRECTS;
-    let _ = (api.set_option)(
+    if (api.set_option)(
         req.raw,
         WINHTTP_OPTION_DISABLE_FEATURE,
         &disable as *const u32 as *const c_void,
         std::mem::size_of::<u32>() as u32,
-    );
+    ) == 0
+    {
+        return Err("无法启用安全重定向校验".to_string());
+    }
 
     let hdrs_w = accept.map(|a| to_wide(&format!("Accept: {}\r\n", a)));
     let (hdr_ptr, hdr_len) = match hdrs_w.as_ref() {
@@ -1129,60 +1194,36 @@ $backedUpExe = $false\r\n\
 $swappedExe = $false\r\n\
 $copiedAll = $false\r\n\
 $auxBackups = @{}\r\n\
+$createdFiles = New-Object System.Collections.Generic.List[string]\r\n\
+$createdDirs = New-Object System.Collections.Generic.List[string]\r\n\
 $lastErr = ''\r\n\
-for ($i = 0; $i -lt $MaxRetries; $i++) {\r\n\
-    try {\r\n\
-        if (-not $backedUpExe) {\r\n\
-            if (Test-Path -LiteralPath $bakExe) {\r\n\
-                Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue\r\n\
-            }\r\n\
-            if (Test-Path -LiteralPath $TargetExe) {\r\n\
-                Move-Item -LiteralPath $TargetExe -Destination $bakExe -Force\r\n\
-                $backedUpExe = $true\r\n\
-            }\r\n\
-        }\r\n\
-        if (-not $swappedExe) {\r\n\
-            [System.IO.File]::Copy($stagedExe, $TargetExe, $true)\r\n\
-            $swappedExe = $true\r\n\
-        }\r\n\
-        $rootPrefix = (Get-Item -LiteralPath $StagingDir).FullName.TrimEnd('\\', '/')\r\n\
-        $prefixWithSep = \"$rootPrefix\\\"\r\n\
-        Get-ChildItem -LiteralPath $rootPrefix -Recurse -File -Force | ForEach-Object {\r\n\
-            if (-not $_.FullName.StartsWith($prefixWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {\r\n\
-                throw \"Unexpected staging file path outside root: $($_.FullName)\"\r\n\
-            }\r\n\
-            $rel = $_.FullName.Substring($prefixWithSep.Length)\r\n\
-            if ($rel -ieq 'MiKVM.exe') { return }\r\n\
-            $dest = Join-Path $InstallDir $rel\r\n\
-            $parent = Split-Path -Parent $dest\r\n\
-            if ($parent -and -not (Test-Path -LiteralPath $parent)) {\r\n\
-                New-Item -ItemType Directory -Path $parent -Force | Out-Null\r\n\
-            }\r\n\
-            if ((Test-Path -LiteralPath $dest -PathType Leaf) -and (-not $auxBackups.ContainsKey($dest))) {\r\n\
-                $auxBak = \"$dest.upd.bak\"\r\n\
-                [System.IO.File]::Copy($dest, $auxBak, $true)\r\n\
-                $auxBackups[$dest] = $auxBak\r\n\
-            }\r\n\
-            [System.IO.File]::Copy($_.FullName, $dest, $true)\r\n\
-        }\r\n\
-        $copiedAll = $true\r\n\
-        break\r\n\
-    } catch {\r\n\
-        $lastErr = $_.Exception.Message\r\n\
-        if ($RetryDelayMs -gt 0) { Start-Sleep -Milliseconds $RetryDelayMs }\r\n\
-    }\r\n\
+function Start-TargetApp([string]$exe, [string]$workDir) {\r\n\
+    $psi = New-Object System.Diagnostics.ProcessStartInfo\r\n\
+    $psi.FileName = $exe\r\n\
+    $psi.WorkingDirectory = $workDir\r\n\
+    $psi.UseShellExecute = $false\r\n\
+    return [System.Diagnostics.Process]::Start($psi)\r\n\
 }\r\n\
-if ($copiedAll) {\r\n\
-    if (Test-Path -LiteralPath $bakExe) {\r\n\
-        Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue\r\n\
-    }\r\n\
-    foreach ($auxBak in $auxBackups.Values) {\r\n\
-        if (Test-Path -LiteralPath $auxBak) {\r\n\
-            Remove-Item -LiteralPath $auxBak -Force -ErrorAction SilentlyContinue\r\n\
+function Invoke-UpdateRollback {\r\n\
+    foreach ($f in $createdFiles) {\r\n\
+        try {\r\n\
+            if (Test-Path -LiteralPath $f -PathType Leaf) {\r\n\
+                Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue\r\n\
+            }\r\n\
+        } catch {\r\n\
+            Write-UpdLog \"Rollback delete created file failed ($f): $($_.Exception.Message)\"\r\n\
         }\r\n\
     }\r\n\
-} else {\r\n\
-    Write-UpdLog \"Update failed after retries (backedUpExe=$backedUpExe swappedExe=$swappedExe): $lastErr\"\r\n\
+    for ($di = $createdDirs.Count - 1; $di -ge 0; $di--) {\r\n\
+        $d = $createdDirs[$di]\r\n\
+        try {\r\n\
+            if ((Test-Path -LiteralPath $d -PathType Container) -and ((Get-ChildItem -LiteralPath $d -Force | Measure-Object).Count -eq 0)) {\r\n\
+                Remove-Item -LiteralPath $d -Force -ErrorAction SilentlyContinue\r\n\
+            }\r\n\
+        } catch {\r\n\
+            Write-UpdLog \"Rollback delete created dir failed ($d): $($_.Exception.Message)\"\r\n\
+        }\r\n\
+    }\r\n\
     foreach ($kv in $auxBackups.GetEnumerator()) {\r\n\
         try {\r\n\
             if (Test-Path -LiteralPath $kv.Value) {\r\n\
@@ -1207,17 +1248,123 @@ if ($copiedAll) {\r\n\
         }\r\n\
     }\r\n\
 }\r\n\
-if (-not $NoLaunch) {\r\n\
-    if (Test-Path -LiteralPath $TargetExe) {\r\n\
-        try {\r\n\
-            Start-Process -FilePath $TargetExe -WorkingDirectory $InstallDir\r\n\
-        } catch {\r\n\
-            Write-UpdLog \"Relaunch failed: $($_.Exception.Message)\"\r\n\
-        }\r\n\
-    } else {\r\n\
-        Write-UpdLog \"TargetExe missing after update/rollback: $TargetExe\"\r\n\
+function Remove-UpdateBackups {\r\n\
+    if (Test-Path -LiteralPath $bakExe) {\r\n\
+        Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue\r\n\
     }\r\n\
-    Start-Sleep -Seconds 2\r\n\
+    foreach ($auxBak in $auxBackups.Values) {\r\n\
+        if (Test-Path -LiteralPath $auxBak) {\r\n\
+            Remove-Item -LiteralPath $auxBak -Force -ErrorAction SilentlyContinue\r\n\
+        }\r\n\
+    }\r\n\
+}\r\n\
+for ($i = 0; $i -lt $MaxRetries; $i++) {\r\n\
+    try {\r\n\
+        if (-not $backedUpExe) {\r\n\
+            if (Test-Path -LiteralPath $TargetExe) {\r\n\
+                if (Test-Path -LiteralPath $bakExe) {\r\n\
+                    Remove-Item -LiteralPath $bakExe -Force -ErrorAction SilentlyContinue\r\n\
+                }\r\n\
+                Move-Item -LiteralPath $TargetExe -Destination $bakExe -Force\r\n\
+                $backedUpExe = $true\r\n\
+            }\r\n\
+        }\r\n\
+        if (-not $swappedExe) {\r\n\
+            [System.IO.File]::Copy($stagedExe, $TargetExe, $true)\r\n\
+            $swappedExe = $true\r\n\
+        }\r\n\
+        $rootPrefix = (Get-Item -LiteralPath $StagingDir).FullName.TrimEnd('\\', '/')\r\n\
+        $prefixWithSep = \"$rootPrefix\\\"\r\n\
+        Get-ChildItem -LiteralPath $rootPrefix -Recurse -File -Force | ForEach-Object {\r\n\
+            if (-not $_.FullName.StartsWith($prefixWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {\r\n\
+                throw \"Unexpected staging file path outside root: $($_.FullName)\"\r\n\
+            }\r\n\
+            $rel = $_.FullName.Substring($prefixWithSep.Length)\r\n\
+            if ($rel -ieq 'MiKVM.exe') { return }\r\n\
+            $dest = Join-Path $InstallDir $rel\r\n\
+            $parent = Split-Path -Parent $dest\r\n\
+            if ($parent -and -not (Test-Path -LiteralPath $parent)) {\r\n\
+                $toCreate = New-Object System.Collections.Generic.List[string]\r\n\
+                $curDir = $parent\r\n\
+                while ($curDir -and -not (Test-Path -LiteralPath $curDir)) {\r\n\
+                    $toCreate.Add($curDir)\r\n\
+                    $nextDir = Split-Path -Parent $curDir\r\n\
+                    if (-not $nextDir -or $nextDir -eq $curDir) { break }\r\n\
+                    $curDir = $nextDir\r\n\
+                }\r\n\
+                New-Item -ItemType Directory -Path $parent -Force | Out-Null\r\n\
+                for ($ci = $toCreate.Count - 1; $ci -ge 0; $ci--) {\r\n\
+                    if (-not $createdDirs.Contains($toCreate[$ci])) {\r\n\
+                        $createdDirs.Add($toCreate[$ci])\r\n\
+                    }\r\n\
+                }\r\n\
+            }\r\n\
+            if ((Test-Path -LiteralPath $dest -PathType Leaf) -and (-not $auxBackups.ContainsKey($dest))) {\r\n\
+                $auxBak = \"$dest.upd.bak\"\r\n\
+                [System.IO.File]::Copy($dest, $auxBak, $true)\r\n\
+                $auxBackups[$dest] = $auxBak\r\n\
+            } elseif ((-not (Test-Path -LiteralPath $dest)) -and (-not $createdFiles.Contains($dest))) {\r\n\
+                $createdFiles.Add($dest)\r\n\
+            }\r\n\
+            [System.IO.File]::Copy($_.FullName, $dest, $true)\r\n\
+        }\r\n\
+        $copiedAll = $true\r\n\
+        break\r\n\
+    } catch {\r\n\
+        $lastErr = $_.Exception.Message\r\n\
+        if ($RetryDelayMs -gt 0) { Start-Sleep -Milliseconds $RetryDelayMs }\r\n\
+    }\r\n\
+}\r\n\
+if ($copiedAll) {\r\n\
+    if ($NoLaunch) {\r\n\
+        Remove-UpdateBackups\r\n\
+    } else {\r\n\
+        $launchOk = $false\r\n\
+        if (Test-Path -LiteralPath $TargetExe) {\r\n\
+            try {\r\n\
+                $procNew = Start-TargetApp $TargetExe $InstallDir\r\n\
+                Start-Sleep -Milliseconds 600\r\n\
+                if ($procNew -and (-not $procNew.HasExited -or $procNew.ExitCode -eq 0)) {\r\n\
+                    $launchOk = $true\r\n\
+                } else {\r\n\
+                    $code = if ($procNew) { $procNew.ExitCode } else { -1 }\r\n\
+                    Write-UpdLog \"New MiKVM.exe exited immediately with code=$code; rolling back\"\r\n\
+                }\r\n\
+            } catch {\r\n\
+                Write-UpdLog \"New MiKVM.exe launch failed ($($_.Exception.Message)); rolling back\"\r\n\
+            }\r\n\
+        } else {\r\n\
+            Write-UpdLog \"TargetExe missing after copy: $TargetExe\"\r\n\
+        }\r\n\
+        if ($launchOk) {\r\n\
+            Remove-UpdateBackups\r\n\
+        } else {\r\n\
+            Invoke-UpdateRollback\r\n\
+            if (Test-Path -LiteralPath $TargetExe) {\r\n\
+                try {\r\n\
+                    Start-TargetApp $TargetExe $InstallDir | Out-Null\r\n\
+                } catch {\r\n\
+                    Write-UpdLog \"Relaunch after rollback failed: $($_.Exception.Message)\"\r\n\
+                }\r\n\
+            }\r\n\
+        }\r\n\
+        Start-Sleep -Seconds 1\r\n\
+    }\r\n\
+} else {\r\n\
+    Write-UpdLog \"Update failed after retries (backedUpExe=$backedUpExe swappedExe=$swappedExe): $lastErr\"\r\n\
+    Invoke-UpdateRollback\r\n\
+    if (-not $NoLaunch) {\r\n\
+        if (Test-Path -LiteralPath $TargetExe) {\r\n\
+            try {\r\n\
+                Start-TargetApp $TargetExe $InstallDir | Out-Null\r\n\
+            } catch {\r\n\
+                Write-UpdLog \"Relaunch failed: $($_.Exception.Message)\"\r\n\
+            }\r\n\
+        } else {\r\n\
+            Write-UpdLog \"TargetExe missing after rollback: $TargetExe\"\r\n\
+        }\r\n\
+        Start-Sleep -Seconds 1\r\n\
+    }\r\n\
 }\r\n\
 try {\r\n\
     Remove-Item -LiteralPath $TempRoot -Recurse -Force -ErrorAction SilentlyContinue\r\n\
@@ -1401,18 +1548,28 @@ mod tests {
         assert!(parse_https_redirect("https://evil.com\\.github.com/payload.zip", "github.com").is_none());
         assert!(parse_https_redirect("//evil.example.com/payload.zip", "github.com").is_none());
         assert!(parse_https_redirect("/\\evil.example.com/payload.zip", "github.com").is_none());
+        // Non-ASCII bytes crossing index 8 must never panic on UTF-8 char boundary slicing
+        assert!(parse_https_redirect("https://中文路径", "github.com").is_none());
+        assert!(parse_https_redirect("测试中文字符重定", "github.com").is_none());
+
+        // 1a. SemVer prerelease ordering (rc.1 < rc.2 < rc.10 < stable)
+        assert!(is_newer_version("2.4.0-rc.1", "2.4.0-rc.2"));
+        assert!(is_newer_version("2.4.0-rc.2", "2.4.0-rc.10"));
+        assert!(!is_newer_version("2.4.0-rc.2", "2.4.0-rc.1"));
+        assert!(is_newer_version("2.4.0-rc.2", "2.4.0"));
+        assert!(!is_newer_version("2.4.0", "2.4.0-rc.2"));
 
         // 1b. Updater script keeps backup intact across Copy-Item retries and logs rollback
         assert!(APPLY_UPDATE_SCRIPT.contains("$backedUpExe"));
         assert!(APPLY_UPDATE_SCRIPT.contains("if ($backedUpExe -and (Test-Path -LiteralPath $bakExe))"));
         assert!(APPLY_UPDATE_SCRIPT.contains("Write-UpdLog"));
 
-        // 2. JSON extractor decodes \uXXXX and ignores keys nested inside string values
-        let json = r#"{"body":"fake \"tag_name\":\"v9.9.9\" \u003cok\u003e","tag_name":"v2.5.0"}"#;
+        // 2. JSON extractor decodes \uXXXX (including UTF-16 surrogate pairs / emoji) and ignores nested keys
+        let json = r#"{"body":"fake \"tag_name\":\"v9.9.9\" \u003cok\u003e \uD83D\uDE80","tag_name":"v2.5.0"}"#;
         assert_eq!(extract_json_string(json, "tag_name").as_deref(), Some("v2.5.0"));
         assert_eq!(
             extract_json_string(json, "body").as_deref(),
-            Some("fake \"tag_name\":\"v9.9.9\" <ok>")
+            Some("fake \"tag_name\":\"v9.9.9\" <ok> 🚀")
         );
 
         // 3. Atom feed must NOT fall back to an older release's notes if target tag is missing
@@ -1444,38 +1601,42 @@ mod tests {
         }
         let _cleanup = Cleanup(base.clone());
 
-        let run_script = |case_dir: &Path, staging: &Path, install: &Path, temp_root: &Path, log: &Path| {
+        let run_script_opts = |case_dir: &Path, staging: &Path, install: &Path, temp_root: &Path, log: &Path, no_launch: bool| {
             let script = case_dir.join("apply_update.ps1");
             fs::write(&script, APPLY_UPDATE_SCRIPT.as_bytes()).unwrap();
-            let out = Command::new(&ps_exe)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                ])
-                .arg(&script)
-                .args(["-OldPid", "-1"])
-                .arg("-StagingDir")
-                .arg(staging)
-                .arg("-InstallDir")
-                .arg(install)
-                .arg("-TargetExe")
-                .arg(install.join("MiKVM.exe"))
-                .arg("-TempRoot")
-                .arg(temp_root)
-                .arg("-LogPath")
-                .arg(log)
-                .args(["-MaxRetries", "2", "-RetryDelayMs", "10", "-NoLaunch"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .unwrap();
+            let mut cmd = Command::new(&ps_exe);
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script)
+            .args(["-OldPid", "-1"])
+            .arg("-StagingDir")
+            .arg(staging)
+            .arg("-InstallDir")
+            .arg(install)
+            .arg("-TargetExe")
+            .arg(install.join("MiKVM.exe"))
+            .arg("-TempRoot")
+            .arg(temp_root)
+            .arg("-LogPath")
+            .arg(log)
+            .args(["-MaxRetries", "2", "-RetryDelayMs", "10"]);
+            if no_launch {
+                cmd.arg("-NoLaunch");
+            }
+            let out = cmd.creation_flags(CREATE_NO_WINDOW).output().unwrap();
             assert!(
                 out.status.success(),
                 "apply_update.ps1 failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+        };
+        let run_script = |case_dir: &Path, staging: &Path, install: &Path, temp_root: &Path, log: &Path| {
+            run_script_opts(case_dir, staging, install, temp_root, log, true);
         };
 
         // Case 1: Move-Item $TargetExe -> .upd.bak succeeds, Copy-Item stagedExe fails across 2 retries.
@@ -1495,22 +1656,25 @@ mod tests {
         assert!(log1.contains("[UPDATER] Update failed after retries"));
         assert!(log1.contains("Rolled back MiKVM.exe"));
 
-        // Case 2: EXE + first aux file succeed, second aux file fails (dest is a directory).
-        // Both MiKVM.exe AND first aux file must roll back cleanly (zero torn state).
+        // Case 2: EXE + existing aux file + newly created subdir/file succeed, then a later aux file fails.
+        // Rollback must restore EXE & existing aux AND remove newly created files & empty directories!
         let c2 = base.join("case2_aux_fail");
         let c2_stage = c2.join("tmp\\stage");
         let c2_inst = c2.join("install");
         let c2_log = c2.join("mikvm.log");
-        fs::create_dir_all(c2_stage.join("assets")).unwrap();
+        fs::create_dir_all(c2_stage.join("assets\\new_sub")).unwrap();
         fs::create_dir_all(c2_inst.join("assets\\z_blocker.jar")).unwrap(); // directory blocks Copy-Item
         fs::write(c2_inst.join("MiKVM.exe"), b"OLD_EXE_2").unwrap();
         fs::write(c2_inst.join("assets\\a_good.jar"), b"OLD_JAR_2").unwrap();
         fs::write(c2_stage.join("MiKVM.exe"), b"NEW_EXE_2").unwrap();
         fs::write(c2_stage.join("assets\\a_good.jar"), b"NEW_JAR_2").unwrap();
+        fs::write(c2_stage.join("assets\\new_sub\\extra.txt"), b"BRAND_NEW").unwrap();
         fs::write(c2_stage.join("assets\\z_blocker.jar"), b"NEW_BLOCKER").unwrap();
         run_script(&c2, &c2_stage, &c2_inst, &c2.join("tmp"), &c2_log);
         assert_eq!(fs::read(c2_inst.join("MiKVM.exe")).unwrap(), b"OLD_EXE_2");
         assert_eq!(fs::read(c2_inst.join("assets\\a_good.jar")).unwrap(), b"OLD_JAR_2");
+        assert!(!c2_inst.join("assets\\new_sub\\extra.txt").exists());
+        assert!(!c2_inst.join("assets\\new_sub").exists());
         assert!(!c2_inst.join("MiKVM.exe.upd.bak").exists());
         assert!(!c2_inst.join("assets\\a_good.jar.upd.bak").exists());
 
@@ -1531,5 +1695,28 @@ mod tests {
         assert!(!c3_inst.join("MiKVM.exe.upd.bak").exists());
         assert!(!c3_inst.join("assets\\a.jar.upd.bak").exists());
         assert!(!c3_log.exists());
+
+        // Case 4: Copy succeeds, but launching the new EXE fails (e.g. corrupt/blocked binary);
+        // backups must still be present to roll back BOTH MiKVM.exe and aux files!
+        let c4 = base.join("case4_launch_fail_rollback");
+        let c4_stage = c4.join("tmp\\stage");
+        let c4_inst = c4.join("install");
+        let c4_log = c4.join("mikvm.log");
+        fs::create_dir_all(c4_stage.join("assets\\extra_dir")).unwrap();
+        fs::create_dir_all(c4_inst.join("assets")).unwrap();
+        fs::write(c4_inst.join("MiKVM.exe"), b"OLD_EXE_4").unwrap();
+        fs::write(c4_inst.join("assets\\a.jar"), b"OLD_JAR_4").unwrap();
+        fs::write(c4_stage.join("MiKVM.exe"), b"CORRUPT_NEW_EXE_4").unwrap();
+        fs::write(c4_stage.join("assets\\a.jar"), b"NEW_JAR_4").unwrap();
+        fs::write(c4_stage.join("assets\\extra_dir\\new.txt"), b"NEW_FILE_4").unwrap();
+        run_script_opts(&c4, &c4_stage, &c4_inst, &c4.join("tmp"), &c4_log, false);
+        assert_eq!(fs::read(c4_inst.join("MiKVM.exe")).unwrap(), b"OLD_EXE_4");
+        assert_eq!(fs::read(c4_inst.join("assets\\a.jar")).unwrap(), b"OLD_JAR_4");
+        assert!(!c4_inst.join("assets\\extra_dir\\new.txt").exists());
+        assert!(!c4_inst.join("assets\\extra_dir").exists());
+        assert!(!c4_inst.join("MiKVM.exe.upd.bak").exists());
+        let log4 = fs::read_to_string(&c4_log).unwrap();
+        assert!(log4.contains("rolling back"));
+        assert!(log4.contains("Rolled back MiKVM.exe"));
     }
 }
