@@ -79,13 +79,13 @@ try {
     & $aapt2 link `
         -I $androidJar `
         --manifest (Join-Path $root "AndroidManifest.xml") `
-        -R (Join-Path $work "res_flat\resources.zip") `
-        -o $unsignedApk
+        -o $unsignedApk `
+        (Join-Path $work "res_flat\resources.zip")
 
     # 2. Compile Java source to Java 8 bytecode and desugar to DEX with D8 (minSdk 26)
     $javaSrc = Join-Path $root "src\com\mitv\fcitx5tvfix\HookEntry.java"
     & javac --release 8 -cp "$androidJar;$LibXposedApiJar" -d (Join-Path $work "classes") $javaSrc
-    $classFiles = Get-ChildItem -LiteralPath (Join-Path $work "classes") -Recurse -Filter "*.class" | ForEach-Object { $_.FullName }
+    $classFiles = @(Get-ChildItem -LiteralPath (Join-Path $work "classes") -Recurse -Filter "*.class" | ForEach-Object { $_.FullName })
     & $d8 --min-api 26 --lib $androidJar --lib $LibXposedApiJar --output (Join-Path $work "dex") @classFiles
 
     # 3. Merge classes.dex and META-INF/xposed/* into unsigned APK
@@ -117,6 +117,7 @@ try {
         --v1-signing-enabled true `
         --v2-signing-enabled true `
         --v3-signing-enabled true `
+        --v4-signing-enabled false `
         --out $outPath `
         $alignedApk
     & $apksigner verify --verbose $outPath

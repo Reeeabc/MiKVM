@@ -65,7 +65,7 @@ MiKVM/
 │   ├── ARCHITECTURE.md            # Detailed human-facing architecture & macOS porting guide
 │   └── screenshots/               # README showcase media (demo.gif, flyout.jpg, settings-v2.3.jpg, keymap.jpg)
 ├── extras/
-│   ├── Fcitx5TvFix/               # Optional Xposed/Vector module source (API 101 metadata + build.ps1) + signed Fcitx5TvFix-v1.0.0.apk (12.6 KB)
+│   ├── Fcitx5TvFix/               # Optional Xposed/Vector module source (API 101 metadata + build.ps1) + signed Fcitx5TvFix-v1.0.0.apk (16.6 KB)
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
