@@ -28,7 +28,21 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$PSNativeCommandUseErrorActionPreference = $true
+if ($PSVersionTable.PSVersion -ge [version]"7.3") {
+    $PSNativeCommandUseErrorActionPreference = $true
+}
+
+function Invoke-Checked {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+    $global:LASTEXITCODE = 0
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Command failed with exit code ${LASTEXITCODE}: $FilePath"
+    }
+}
 
 if (-not $AndroidSdk -or -not (Test-Path -LiteralPath $AndroidSdk)) {
     throw "Android SDK not found. Pass -AndroidSdk or set ANDROID_HOME."
@@ -45,7 +59,16 @@ if (-not $KeyPass) {
 
 $buildToolsRoot = Join-Path $AndroidSdk "build-tools"
 if (-not $BuildToolsVersion) {
-    $latestBt = Get-ChildItem -LiteralPath $buildToolsRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+    $latestBt = Get-ChildItem -LiteralPath $buildToolsRoot -Directory |
+        Sort-Object {
+            $parsed = $null
+            if ([version]::TryParse(($_.Name -split '-')[0], [ref]$parsed)) {
+                $parsed
+            } else {
+                [version]"0.0"
+            }
+        } -Descending |
+        Select-Object -First 1
     if (-not $latestBt) { throw "No build-tools found under $buildToolsRoot" }
     $BuildToolsVersion = $latestBt.Name
 }
@@ -74,19 +97,22 @@ New-Item -ItemType Directory -Path "$work\res_flat", "$work\classes", "$work\dex
 
 try {
     # 1. Compile resources & link manifest
-    & $aapt2 compile --dir (Join-Path $root "res") -o (Join-Path $work "res_flat\resources.zip")
+    Invoke-Checked $aapt2 @("compile", "--dir", (Join-Path $root "res"), "-o", (Join-Path $work "res_flat\resources.zip"))
     $unsignedApk = Join-Path $work "unsigned.apk"
-    & $aapt2 link `
-        -I $androidJar `
-        --manifest (Join-Path $root "AndroidManifest.xml") `
-        -o $unsignedApk `
+    Invoke-Checked $aapt2 @(
+        "link",
+        "-I", $androidJar,
+        "--manifest", (Join-Path $root "AndroidManifest.xml"),
+        "-o", $unsignedApk,
         (Join-Path $work "res_flat\resources.zip")
+    )
 
     # 2. Compile Java source to Java 8 bytecode and desugar to DEX with D8 (minSdk 26)
     $javaSrc = Join-Path $root "src\com\mitv\fcitx5tvfix\HookEntry.java"
-    & javac --release 8 -cp "$androidJar;$LibXposedApiJar" -d (Join-Path $work "classes") $javaSrc
+    Invoke-Checked "javac" @("--release", "8", "-cp", "$androidJar;$LibXposedApiJar", "-d", (Join-Path $work "classes"), $javaSrc)
     $classFiles = @(Get-ChildItem -LiteralPath (Join-Path $work "classes") -Recurse -Filter "*.class" | ForEach-Object { $_.FullName })
-    & $d8 --min-api 26 --lib $androidJar --lib $LibXposedApiJar --output (Join-Path $work "dex") @classFiles
+    if ($classFiles.Count -eq 0) { throw "javac produced no .class files" }
+    Invoke-Checked $d8 (@("--min-api", "26", "--lib", $androidJar, "--lib", $LibXposedApiJar, "--output", (Join-Path $work "dex")) + $classFiles)
 
     # 3. Merge classes.dex and META-INF/xposed/* into unsigned APK
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -105,24 +131,36 @@ try {
         $zip.Dispose()
     }
 
-    # 4. Align and sign with APK Signature Scheme v1+v2+v3 (required by Android 11+/14)
+    # 4. Align and sign into a temp APK first, verify the NEW APK, then atomically move to target.
+    #    Pass secrets via temporary environment variables so they never appear on the command line.
     $alignedApk = Join-Path $work "aligned.apk"
-    & $zipalign -f -p 4 $unsignedApk $alignedApk
+    $signedTmp = Join-Path $work "signed.apk"
+    Invoke-Checked $zipalign @("-f", "-p", "4", $unsignedApk, $alignedApk)
     $outPath = if ([System.IO.Path]::IsPathRooted($OutApk)) { $OutApk } else { Join-Path $root $OutApk }
-    & $apksigner sign `
-        --ks $Keystore `
-        --ks-key-alias $KeyAlias `
-        --ks-pass "pass:$StorePass" `
-        --key-pass "pass:$KeyPass" `
-        --v1-signing-enabled true `
-        --v2-signing-enabled true `
-        --v3-signing-enabled true `
-        --v4-signing-enabled false `
-        --out $outPath `
+    $env:FCITX5_TMP_KS_PASS = $StorePass
+    $env:FCITX5_TMP_KEY_PASS = $KeyPass
+    Invoke-Checked $apksigner @(
+        "sign",
+        "--ks", $Keystore,
+        "--ks-key-alias", $KeyAlias,
+        "--ks-pass", "env:FCITX5_TMP_KS_PASS",
+        "--key-pass", "env:FCITX5_TMP_KEY_PASS",
+        "--v1-signing-enabled", "true",
+        "--v2-signing-enabled", "true",
+        "--v3-signing-enabled", "true",
+        "--v4-signing-enabled", "false",
+        "--out", $signedTmp,
         $alignedApk
-    & $apksigner verify --verbose $outPath
-    Write-Host "Built & signed: $outPath"
+    )
+    if (-not (Test-Path -LiteralPath $signedTmp)) {
+        throw "apksigner did not produce $signedTmp"
+    }
+    Invoke-Checked $apksigner @("verify", "--verbose", $signedTmp)
+    Move-Item -LiteralPath $signedTmp -Destination $outPath -Force
+    Write-Host "Built & signed: $outPath (build-tools $BuildToolsVersion)"
 } finally {
+    Remove-Item Env:FCITX5_TMP_KS_PASS -ErrorAction SilentlyContinue
+    Remove-Item Env:FCITX5_TMP_KEY_PASS -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $work) {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
