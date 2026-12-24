@@ -13,7 +13,7 @@ permissions:
 env:
   SCRCPY_VERSION: v5.0.1
   SCRCPY_SHA256: b12a2c4ee8be317422451fc7dcf8ee20a71b5ea7ef9ad73ddd825a25316227a5
-  FCITX5_APK: Fcitx5TvFix-v1.0.0.apk
+  FCITX5_APK: Fcitx5TvFix-v1.0.1.apk
 
 jobs:
   build-windows:

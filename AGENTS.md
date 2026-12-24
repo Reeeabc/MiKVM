@@ -42,7 +42,7 @@ Compile with Java 8 bytecode (`javac --release 8 -d target\dex_tmp\out assets\<N
 - Automatically produces and attaches to GitHub Releases:
   - `MiKVM-windows-x64-full.zip` (bundles pinned & SHA-256 verified official `adb` + `scrcpy-server` under `scrcpy/`)
   - `MiKVM-windows-x64-lite.zip` (~200 KB compressed archive containing ~600 KB `MiKVM.exe` + 3 active `assets/*.jar` + docs)
-  - `Fcitx5TvFix-v1.0.0.apk` (optional HyperOS TV Xposed/Vector module for Fcitx5 Android)
+  - `Fcitx5TvFix-v1.0.1.apk` (optional HyperOS TV Xposed/Vector module for Fcitx5 Android)
   - `SHA256SUMS.txt`
 - `build.rs` embeds `assets/app.manifest` (ComCtl32 v6 + PerMonitorV2 DPI) via `windres` (GNU) or `rc` (MSVC).
 
@@ -65,7 +65,7 @@ MiKVM/
 │   ├── ARCHITECTURE.md            # Detailed human-facing architecture & macOS porting guide
 │   └── screenshots/               # README showcase media (demo.gif, flyout.jpg, settings-v2.3.jpg, keymap.jpg)
 ├── extras/
-│   ├── Fcitx5TvFix/               # Optional Xposed/Vector module source (API 101 metadata + build.ps1) + signed Fcitx5TvFix-v1.0.0.apk (16.6 KB)
+│   ├── Fcitx5TvFix/               # Optional Xposed/Vector module source (API 101 metadata + build.ps1) + signed Fcitx5TvFix-v1.0.1.apk (16.6 KB)
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)

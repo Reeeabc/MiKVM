@@ -28,7 +28,7 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | `src/main.rs` | 单实例互斥锁与二次启动唤起、系统托盘消息循环（`TaskbarCreated` 图标自愈 / `IsDialogMessageW` / `WM_INPUT` / `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST` / `WM_SETTINGCHANGE`）与主线程无死锁调度中枢 | 平台层（Windows） |
 | `assets/MiTVDaemon.java` | 电视端 ~3.4 KB 极轻常驻桥接进程，消除 `app_process` ART 虚拟机反复冷启动开销（异常自动解包 `InvocationTargetException`，`finally` 保证退出） | Android / MT9655 电视端 |
 | `assets/MiTVEdge.java` | 电视端 ~9.5 KB 完全自包含免 Root 3px 透明边沿悬浮传感器（内置 `SafeContentResolver` / `ShellContext` + 按需反射加载的 `ShellContextApi31`，零 `scrcpy-server` 类依赖，单调时钟节流），实现电视 → 电脑双向滑边与精确 `y` 坐标回传 | Android TV（免 Root） |
-| `extras/Fcitx5TvFix/` | 可选 Xposed / Vector 模块源码（Modern Xposed API 101 清单 + 逐 Hook 异常隔离）及预编译签名 `Fcitx5TvFix-v1.0.0.apk`（12.6 KB，CI 自动附带至每个 Release），修复 Fcitx5 在 HyperOS TV 非输入框界面的焦点与方向键拦截 | Android TV（仅 Root + Fcitx5） |
+| `extras/Fcitx5TvFix/` | 可选 Xposed / Vector 模块源码（Modern Xposed API 101 清单 + 逐 Hook 异常隔离）及预编译签名 `Fcitx5TvFix-v1.0.1.apk`（16.6 KB，CI 自动附带至每个 Release），修复 Fcitx5 在 HyperOS TV 非输入框界面的焦点与方向键拦截 | Android TV（仅 Root + Fcitx5） |
 
 ---
 
@@ -192,4 +192,4 @@ Key.Power=Ctrl+Alt+P
 1. 在 Windows 上运行 `cargo test`，确认全部通过（共 91 项）。运行 `cargo build --release`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，验证 ComCtl32 v6 和 PerMonitorV2 清单，校验标签与 `Cargo.toml`/`assets/app.manifest`/`extras/scoop/mikvm.json` 版本一致，并对锁定版本的 `scrcpy` 压缩包校验 SHA-256。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`*.log.old`、`HANDOFF.md`、`.handoffs/`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
-4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将在独立受控的 `release` job 中自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.0.apk` 与 `SHA256SUMS.txt`。
+4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将在独立受控的 `release` job 中自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.1.apk` 与 `SHA256SUMS.txt`。

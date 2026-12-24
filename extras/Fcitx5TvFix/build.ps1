@@ -24,7 +24,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$StorePass,
     [string]$KeyPass = "",
-    [string]$OutApk = "Fcitx5TvFix-v1.0.0.apk"
+    [string]$OutApk = "Fcitx5TvFix-v1.0.1.apk"
 )
 
 $ErrorActionPreference = "Stop"
