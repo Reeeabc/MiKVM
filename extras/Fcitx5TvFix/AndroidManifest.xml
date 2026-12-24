@@ -12,6 +12,6 @@
         android:hasCode="true">
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription" android:value="Fix Fcitx5 Android focus/ANR and D-pad key interception on Xiaomi TV" />
-        <meta-data android:name="xposedminversion" android:value="100" />
+        <meta-data android:name="xposedminversion" android:value="101" />
     </application>
 </manifest>

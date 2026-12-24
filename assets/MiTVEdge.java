@@ -100,12 +100,12 @@ public class MiTVEdge {
     /**
      * Self-contained ContextWrapper for `com.android.shell` / system `app_process` sessions
      * (replaces any dependency on scrcpy's internal FakeContext).
+     * Keeps zero direct bytecode reference to API 31+ AttributionSource so Android 10/11 loads cleanly.
      */
-    private static final class ShellContext extends ContextWrapper {
-        private final int uid;
-        private final String pkgName;
+    private static class ShellContext extends ContextWrapper {
+        protected final int uid;
+        protected final String pkgName;
         private final ContentResolver safeCr;
-        private Object cachedAttrSrc;
 
         ShellContext(Context base, int uid, String pkgName, ContentResolver safeCr) {
             super(base);
@@ -143,21 +143,48 @@ public class MiTVEdge {
         public int getDeviceId() {
             return 0; // Context.DEVICE_ID_DEFAULT (Android 14+)
         }
+    }
+
+    /**
+     * API 31+ (Android 12+) extension loaded reflectively only when AttributionSource exists.
+     */
+    private static final class ShellContextApi31 extends ShellContext {
+        private volatile AttributionSource cachedAttrSrc;
+
+        ShellContextApi31(Context base, int uid, String pkgName, ContentResolver safeCr) {
+            super(base, uid, pkgName, safeCr);
+        }
 
         @Override
         public AttributionSource getAttributionSource() {
-            if (cachedAttrSrc != null) {
-                return (AttributionSource) cachedAttrSrc;
+            AttributionSource cached = cachedAttrSrc;
+            if (cached != null) {
+                return cached;
             }
             try {
                 Class<?> builderCls = Class.forName("android.content.AttributionSource$Builder");
                 Object builder = builderCls.getConstructor(int.class).newInstance(uid);
                 builderCls.getMethod("setPackageName", String.class).invoke(builder, pkgName);
-                cachedAttrSrc = builderCls.getMethod("build").invoke(builder);
-                return (AttributionSource) cachedAttrSrc;
+                AttributionSource built = (AttributionSource) builderCls.getMethod("build").invoke(builder);
+                cachedAttrSrc = built;
+                return built;
             } catch (Throwable ignored) {
                 return null;
             }
+        }
+    }
+
+    private static Context wrapShellContext(Context sysCtx, int uid, String pkgName, ContentResolver safeCr) {
+        int effectiveUid = uid >= 0 ? uid : 0;
+        try {
+            Class.forName("android.content.AttributionSource");
+            Class<?> api31Cls = Class.forName(MiTVEdge.class.getName() + "$ShellContextApi31");
+            Constructor<?> ctor = api31Cls.getDeclaredConstructor(
+                    Context.class, int.class, String.class, ContentResolver.class);
+            ctor.setAccessible(true);
+            return (Context) ctor.newInstance(sysCtx, effectiveUid, pkgName, safeCr);
+        } catch (Throwable ignored) {
+            return new ShellContext(sysCtx, effectiveUid, pkgName, safeCr);
         }
     }
     private static final int TYPE_APPLICATION_OVERLAY = 2038;
@@ -166,6 +193,8 @@ public class MiTVEdge {
     private static final int FLAG_NOT_TOUCH_MODAL = 0x00000020;
     private static final int FLAG_LAYOUT_IN_SCREEN = 0x00000100;
     private static final int FLAG_LAYOUT_NO_LIMITS = 0x00000200;
+    private static final int BASE_OVERLAY_FLAGS =
+            FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS;
     private static final int PIXEL_FORMAT_TRANSLUCENT = -3;
 
     private static final int GRAVITY_TOP = 0x30;
@@ -180,11 +209,12 @@ public class MiTVEdge {
     private static final int VIEW_VISIBLE = 0;
     private static final int VIEW_GONE = 8;
     private static final int STRIP_PX = 3;
+    private static final long HOVER_THROTTLE_NS = 16_000_000L;
 
     private static volatile String currentSide = "RIGHT";
     private static volatile int screenW = 1920;
     private static volatile int screenH = 1080;
-    private static volatile long lastEmitMs = 0L;
+    private static volatile long lastEmitNs = 0L;
     private static volatile int lastEmittedR10k = -1;
 
     private static Object windowMgr;
@@ -237,11 +267,11 @@ public class MiTVEdge {
                 patchShellContext(sysCtx, uid, pkgName);
             }
 
-            // Install our self-contained SafeContentResolver + ShellContext so ViewRootImpl.<init>
-            // -> Settings.System.getInt() never fails in app_process without scrcpy-server.jar!
+            // Always wrap sysCtx with SafeContentResolver + ShellContext (or ShellContextApi31 on
+            // Android 12+) for both rootless uid 2000 and system/root sessions so ViewRootImpl.<init>
+            // -> Settings.System.getInt() never fails in app_process without scrcpy-server.jar.
             ContentResolver safeCr = new SafeContentResolver(sysCtx);
-            patchField(sysCtx, "mContentResolver", safeCr);
-            Context ctx = (uid == 2000) ? new ShellContext(sysCtx, uid, pkgName, safeCr) : sysCtx;
+            Context ctx = wrapShellContext(sysCtx, uid, pkgName, safeCr);
             attachInitialApplication(at, ctx);
 
             windowMgr = ctx.getClass().getMethod("getSystemService", String.class).invoke(ctx, "window");
@@ -292,7 +322,7 @@ public class MiTVEdge {
             Class<?> vgLpCls = Class.forName("android.view.ViewGroup$LayoutParams");
             layoutParams = lpCls.getConstructor().newInstance();
             lpCls.getField("type").setInt(layoutParams, TYPE_APPLICATION_OVERLAY);
-            int initFlags = FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS;
+            int initFlags = BASE_OVERLAY_FLAGS;
             if ("HIDE".equals(currentSide)) {
                 initFlags |= FLAG_NOT_TOUCHABLE;
             }
@@ -371,7 +401,13 @@ public class MiTVEdge {
 
             looperCls.getMethod("loop").invoke(null);
         } catch (Throwable t) {
-            Throwable cause = t.getCause() != null ? t.getCause() : t;
+            Throwable cause = t;
+            while (cause instanceof java.lang.reflect.InvocationTargetException && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            if (cause == t && t.getCause() != null) {
+                cause = t.getCause();
+            }
             fail(cause.getClass().getSimpleName() + ": " + cause.getMessage());
         }
         System.exit(0);
@@ -550,21 +586,20 @@ public class MiTVEdge {
                 return;
             }
             Class<?> lpCls = layoutParams.getClass();
-            int baseFlags = FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS;
             if ("HIDE".equals(side)) {
-                currentSide = "HIDE";
-                lastEmittedR10k = -1;
-                lpCls.getField("flags").setInt(layoutParams, baseFlags | FLAG_NOT_TOUCHABLE);
+                lpCls.getField("flags").setInt(layoutParams, BASE_OVERLAY_FLAGS | FLAG_NOT_TOUCHABLE);
                 viewSetVisibility.invoke(edgeView, VIEW_GONE);
                 wmUpdateView.invoke(windowMgr, edgeView, layoutParams);
-            } else {
-                currentSide = side;
+                currentSide = "HIDE";
                 lastEmittedR10k = -1;
+            } else {
                 queryScreenSize(windowMgr);
                 applySideToParams(side);
-                lpCls.getField("flags").setInt(layoutParams, baseFlags);
+                lpCls.getField("flags").setInt(layoutParams, BASE_OVERLAY_FLAGS);
                 viewSetVisibility.invoke(edgeView, VIEW_VISIBLE);
                 wmUpdateView.invoke(windowMgr, edgeView, layoutParams);
+                currentSide = side;
+                lastEmittedR10k = -1;
             }
         } catch (Throwable ignored) {
         }
@@ -595,14 +630,14 @@ public class MiTVEdge {
                     ratio = screenH > 0 ? ry / (float) screenH : 0.5f;
                 }
                 int r10k = Math.max(0, Math.min(10000, Math.round(ratio * 10000.0f)));
-                long now = System.currentTimeMillis();
+                long nowNs = System.nanoTime();
                 // Always emit immediately on HOVER_ENTER or any meaningful position shift (>= 0.6%),
                 // so multi-packet bursts NEVER lose their final landed coordinate to throttling!
                 boolean jumped = (lastEmittedR10k < 0) || Math.abs(r10k - lastEmittedR10k) >= 60;
-                if (action == ACTION_HOVER_MOVE && !jumped && (now - lastEmitMs) < 16L) {
+                if (action == ACTION_HOVER_MOVE && !jumped && (nowNs - lastEmitNs) < HOVER_THROTTLE_NS) {
                     return;
                 }
-                lastEmitMs = now;
+                lastEmitNs = nowNs;
                 lastEmittedR10k = r10k;
                 synchronized (System.out) {
                     System.out.println("H " + r10k);
@@ -624,8 +659,15 @@ public class MiTVEdge {
     }
 
     private static void fail(String reason) {
+        String clean = (reason == null ? "UNKNOWN" : reason)
+                .replace('\r', ' ')
+                .replace('\n', ' ')
+                .trim();
+        if (clean.isEmpty()) {
+            clean = "UNKNOWN";
+        }
         synchronized (System.out) {
-            System.out.println("ERR " + reason);
+            System.out.println("ERR " + clean);
             System.out.flush();
         }
         System.exit(1);
