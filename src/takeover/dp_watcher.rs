@@ -1,14 +1,17 @@
-use super::state::{current_mode, CREATE_NO_WINDOW, WM_DP_RETURNED};
+use super::state::{current_mode, WM_DP_RETURNED};
 use crate::adb::{parse_focus, DeviceController, Focus, FOCUS_PROBE};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, WPARAM};
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+const PROBE_LINE_TIMEOUT_MS: u64 = 3000;
 
 #[derive(Default)]
 struct ReturnDetector {
@@ -26,22 +29,74 @@ impl ReturnDetector {
     }
 }
 
+pub(super) struct DpWatchHandle {
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl DpWatchHandle {
+    /// Signals the watcher to stop AND kills any active `adb shell` child immediately so a
+    /// half-open Wi-Fi pipe can never leave the watcher thread or an idle `adb.exe` wedged.
+    pub(super) fn cancel(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut g) = self.child.lock() {
+            if let Some(mut ch) = g.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+    }
+}
+
+struct PersistentWatchShell {
+    stdin: ChildStdin,
+    lines_rx: mpsc::Receiver<String>,
+}
+
+fn kill_watch_child(slot: &Arc<Mutex<Option<Child>>>) {
+    if let Ok(mut g) = slot.lock() {
+        if let Some(mut ch) = g.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+}
+
 /// Optimized DP Watcher: reuses a single persistent `adb shell` stream instead of spawning
-/// ~5500 short-lived `adb.exe` processes per hour during long multi-screen sessions!
+/// ~5500 short-lived `adb.exe` processes per hour during long multi-screen sessions, with
+/// bounded per-probe read timeouts and immediate external child termination on stop.
 pub(super) fn spawn_dp_return_watcher(
     dev: Arc<DeviceController>,
     adb_path: PathBuf,
     addr: String,
     host_hwnd: usize,
-    session_gen: u32,
-    stop: Arc<AtomicBool>,
-) {
+    watch_gen: u32,
+) -> DpWatchHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let handle = DpWatchHandle {
+        stop: Arc::clone(&stop),
+        child: Arc::clone(&child_slot),
+    };
+
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        // Initial settle sleep in slices so immediate cancellation never spawns `adb.exe`.
+        let mut init_slept = 0;
+        while init_slept < 500 && !stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(100));
+            init_slept += 100;
+        }
+        if stop.load(Ordering::Acquire) || !current_mode().is_session_active() {
+            return;
+        }
+
         let mut detector = ReturnDetector::default();
         let probe = format!("{FOCUS_PROBE}; echo __MK_END__\n");
 
-        let spawn_shell = || {
+        let spawn_shell = |slot: &Arc<Mutex<Option<Child>>>| -> Option<PersistentWatchShell> {
+            if stop.load(Ordering::Acquire) {
+                return None;
+            }
             let mut ch = Command::new(&adb_path)
                 .args(["-s", &addr, "shell"])
                 .stdin(Stdio::piped())
@@ -50,40 +105,72 @@ pub(super) fn spawn_dp_return_watcher(
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .ok()?;
-            let sin = ch.stdin.take()?;
-            let rdr = BufReader::new(ch.stdout.take()?);
-            Some((ch, sin, rdr))
+            let stdin = ch.stdin.take()?;
+            let stdout = ch.stdout.take()?;
+
+            let mut g = slot.lock().ok()?;
+            if stop.load(Ordering::Acquire) {
+                let _ = ch.kill();
+                let _ = ch.wait();
+                return None;
+            }
+            if let Some(mut old) = g.replace(ch) {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            drop(g);
+
+            let (tx, rx) = mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                let mut rdr = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match rdr.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if tx.send(line.clone()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            Some(PersistentWatchShell { stdin, lines_rx: rx })
         };
 
-        let mut shell_slot = spawn_shell();
+        let mut shell_slot = spawn_shell(&child_slot);
         let mut fallback_ticks: u32 = 0;
 
-        while !stop.load(Ordering::Relaxed) && current_mode().is_session_active() {
+        while !stop.load(Ordering::Acquire) && current_mode().is_session_active() {
             // Periodically re-establish the persistent shell if it dropped earlier
             if shell_slot.is_none() && fallback_ticks >= 3 {
                 fallback_ticks = 0;
-                shell_slot = spawn_shell();
+                shell_slot = spawn_shell(&child_slot);
             }
 
             let mut out = String::new();
             let mut used_persistent = false;
 
-            if let Some((_, ref mut sin, ref mut rdr)) = shell_slot {
-                if sin.write_all(probe.as_bytes()).is_ok() && sin.flush().is_ok() {
-                    let mut line = String::new();
+            if let Some(ref mut ps) = shell_slot {
+                if ps.stdin.write_all(probe.as_bytes()).is_ok() && ps.stdin.flush().is_ok() {
+                    let deadline = Instant::now() + Duration::from_millis(PROBE_LINE_TIMEOUT_MS);
                     loop {
-                        line.clear();
-                        match rdr.read_line(&mut line) {
-                            Ok(0) | Err(_) => {
-                                break;
-                            }
-                            Ok(_) => {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() || stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match ps.lines_rx.recv_timeout(rem.min(Duration::from_millis(250))) {
+                            Ok(line) => {
                                 if line.trim() == "__MK_END__" {
                                     used_persistent = true;
                                     break;
                                 }
                                 out.push_str(&line);
                             }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
                 }
@@ -93,76 +180,46 @@ pub(super) fn spawn_dp_return_watcher(
                 fallback_ticks = 0;
                 parse_focus(&out)
             } else {
-                // Clean up dead pipe and fall back once to single adb call
-                if let Some((mut ch, sin, rdr)) = shell_slot.take() {
-                    drop(sin);
-                    drop(rdr);
-                    let _ = ch.kill();
-                    let _ = ch.wait();
+                // Clean up dead/timed-out pipe and fall back once to single adb call
+                shell_slot = None;
+                kill_watch_child(&child_slot);
+                if stop.load(Ordering::Acquire) || !current_mode().is_session_active() {
+                    break;
                 }
                 fallback_ticks = fallback_ticks.saturating_add(1);
                 dev.query_focus()
             };
 
-            if stop.load(Ordering::Relaxed) || !current_mode().is_session_active() {
+            if stop.load(Ordering::Acquire) || !current_mode().is_session_active() {
                 break;
             }
             if detector.returned(focus) {
                 unsafe {
-                    PostMessageW(host_hwnd as HWND, WM_DP_RETURNED, session_gen as WPARAM, 0);
+                    // lParam = 0 marks a dp_watcher return (validated against watch_gen)
+                    PostMessageW(host_hwnd as HWND, WM_DP_RETURNED, watch_gen as WPARAM, 0);
                 }
                 break;
             }
 
             let sleep_ms = if detector.saw_tv { 1100 } else { 450 };
-            // Sleep in small slices so stop() exits promptly
             let mut slept = 0;
-            while slept < sleep_ms && !stop.load(Ordering::Relaxed) {
+            while slept < sleep_ms && !stop.load(Ordering::Acquire) {
                 let step = (sleep_ms - slept).min(150);
                 std::thread::sleep(Duration::from_millis(step));
                 slept += step;
             }
         }
 
-        if let Some((mut ch, sin, rdr)) = shell_slot {
-            drop(sin);
-            drop(rdr);
-            let _ = ch.kill();
-            let _ = ch.wait();
-        }
+        drop(shell_slot);
+        kill_watch_child(&child_slot);
     });
+
+    handle
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn external_source_focus_detection() {
-        let dp_out = "  mCurrentFocus=Window{2872f13 u0 com.xiaomi.mitv.tvplayer/com.xiaomi.mitv.tvplayer.ExternalSourceActivity}\n";
-        assert_eq!(parse_focus(dp_out), Some(Focus::External));
-        let tv_out = "  mCurrentFocus=Window{1e2106e u0 app.orchard.tv/app.orchard.tv.MainActivity}\n";
-        assert_eq!(parse_focus(tv_out), Some(Focus::TV));
-        assert_eq!(parse_focus("mCurrentFocus=null\nmFocusedApp=null"), None);
-        assert_eq!(parse_focus("mCurrentFocus=null\nmFocusedApp=ActivityRecord{u0 tv/Home}"), Some(Focus::TV));
-        assert_eq!(parse_focus(""), None);
-    }
-
-    #[test]
-    fn history_and_secondary_displays_cannot_trigger_a_return() {
-        let other = "Display: mDisplayId=7 rootTasks=1\nmFocusedApp=ActivityRecord{ExternalSourceActivity}";
-        let tv = "Display: mDisplayId=0 rootTasks=1\nmCurrentFocus=Window{tv/Home}";
-        let history = "WINDOW MANAGER LAST ANR (dumpsys window lastanr)\nmCurrentFocus=Window{ExternalSourceActivity}";
-        assert!(FOCUS_PROBE.starts_with("dumpsys window displays |"));
-        assert_eq!(parse_focus(history), None);
-        assert_eq!(parse_focus(&format!("{history}\nWINDOW MANAGER DISPLAY CONTENTS\n{tv}")), Some(Focus::TV));
-        for sample in [format!("{other}\n{tv}"), format!("SRC=29\n{tv}\n{other}\nBL=50")] {
-            assert_eq!(parse_focus(&sample), Some(Focus::TV));
-        }
-        assert_eq!(parse_focus(other), None);
-        assert_eq!(parse_focus("Display #0:\nmCurrentFocus=null\nmFocusedApp=ActivityRecord{ExternalSourceActivity}"), Some(Focus::External));
-        assert_eq!(parse_focus("mCurrentFocus=Window{A}\nmCurrentFocus=Window{ExternalSourceActivity}"), None);
-    }
 
     #[test]
     fn missing_focus_is_not_evidence_of_a_source_change() {

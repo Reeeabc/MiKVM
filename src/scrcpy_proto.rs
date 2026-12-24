@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 const FALLBACK_SCRCPY_VERSION: &str = "3.3.1";
 const REMOTE_SERVER_PATH: &str = "/data/local/tmp/scrcpy-server.jar";
@@ -146,33 +145,6 @@ pub const ACTION_UP: u8 = 1;
 
 pub const MOUSE_BTN_LEFT: u8 = 1 << 0;
 pub const MOUSE_BTN_RIGHT: u8 = 1 << 1;
-
-// Physical modifier bitmask tracked inside WH_KEYBOARD_LL (needed because swallowing
-// modifier keys in a low-level hook prevents Windows from updating GetAsyncKeyState!)
-pub const HMOD_LSHIFT: u16 = 1 << 0;
-pub const HMOD_RSHIFT: u16 = 1 << 1;
-pub const HMOD_LCTRL: u16 = 1 << 2;
-pub const HMOD_RCTRL: u16 = 1 << 3;
-pub const HMOD_LALT: u16 = 1 << 4;
-pub const HMOD_RALT: u16 = 1 << 5;
-pub const HMOD_LWIN: u16 = 1 << 6;
-pub const HMOD_RWIN: u16 = 1 << 7;
-
-// Android KeyEvent.META_* masks
-const AMETA_SHIFT_ON: i32 = 0x0000_0001;
-const AMETA_ALT_ON: i32 = 0x0000_0002;
-const AMETA_ALT_LEFT_ON: i32 = 0x0000_0010;
-const AMETA_ALT_RIGHT_ON: i32 = 0x0000_0020;
-const AMETA_SHIFT_LEFT_ON: i32 = 0x0000_0040;
-const AMETA_SHIFT_RIGHT_ON: i32 = 0x0000_0080;
-const AMETA_CTRL_ON: i32 = 0x0000_1000;
-const AMETA_CTRL_LEFT_ON: i32 = 0x0000_2000;
-const AMETA_CTRL_RIGHT_ON: i32 = 0x0000_4000;
-const AMETA_META_ON: i32 = 0x0001_0000;
-const AMETA_META_LEFT_ON: i32 = 0x0002_0000;
-const AMETA_META_RIGHT_ON: i32 = 0x0004_0000;
-const AMETA_CAPS_LOCK_ON: i32 = 0x0010_0000;
-const AMETA_NUM_LOCK_ON: i32 = 0x0020_0000;
 
 enum WriteCmd {
     MouseMove(i32, i32),
@@ -1073,117 +1045,6 @@ fn device_reader_loop<FClip>(
     notifier.notify_unexpected_disconnect(reason);
 }
 
-/// Converts a Win32 Virtual-Key code + extended flag to Android KeyEvent keycode.
-pub fn vk_to_android_keycode(vk: u16, extended: bool) -> Option<i32> {
-    if (b'A' as u16..=b'Z' as u16).contains(&vk) {
-        return Some(29 + (vk - b'A' as u16) as i32); // KEYCODE_A = 29
-    }
-    if (b'0' as u16..=b'9' as u16).contains(&vk) {
-        return Some(7 + (vk - b'0' as u16) as i32); // KEYCODE_0 = 7
-    }
-    if (VK_NUMPAD0..=VK_NUMPAD9).contains(&vk) {
-        return Some(144 + (vk - VK_NUMPAD0) as i32); // KEYCODE_NUMPAD_0 = 144
-    }
-    if (VK_F1..=VK_F12).contains(&vk) {
-        return Some(131 + (vk - VK_F1) as i32); // KEYCODE_F1 = 131
-    }
-    let kc = match vk {
-        VK_RETURN => if extended { 160 } else { 66 }, // NUMPAD_ENTER : ENTER
-        VK_ESCAPE => 111,
-        VK_BACK => 67,      // KEYCODE_DEL
-        VK_DELETE => 112,   // KEYCODE_FORWARD_DEL
-        VK_TAB => 61,
-        VK_SPACE => 62,
-        VK_UP => 19,
-        VK_DOWN => 20,
-        VK_LEFT => 21,
-        VK_RIGHT => 22,
-        VK_HOME => 122,     // KEYCODE_MOVE_HOME
-        VK_END => 123,      // KEYCODE_MOVE_END
-        VK_PRIOR => 92,     // KEYCODE_PAGE_UP
-        VK_NEXT => 93,      // KEYCODE_PAGE_DOWN
-        VK_INSERT => 124,
-        VK_CAPITAL => 115,
-        VK_NUMLOCK => 143,
-        VK_SCROLL => 116,
-        VK_PAUSE => 121,
-        VK_SNAPSHOT => 120,
-        VK_APPS => 82,
-        VK_LSHIFT | VK_SHIFT => 59,
-        VK_RSHIFT => 60,
-        VK_LCONTROL | VK_CONTROL => 113,
-        VK_RCONTROL => 114,
-        VK_LMENU | VK_MENU => 57,
-        VK_RMENU => 58,
-        VK_LWIN => 117,
-        VK_RWIN => 118,
-        VK_OEM_MINUS => 69,
-        VK_OEM_PLUS => 70,
-        VK_OEM_4 => 71,     // [
-        VK_OEM_6 => 72,     // ]
-        VK_OEM_5 => 73,     // \
-        VK_OEM_1 => 74,     // ;
-        VK_OEM_7 => 75,     // '
-        VK_OEM_COMMA => 55, // ,
-        VK_OEM_PERIOD => 56,// .
-        VK_OEM_2 => 76,     // /
-        VK_OEM_3 => 68,     // `
-        VK_MULTIPLY => 155,
-        VK_ADD => 157,
-        VK_SUBTRACT => 156,
-        VK_DECIMAL => 158,
-        VK_DIVIDE => 154,
-        VK_VOLUME_UP => 24,
-        VK_VOLUME_DOWN => 25,
-        VK_VOLUME_MUTE => 164,
-        VK_MEDIA_PLAY_PAUSE => 85,
-        VK_MEDIA_STOP => 86,
-        VK_MEDIA_NEXT_TRACK => 87,
-        VK_MEDIA_PREV_TRACK => 88,
-        _ => return None,
-    };
-    Some(kc)
-}
-
-/// Computes Android KeyEvent metastate bitmask strictly from our own tracked held-modifier bits
-/// (isolated from Windows GetAsyncKeyState so a modifier held during PC->TV switch never leaks!).
-pub fn android_metastate_from_held(held: u16) -> i32 {
-    let mut m = 0i32;
-    if (held & HMOD_LSHIFT) != 0 {
-        m |= AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON;
-    }
-    if (held & HMOD_RSHIFT) != 0 {
-        m |= AMETA_SHIFT_ON | AMETA_SHIFT_RIGHT_ON;
-    }
-    if (held & HMOD_LCTRL) != 0 {
-        m |= AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON;
-    }
-    if (held & HMOD_RCTRL) != 0 {
-        m |= AMETA_CTRL_ON | AMETA_CTRL_RIGHT_ON;
-    }
-    if (held & HMOD_LALT) != 0 {
-        m |= AMETA_ALT_ON | AMETA_ALT_LEFT_ON;
-    }
-    if (held & HMOD_RALT) != 0 {
-        m |= AMETA_ALT_ON | AMETA_ALT_RIGHT_ON;
-    }
-    if (held & HMOD_LWIN) != 0 {
-        m |= AMETA_META_ON | AMETA_META_LEFT_ON;
-    }
-    if (held & HMOD_RWIN) != 0 {
-        m |= AMETA_META_ON | AMETA_META_RIGHT_ON;
-    }
-    unsafe {
-        if (GetKeyState(VK_CAPITAL as i32) & 1) != 0 {
-            m |= AMETA_CAPS_LOCK_ON;
-        }
-        if (GetKeyState(VK_NUMLOCK as i32) & 1) != 0 {
-            m |= AMETA_NUM_LOCK_ON;
-        }
-    }
-    m
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,28 +1083,16 @@ mod tests {
         assert_eq!(m[8], 0x01);
         assert_eq!(m[9], 0xFE); // -2i8
 
-        let k = build_inject_keycode_packet(ACTION_DOWN, 66, 0, AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON);
+        const TEST_CTRL_META: i32 = 0x0000_1000 | 0x0000_2000;
+        let k = build_inject_keycode_packet(ACTION_DOWN, 66, 0, TEST_CTRL_META);
         assert_eq!(k[0], TYPE_INJECT_KEYCODE);
         assert_eq!(k[1], ACTION_DOWN);
         assert_eq!(i32::from_be_bytes([k[2], k[3], k[4], k[5]]), 66);
         assert_eq!(i32::from_be_bytes([k[6], k[7], k[8], k[9]]), 0);
         assert_eq!(
             i32::from_be_bytes([k[10], k[11], k[12], k[13]]),
-            AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON
+            TEST_CTRL_META
         );
-    }
-
-    #[test]
-    fn vk_to_android_mapping_essentials() {
-        assert_eq!(vk_to_android_keycode(b'A' as u16, false), Some(29));
-        assert_eq!(vk_to_android_keycode(b'Z' as u16, false), Some(54));
-        assert_eq!(vk_to_android_keycode(b'0' as u16, false), Some(7));
-        assert_eq!(vk_to_android_keycode(VK_F12, false), Some(142));
-        assert_eq!(vk_to_android_keycode(VK_RETURN, false), Some(66));
-        assert_eq!(vk_to_android_keycode(VK_RETURN, true), Some(160));
-        assert_eq!(vk_to_android_keycode(VK_ESCAPE, false), Some(111));
-        assert_eq!(vk_to_android_keycode(VK_BACK, false), Some(67));
-        assert_eq!(vk_to_android_keycode(0xFFFF, false), None);
     }
 
     #[test]

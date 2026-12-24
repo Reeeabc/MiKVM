@@ -1,21 +1,15 @@
 use crate::adb::DeviceController;
 use crate::display::EdgeSide;
-use crate::keymap::{KeyMap, MOD_ALT, MOD_CTRL, MOD_SHIFT};
-use crate::scrcpy_proto::{
-    ScrcpyControlClient, HMOD_LALT, HMOD_LCTRL, HMOD_LSHIFT, HMOD_LWIN, HMOD_RALT, HMOD_RCTRL,
-    HMOD_RSHIFT, HMOD_RWIN,
-};
+use crate::keymap::{KeyMap, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
+use crate::scrcpy_proto::ScrcpyControlClient;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
     Ordering,
 };
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::RECT;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW as WIN32_CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
-
-pub(super) const CREATE_NO_WINDOW: u32 = WIN32_CREATE_NO_WINDOW;
 
 pub const WM_CONTROL_READY: u32 = WM_APP + 10;
 pub const WM_CONTROL_EXITED: u32 = WM_APP + 11;
@@ -28,6 +22,17 @@ pub const WM_TV_EDGE_EXIT: u32 = WM_APP + 18;
 pub const WM_RECOVERY_FAILED: u32 = WM_APP + 19;
 pub const WM_TV_IP_UPDATED: u32 = WM_APP + 20;
 pub const WM_DIAG_SNAPSHOT: u32 = WM_APP + 21;
+
+// Physical modifier bitmask tracked inside WH_KEYBOARD_LL (needed because swallowing
+// modifier keys in a low-level hook prevents Windows from updating GetAsyncKeyState!)
+pub(super) const HMOD_LSHIFT: u16 = 1 << 0;
+pub(super) const HMOD_RSHIFT: u16 = 1 << 1;
+pub(super) const HMOD_LCTRL: u16 = 1 << 2;
+pub(super) const HMOD_RCTRL: u16 = 1 << 3;
+pub(super) const HMOD_LALT: u16 = 1 << 4;
+pub(super) const HMOD_RALT: u16 = 1 << 5;
+pub(super) const HMOD_LWIN: u16 = 1 << 6;
+pub(super) const HMOD_RWIN: u16 = 1 << 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -57,7 +62,51 @@ impl TakeoverMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum TvStripSide {
+    None = 0,
+    Left = 1,
+    Right = 2,
+    Top = 3,
+    Bottom = 4,
+}
+
+impl TvStripSide {
+    pub(super) fn from_u8(v: u8) -> Self {
+        match v {
+            1 => TvStripSide::Left,
+            2 => TvStripSide::Right,
+            3 => TvStripSide::Top,
+            4 => TvStripSide::Bottom,
+            _ => TvStripSide::None,
+        }
+    }
+
+    pub(super) fn as_cmd(self) -> &'static str {
+        match self {
+            TvStripSide::Left => "LEFT",
+            TvStripSide::Right => "RIGHT",
+            TvStripSide::Top => "TOP",
+            TvStripSide::Bottom => "BOTTOM",
+            TvStripSide::None => "HIDE",
+        }
+    }
+
+    pub(super) fn outward_delta(self, dx: i32, dy: i32) -> i32 {
+        match self {
+            TvStripSide::Right => dx,
+            TvStripSide::Left => -dx,
+            TvStripSide::Bottom => dy,
+            TvStripSide::Top => -dy,
+            TvStripSide::None => 0,
+        }
+    }
+}
+
 pub(super) static MODE_ATOMIC: AtomicU8 = AtomicU8::new(TakeoverMode::Idle as u8);
+pub(super) static LID_OPEN_ATOMIC: AtomicBool = AtomicBool::new(true);
+pub(super) static RECOVERING_ATOMIC: AtomicBool = AtomicBool::new(false);
 pub(super) static EDGE_SWITCH_ATOMIC: AtomicBool = AtomicBool::new(true);
 pub(super) static BLOCK_EDGE_ON_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 pub(super) static EDGE_RES_PC: AtomicI32 = AtomicI32::new(120);
@@ -71,16 +120,10 @@ pub(super) static GLOBAL_CLIENT: Mutex<Option<Arc<ScrcpyControlClient>>> = Mutex
 pub(super) static ACTIVE_KEYMAP: Mutex<Option<KeyMap>> = Mutex::new(None);
 
 // Phase 2 TV-side 3px hover sensor state (lock-free hot path in handle_raw_input!)
-// TV strip side: 0=None, 1=LEFT (outward -dx), 2=RIGHT (outward +dx), 3=TOP (-dy), 4=BOTTOM (+dy)
-pub(super) const TV_SIDE_NONE: u8 = 0;
-pub(super) const TV_SIDE_LEFT: u8 = 1;
-pub(super) const TV_SIDE_RIGHT: u8 = 2;
-pub(super) const TV_SIDE_TOP: u8 = 3;
-pub(super) const TV_SIDE_BOTTOM: u8 = 4;
 pub(super) const TV_ENTER_GRACE_MS: u32 = 300;
 pub(super) const PUSH_DECAY_MS: u32 = 260;
 
-pub(super) static TV_STRIP_SIDE: AtomicU8 = AtomicU8::new(TV_SIDE_NONE);
+pub(super) static TV_STRIP_SIDE: AtomicU8 = AtomicU8::new(TvStripSide::None as u8);
 pub(super) static TV_EDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static TV_EDGE_RATIO: AtomicU32 = AtomicU32::new(5000);
 pub(super) static TV_EDGE_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -130,17 +173,33 @@ pub fn current_mode() -> TakeoverMode {
     TakeoverMode::from_u8(MODE_ATOMIC.load(Ordering::Acquire))
 }
 
+pub fn is_lid_open() -> bool {
+    LID_OPEN_ATOMIC.load(Ordering::Acquire)
+}
+
+pub fn is_recovering() -> bool {
+    RECOVERING_ATOMIC.load(Ordering::Acquire)
+}
+
+pub fn is_channel_running() -> bool {
+    GLOBAL_CLIENT
+        .try_lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.is_alive()))
+        .unwrap_or(false)
+}
+
 pub fn set_block_edge_on_fullscreen(enabled: bool) {
     BLOCK_EDGE_ON_FULLSCREEN.store(enabled, Ordering::Relaxed);
 }
 
-pub(super) fn tv_strip_for_pc_edge(pc_side: EdgeSide) -> (u8, &'static str) {
+pub(super) fn tv_strip_for_pc_edge(pc_side: EdgeSide) -> TvStripSide {
     // TV strip lies on the OPPOSITE border of the TV screen facing back toward the PC monitor
     match pc_side {
-        EdgeSide::Left => (TV_SIDE_RIGHT, "RIGHT"),
-        EdgeSide::Right => (TV_SIDE_LEFT, "LEFT"),
-        EdgeSide::Top => (TV_SIDE_BOTTOM, "BOTTOM"),
-        EdgeSide::Bottom => (TV_SIDE_TOP, "TOP"),
+        EdgeSide::Left => TvStripSide::Right,
+        EdgeSide::Right => TvStripSide::Left,
+        EdgeSide::Top => TvStripSide::Bottom,
+        EdgeSide::Bottom => TvStripSide::Top,
     }
 }
 
@@ -158,9 +217,7 @@ pub(super) fn vk_to_hmod(vk: u16) -> u16 {
     }
 }
 
-/// Used ONLY in TvFocused / TvLocked (strictly isolated from Windows GetAsyncKeyState).
-pub(super) fn tv_held_mod_mask() -> u8 {
-    let held = HELD_MODS.load(Ordering::Relaxed);
+pub(super) fn mod_mask_from_held(held: u16) -> u8 {
     let mut m = 0u8;
     if (held & (HMOD_LCTRL | HMOD_RCTRL)) != 0 {
         m |= MOD_CTRL;
@@ -171,7 +228,15 @@ pub(super) fn tv_held_mod_mask() -> u8 {
     if (held & (HMOD_LSHIFT | HMOD_RSHIFT)) != 0 {
         m |= MOD_SHIFT;
     }
+    if (held & (HMOD_LWIN | HMOD_RWIN)) != 0 {
+        m |= MOD_WIN;
+    }
     m
+}
+
+/// Used ONLY in TvFocused / TvLocked (strictly isolated from Windows GetAsyncKeyState).
+pub(super) fn tv_held_mod_mask() -> u8 {
+    mod_mask_from_held(HELD_MODS.load(Ordering::Relaxed))
 }
 
 pub(super) fn swallowed_is_set(vk: u16) -> bool {
@@ -238,10 +303,26 @@ mod tests {
 
     #[test]
     fn tv_strip_side_is_opposite_of_pc_edge() {
-        assert_eq!(tv_strip_for_pc_edge(EdgeSide::Left), (TV_SIDE_RIGHT, "RIGHT"));
-        assert_eq!(tv_strip_for_pc_edge(EdgeSide::Right), (TV_SIDE_LEFT, "LEFT"));
-        assert_eq!(tv_strip_for_pc_edge(EdgeSide::Top), (TV_SIDE_BOTTOM, "BOTTOM"));
-        assert_eq!(tv_strip_for_pc_edge(EdgeSide::Bottom), (TV_SIDE_TOP, "TOP"));
+        assert_eq!(tv_strip_for_pc_edge(EdgeSide::Left), TvStripSide::Right);
+        assert_eq!(tv_strip_for_pc_edge(EdgeSide::Right), TvStripSide::Left);
+        assert_eq!(tv_strip_for_pc_edge(EdgeSide::Top), TvStripSide::Bottom);
+        assert_eq!(tv_strip_for_pc_edge(EdgeSide::Bottom), TvStripSide::Top);
+        assert_eq!(TvStripSide::Right.as_cmd(), "RIGHT");
+        assert_eq!(TvStripSide::None.as_cmd(), "HIDE");
+        assert_eq!(TvStripSide::Right.outward_delta(5, 10), 5);
+        assert_eq!(TvStripSide::Left.outward_delta(-5, 10), 5);
+        assert_eq!(TvStripSide::Top.outward_delta(10, -7), 7);
+        assert_eq!(TvStripSide::Bottom.outward_delta(10, 7), 7);
+    }
+
+    #[test]
+    fn held_mod_mask_includes_win_so_win_chords_never_hijack_bindings() {
+        assert_eq!(mod_mask_from_held(HMOD_LCTRL | HMOD_LALT), MOD_CTRL | MOD_ALT);
+        assert_eq!(
+            mod_mask_from_held(HMOD_LWIN | HMOD_LSHIFT),
+            MOD_WIN | MOD_SHIFT
+        );
+        assert_eq!(mod_mask_from_held(HMOD_RWIN), MOD_WIN);
     }
 
     #[test]

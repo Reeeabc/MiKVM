@@ -6,13 +6,14 @@ use crate::scrcpy_proto::ScrcpyControlClient;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON,
 };
@@ -21,12 +22,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const EDGE_CLASS: &str = "MiKVMEdgeTriggerWnd";
 const TIMER_EDGE_DWELL: usize = 601;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const EDGE_READY_TIMEOUT_MS: u64 = 3500;
+
+enum EdgeSensorCmd {
+    SetSide(&'static str),
+    Quit,
+}
 
 pub(super) struct TvEdgeSensor {
-    child: Child,
-    stdin: ChildStdin,
+    child: Arc<Mutex<Option<Child>>>,
+    cmd_tx: mpsc::SyncSender<EdgeSensorCmd>,
     stop: Arc<AtomicBool>,
-    last_side: String,
 }
 
 impl TvEdgeSensor {
@@ -34,7 +40,7 @@ impl TvEdgeSensor {
         adb_path: &PathBuf,
         addr: &str,
         shell_cmd: &str,
-    ) -> Option<(Child, ChildStdin, BufReader<std::process::ChildStdout>)> {
+    ) -> Option<(Child, std::process::ChildStdin, mpsc::Receiver<String>)> {
         let mut child = Command::new(adb_path)
             .args(["-s", addr, "shell", shell_cmd])
             .stdin(Stdio::piped())
@@ -45,9 +51,28 @@ impl TvEdgeSensor {
             .ok()?;
         let stdin = child.stdin.take()?;
         let stdout_raw = child.stdout.take()?;
-        let mut reader = BufReader::new(stdout_raw);
-        let mut first = String::new();
-        if reader.read_line(&mut first).unwrap_or(0) > 0 && first.trim().starts_with("READY") {
+
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout_raw);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(line.clone()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let first = rx
+            .recv_timeout(Duration::from_millis(EDGE_READY_TIMEOUT_MS))
+            .unwrap_or_default();
+        if first.trim().starts_with("READY") {
             let mut parts = first.split_whitespace();
             let _ = parts.next();
             if let (Some(Ok(w)), Some(Ok(h))) = (
@@ -59,8 +84,9 @@ impl TvEdgeSensor {
                     TV_SCREEN_H.store(h, Ordering::Relaxed);
                 }
             }
-            return Some((child, stdin, reader));
+            return Some((child, stdin, rx));
         }
+        drop(stdin);
         let _ = child.kill();
         let _ = child.wait();
         None
@@ -70,7 +96,7 @@ impl TvEdgeSensor {
         dev: &Arc<DeviceController>,
         adb_path: &PathBuf,
         addr: &str,
-        initial_side: &str,
+        initial_side: &'static str,
     ) -> Option<Self> {
         dev.ensure_jars_deployed();
         // 1. Try rootless com.android.shell overlay first (100% self-contained MiTVEdge.jar,
@@ -116,22 +142,49 @@ impl TvEdgeSensor {
             }
         };
 
-        let (child, stdin, mut reader) = started?;
+        let (child, mut stdin, lines_rx) = started?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_r = Arc::clone(&stop);
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+
+        // Dedicated async command writer so UI-thread `set_side()` NEVER blocks on a stalled ADB pipe.
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<EdgeSensorCmd>(16);
+        std::thread::spawn(move || {
+            let mut last_side: &'static str = initial_side;
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    EdgeSensorCmd::SetSide(side_cmd) => {
+                        if last_side == side_cmd {
+                            continue;
+                        }
+                        last_side = side_cmd;
+                        if stdin
+                            .write_all(format!("S {}\n", side_cmd).as_bytes())
+                            .is_err()
+                            || stdin.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                    EdgeSensorCmd::Quit => {
+                        let _ = stdin.write_all(b"Q\n");
+                        let _ = stdin.flush();
+                        break;
+                    }
+                }
+            }
+        });
 
         std::thread::spawn(move || {
-            let mut line = String::new();
-            while !stop_r.load(Ordering::Relaxed) {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => {
-                        if !stop_r.load(Ordering::Relaxed) {
+            while !stop_r.load(Ordering::Acquire) {
+                match lines_rx.recv() {
+                    Err(_) => {
+                        if !stop_r.load(Ordering::Acquire) {
                             diag_log!("EDGE", "MiTVEdge sensor stream ended unexpectedly");
                         }
                         break;
                     }
-                    Ok(_) => {
+                    Ok(line) => {
                         let t = line.trim();
                         if t == "L" {
                             TV_EDGE_ACTIVE.store(false, Ordering::Release);
@@ -151,39 +204,34 @@ impl TvEdgeSensor {
         });
 
         Some(Self {
-            child,
-            stdin,
+            child: child_arc,
+            cmd_tx,
             stop,
-            last_side: initial_side.to_string(),
         })
     }
 
-    pub(super) fn set_side(&mut self, side_cmd: &str) {
-        if self.last_side == side_cmd {
-            return;
-        }
-        self.last_side.clear();
-        self.last_side.push_str(side_cmd);
-        let _ = self.stdin.write_all(format!("S {}\n", side_cmd).as_bytes());
-        let _ = self.stdin.flush();
+    /// 100% non-blocking side sync safe to call directly on the UI thread.
+    pub(super) fn set_side(&self, side_cmd: &'static str) {
+        let _ = self.cmd_tx.try_send(EdgeSensorCmd::SetSide(side_cmd));
     }
 
-    pub(super) fn shutdown(mut self) {
+    pub(super) fn shutdown(self) {
         self.stop.store(true, Ordering::Release);
-        let _ = self.stdin.write_all(b"Q\n");
-        let _ = self.stdin.flush();
-        drop(self.stdin);
-        let deadline = Instant::now() + Duration::from_millis(300);
-        loop {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                break;
+        let _ = self.cmd_tx.try_send(EdgeSensorCmd::Quit);
+        let child_opt = self.child.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut child) = child_opt {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            loop {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
             }
-            if Instant::now() >= deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
         }
     }
 }
@@ -208,12 +256,12 @@ fn compute_primed_counts(err_r10k: i32, tv_span: i32, accel_x100: i32) -> i32 {
 /// followed immediately by `(0, sy)` packets in ONE single TCP write so all movement runs at
 /// exact linear `3.000x` acceleration (+/-1px accuracy across the full 1080p height on Frame 1!).
 pub(super) fn spawn_tv_cursor_edge_align(client: Arc<ScrcpyControlClient>, target_r10k: usize) {
-    let strip_side = TV_STRIP_SIDE.load(Ordering::Acquire);
-    if strip_side == TV_SIDE_NONE {
+    let strip_side = TvStripSide::from_u8(TV_STRIP_SIDE.load(Ordering::Acquire));
+    if strip_side == TvStripSide::None {
         return;
     }
     let target = target_r10k.min(10000) as i32;
-    let gen = TV_ALIGN_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let gen = TV_ALIGN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     ALIGN_USER_DX.store(0, Ordering::Relaxed);
     ALIGN_USER_DY.store(0, Ordering::Relaxed);
     TV_ALIGNING.store(true, Ordering::Release);
@@ -243,12 +291,14 @@ pub(super) fn spawn_tv_cursor_edge_align(client: Arc<ScrcpyControlClient>, targe
 
         let (dock_dx, dock_dy, pin_dx, pin_dy, nudge_dx, nudge_dy, horizontal_strip) =
             match strip_side {
-                TV_SIDE_RIGHT => (800, 0, 40, 0, -16, 0, false),
-                TV_SIDE_LEFT => (-800, 0, -40, 0, 16, 0, false),
-                TV_SIDE_BOTTOM => (0, 800, 0, 40, 0, -16, true),
-                TV_SIDE_TOP => (0, -800, 0, -40, 0, 16, true),
-                _ => {
-                    TV_ALIGNING.store(false, Ordering::Release);
+                TvStripSide::Right => (800, 0, 40, 0, -16, 0, false),
+                TvStripSide::Left => (-800, 0, -40, 0, 16, 0, false),
+                TvStripSide::Bottom => (0, 800, 0, 40, 0, -16, true),
+                TvStripSide::Top => (0, -800, 0, -40, 0, 16, true),
+                TvStripSide::None => {
+                    if TV_ALIGN_GEN.load(Ordering::Acquire) == gen {
+                        TV_ALIGNING.store(false, Ordering::Release);
+                    }
                     return;
                 }
             };
@@ -280,14 +330,16 @@ pub(super) fn spawn_tv_cursor_edge_align(client: Arc<ScrcpyControlClient>, targe
 
             // Fast path: cursor is ALREADY sitting on the edge at practically the exact same height!
             if err0.abs() <= 120 {
-                TV_EDGE_PUSH_ACCUM.store(0, Ordering::Relaxed);
-                TV_ENTER_GRACE_UNTIL
-                    .store(get_tick_count().wrapping_add(160), Ordering::Release);
-                TV_ALIGNING.store(false, Ordering::Release);
-                if !aborted() {
-                    let udx = ALIGN_USER_DX.swap(0, Ordering::Relaxed);
-                    let udy = ALIGN_USER_DY.swap(0, Ordering::Relaxed);
-                    client.send_mouse_burst(nudge_dx + udx, nudge_dy + udy);
+                if TV_ALIGN_GEN.load(Ordering::Acquire) == gen {
+                    TV_EDGE_PUSH_ACCUM.store(0, Ordering::Relaxed);
+                    TV_ENTER_GRACE_UNTIL
+                        .store(get_tick_count().wrapping_add(160), Ordering::Release);
+                    TV_ALIGNING.store(false, Ordering::Release);
+                    if !aborted() {
+                        let udx = ALIGN_USER_DX.swap(0, Ordering::Relaxed);
+                        let udy = ALIGN_USER_DY.swap(0, Ordering::Relaxed);
+                        client.send_mouse_burst(nudge_dx + udx, nudge_dy + udy);
+                    }
                 }
                 return;
             }
@@ -326,38 +378,42 @@ pub(super) fn spawn_tv_cursor_edge_align(client: Arc<ScrcpyControlClient>, targe
             }
         }
 
+        let mut sensor_responsive = !need_dock;
         if need_dock && !aborted() {
             let seq_d = TV_EDGE_SEQ.load(Ordering::Acquire);
             client.send_mouse_burst(dock_dx, dock_dy);
-            let _ = wait_edge_seq(seq_d, 160);
+            sensor_responsive = wait_edge_seq(seq_d, 160);
         }
 
-        // Closed-loop safety net (runs 0 iterations on normal primed hits; up to 2 if residual > 2.2%)
-        for _ in 0..2 {
-            if aborted() {
-                if TV_ALIGN_GEN.load(Ordering::Acquire) == gen {
-                    TV_ALIGNING.store(false, Ordering::Release);
+        // Closed-loop safety net (skip if sensor never confirmed docking, avoiding blind moves
+        // from stale TV_EDGE_RATIO and an extra 150ms of frozen raw mouse input!)
+        if sensor_responsive {
+            for _ in 0..2 {
+                if aborted() {
+                    if TV_ALIGN_GEN.load(Ordering::Acquire) == gen {
+                        TV_ALIGNING.store(false, Ordering::Release);
+                    }
+                    return;
                 }
-                return;
-            }
-            let cur = TV_EDGE_RATIO.load(Ordering::Relaxed) as i32;
-            let err = target - cur;
-            if err.abs() <= 220 {
-                break;
-            }
-            let corr = counts_for_err(err);
-            if corr == 0 {
-                break;
-            }
-            let seq_c = TV_EDGE_SEQ.load(Ordering::Acquire);
-            send_primed_axis(corr);
-            if wait_edge_seq(seq_c, 150) {
-                let landed = TV_EDGE_RATIO.load(Ordering::Relaxed) as i32;
-                if (target - landed).abs() > 220 && !aborted() {
-                    std::thread::sleep(Duration::from_millis(18));
+                let cur = TV_EDGE_RATIO.load(Ordering::Relaxed) as i32;
+                let err = target - cur;
+                if err.abs() <= 220 {
+                    break;
                 }
-            } else {
-                break;
+                let corr = counts_for_err(err);
+                if corr == 0 {
+                    break;
+                }
+                let seq_c = TV_EDGE_SEQ.load(Ordering::Acquire);
+                send_primed_axis(corr);
+                if wait_edge_seq(seq_c, 150) {
+                    let landed = TV_EDGE_RATIO.load(Ordering::Relaxed) as i32;
+                    if (target - landed).abs() > 220 && !aborted() {
+                        std::thread::sleep(Duration::from_millis(18));
+                    }
+                } else {
+                    break;
+                }
             }
         }
 

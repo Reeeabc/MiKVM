@@ -1,10 +1,6 @@
 use super::state::*;
-use crate::keymap::{KeyAction, MOD_ALT, MOD_CTRL, MOD_SHIFT};
-use crate::scrcpy_proto::{
-    android_metastate_from_held, vk_to_android_keycode, ACTION_DOWN, ACTION_UP, HMOD_LALT,
-    HMOD_LCTRL, HMOD_LSHIFT, HMOD_LWIN, HMOD_RALT, HMOD_RCTRL, HMOD_RSHIFT, HMOD_RWIN,
-    MOUSE_BTN_LEFT, MOUSE_BTN_RIGHT,
-};
+use crate::keymap::{KeyAction, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
+use crate::scrcpy_proto::{ACTION_DOWN, ACTION_UP, MOUSE_BTN_LEFT, MOUSE_BTN_RIGHT};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
@@ -15,6 +11,22 @@ use windows_sys::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+// Android KeyEvent.META_* masks
+const AMETA_SHIFT_ON: i32 = 0x0000_0001;
+const AMETA_ALT_ON: i32 = 0x0000_0002;
+const AMETA_ALT_LEFT_ON: i32 = 0x0000_0010;
+const AMETA_ALT_RIGHT_ON: i32 = 0x0000_0020;
+const AMETA_SHIFT_LEFT_ON: i32 = 0x0000_0040;
+const AMETA_SHIFT_RIGHT_ON: i32 = 0x0000_0080;
+const AMETA_CTRL_ON: i32 = 0x0000_1000;
+const AMETA_CTRL_LEFT_ON: i32 = 0x0000_2000;
+const AMETA_CTRL_RIGHT_ON: i32 = 0x0000_4000;
+const AMETA_META_ON: i32 = 0x0001_0000;
+const AMETA_META_LEFT_ON: i32 = 0x0002_0000;
+const AMETA_META_RIGHT_ON: i32 = 0x0004_0000;
+const AMETA_CAPS_LOCK_ON: i32 = 0x0010_0000;
+const AMETA_NUM_LOCK_ON: i32 = 0x0020_0000;
 
 const LLKHF_INJECTED_FLAG: u32 = 0x0000_0010;
 const LLKHF_EXTENDED_FLAG: u32 = 0x0000_0001;
@@ -238,18 +250,18 @@ pub(super) fn reset_dead_client_guard() {
 
 /// Verifies the TV control channel is still alive before low-level hooks swallow PC input.
 /// If dead while still in a TV-capturing mode, posts `WM_CONTROL_EXITED` immediately (once)
-/// and returns `false` so hooks pass mouse/keyboard events straight through to Windows.
+/// without doing any blocking lock or disk I/O inside the low-level hook.
 fn is_tv_channel_live_or_bail() -> bool {
     match GLOBAL_CLIENT.try_lock() {
         Ok(g) => match *g {
             Some(ref c) if c.is_alive() => true,
             _ => {
                 if !DEAD_CLIENT_NOTIFIED.swap(true, Ordering::AcqRel) {
-                    diag_log!("HOOK", "dead TV channel detected in hook; passing input to PC & triggering exit");
                     let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
                     if host != 0 {
                         unsafe {
-                            PostMessageW(host as HWND, WM_CONTROL_EXITED, 0, 0);
+                            // wParam = 1 signals hook-detected dead channel so UI thread logs it.
+                            PostMessageW(host as HWND, WM_CONTROL_EXITED, 1, 0);
                         }
                     }
                 }
@@ -355,13 +367,8 @@ pub fn handle_raw_input(lp: LPARAM) {
             let now = get_tick_count();
             let grace = TV_ENTER_GRACE_UNTIL.load(Ordering::Relaxed);
             if now.wrapping_sub(grace) < 0x8000_0000 {
-                let outward = match TV_STRIP_SIDE.load(Ordering::Relaxed) {
-                    TV_SIDE_RIGHT => dx,
-                    TV_SIDE_LEFT => -dx,
-                    TV_SIDE_BOTTOM => dy,
-                    TV_SIDE_TOP => -dy,
-                    _ => 0,
-                };
+                let outward = TvStripSide::from_u8(TV_STRIP_SIDE.load(Ordering::Relaxed))
+                    .outward_delta(dx, dy);
                 if outward > 0 {
                     let prev_ms = TV_EDGE_PUSH_LAST_MS.swap(now, Ordering::Relaxed);
                     if now.wrapping_sub(prev_ms) > PUSH_DECAY_MS {
@@ -387,6 +394,7 @@ pub fn handle_raw_input(lp: LPARAM) {
 }
 
 /// Used ONLY in TvStandby (where Windows handles modifiers natively).
+/// Includes `MOD_WIN` so `Win+Shift+S`, `Win+D`, `Win+Ctrl+D` never falsely match non-Win hotkeys.
 unsafe fn standby_mod_mask() -> u8 {
     let mut m = 0u8;
     if (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 {
@@ -397,6 +405,122 @@ unsafe fn standby_mod_mask() -> u8 {
     }
     if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
         m |= MOD_SHIFT;
+    }
+    if (GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0
+        || (GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0
+    {
+        m |= MOD_WIN;
+    }
+    m
+}
+
+/// Converts a Win32 Virtual-Key code + extended flag to Android KeyEvent keycode.
+fn vk_to_android_keycode(vk: u16, extended: bool) -> Option<i32> {
+    if (b'A' as u16..=b'Z' as u16).contains(&vk) {
+        return Some(29 + (vk - b'A' as u16) as i32); // KEYCODE_A = 29
+    }
+    if (b'0' as u16..=b'9' as u16).contains(&vk) {
+        return Some(7 + (vk - b'0' as u16) as i32); // KEYCODE_0 = 7
+    }
+    if (VK_NUMPAD0..=VK_NUMPAD9).contains(&vk) {
+        return Some(144 + (vk - VK_NUMPAD0) as i32); // KEYCODE_NUMPAD_0 = 144
+    }
+    if (VK_F1..=VK_F12).contains(&vk) {
+        return Some(131 + (vk - VK_F1) as i32); // KEYCODE_F1 = 131
+    }
+    let kc = match vk {
+        VK_RETURN => if extended { 160 } else { 66 }, // NUMPAD_ENTER : ENTER
+        VK_ESCAPE => 111,
+        VK_BACK => 67,      // KEYCODE_DEL
+        VK_DELETE => 112,   // KEYCODE_FORWARD_DEL
+        VK_TAB => 61,
+        VK_SPACE => 62,
+        VK_UP => 19,
+        VK_DOWN => 20,
+        VK_LEFT => 21,
+        VK_RIGHT => 22,
+        VK_HOME => 122,     // KEYCODE_MOVE_HOME
+        VK_END => 123,      // KEYCODE_MOVE_END
+        VK_PRIOR => 92,     // KEYCODE_PAGE_UP
+        VK_NEXT => 93,      // KEYCODE_PAGE_DOWN
+        VK_INSERT => 124,
+        VK_CAPITAL => 115,
+        VK_NUMLOCK => 143,
+        VK_SCROLL => 116,
+        VK_PAUSE => 121,
+        VK_SNAPSHOT => 120,
+        VK_APPS => 82,
+        VK_LSHIFT | VK_SHIFT => 59,
+        VK_RSHIFT => 60,
+        VK_LCONTROL | VK_CONTROL => 113,
+        VK_RCONTROL => 114,
+        VK_LMENU | VK_MENU => 57,
+        VK_RMENU => 58,
+        VK_LWIN => 117,
+        VK_RWIN => 118,
+        VK_OEM_MINUS => 69,
+        VK_OEM_PLUS => 70,
+        VK_OEM_4 => 71,     // [
+        VK_OEM_6 => 72,     // ]
+        VK_OEM_5 => 73,     // \
+        VK_OEM_1 => 74,     // ;
+        VK_OEM_7 => 75,     // '
+        VK_OEM_COMMA => 55, // ,
+        VK_OEM_PERIOD => 56,// .
+        VK_OEM_2 => 76,     // /
+        VK_OEM_3 => 68,     // `
+        VK_MULTIPLY => 155,
+        VK_ADD => 157,
+        VK_SUBTRACT => 156,
+        VK_DECIMAL => 158,
+        VK_DIVIDE => 154,
+        VK_VOLUME_UP => 24,
+        VK_VOLUME_DOWN => 25,
+        VK_VOLUME_MUTE => 164,
+        VK_MEDIA_PLAY_PAUSE => 85,
+        VK_MEDIA_STOP => 86,
+        VK_MEDIA_NEXT_TRACK => 87,
+        VK_MEDIA_PREV_TRACK => 88,
+        _ => return None,
+    };
+    Some(kc)
+}
+
+/// Computes Android KeyEvent metastate bitmask strictly from our own tracked held-modifier bits
+/// (isolated from Windows GetAsyncKeyState so a modifier held during PC->TV switch never leaks!).
+fn android_metastate_from_held(held: u16) -> i32 {
+    let mut m = 0i32;
+    if (held & HMOD_LSHIFT) != 0 {
+        m |= AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON;
+    }
+    if (held & HMOD_RSHIFT) != 0 {
+        m |= AMETA_SHIFT_ON | AMETA_SHIFT_RIGHT_ON;
+    }
+    if (held & HMOD_LCTRL) != 0 {
+        m |= AMETA_CTRL_ON | AMETA_CTRL_LEFT_ON;
+    }
+    if (held & HMOD_RCTRL) != 0 {
+        m |= AMETA_CTRL_ON | AMETA_CTRL_RIGHT_ON;
+    }
+    if (held & HMOD_LALT) != 0 {
+        m |= AMETA_ALT_ON | AMETA_ALT_LEFT_ON;
+    }
+    if (held & HMOD_RALT) != 0 {
+        m |= AMETA_ALT_ON | AMETA_ALT_RIGHT_ON;
+    }
+    if (held & HMOD_LWIN) != 0 {
+        m |= AMETA_META_ON | AMETA_META_LEFT_ON;
+    }
+    if (held & HMOD_RWIN) != 0 {
+        m |= AMETA_META_ON | AMETA_META_RIGHT_ON;
+    }
+    unsafe {
+        if (GetKeyState(VK_CAPITAL as i32) & 1) != 0 {
+            m |= AMETA_CAPS_LOCK_ON;
+        }
+        if (GetKeyState(VK_NUMLOCK as i32) & 1) != 0 {
+            m |= AMETA_NUM_LOCK_ON;
+        }
     }
     m
 }
@@ -758,5 +882,18 @@ mod tests {
         assert_eq!(decide_tv_keydown(true, None), TvKeydownDecision::SwallowOnly);
         // Normal TV typing forwards cleanly
         assert_eq!(decide_tv_keydown(false, None), TvKeydownDecision::ForwardToTv);
+    }
+
+    #[test]
+    fn vk_to_android_mapping_essentials() {
+        assert_eq!(vk_to_android_keycode(b'A' as u16, false), Some(29));
+        assert_eq!(vk_to_android_keycode(b'Z' as u16, false), Some(54));
+        assert_eq!(vk_to_android_keycode(b'0' as u16, false), Some(7));
+        assert_eq!(vk_to_android_keycode(VK_F12, false), Some(142));
+        assert_eq!(vk_to_android_keycode(VK_RETURN, false), Some(66));
+        assert_eq!(vk_to_android_keycode(VK_RETURN, true), Some(160));
+        assert_eq!(vk_to_android_keycode(VK_ESCAPE, false), Some(111));
+        assert_eq!(vk_to_android_keycode(VK_BACK, false), Some(67));
+        assert_eq!(vk_to_android_keycode(0xFFFF, false), None);
     }
 }

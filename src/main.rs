@@ -36,7 +36,8 @@ use crate::gdi::{create_tray_icon, GdipGuard};
 use crate::lan_scan::{apply_rediscovered_address, rediscover_xiaomi_tv};
 use crate::settings_ui::show_settings_window;
 use crate::takeover::{
-    current_mode, handle_raw_input, log_diag_snapshot_ui, TakeoverMode, TakeoverSession,
+    current_mode, handle_raw_input, is_channel_running, is_lid_open, is_recovering,
+    log_diag_snapshot_ui, ControlStarter, TakeoverMode, TakeoverSession,
     TIMER_DEFERRED_DISPLAY_RESTORE, WM_CONTROL_EXITED, WM_CONTROL_READY, WM_DIAG_SNAPSHOT,
     WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_RECOVERY_FAILED, WM_TRIGGER_RETURN_DP,
     WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
@@ -118,14 +119,160 @@ struct AppHost {
     hwnd: HWND,
     cfg: Arc<Mutex<AppConfig>>,
     dev: Arc<DeviceController>,
-    takeover: Arc<Mutex<TakeoverSession>>,
+    starter: ControlStarter,
     idle_icon: HICON,
     active_icon: HICON,
     lid_notify: HPOWERNOTIFY,
 }
 
+enum DeferredTakeoverEvent {
+    DisplayChanged,
+    Power(PowerEvent),
+    DeferredDisplayRestore,
+    ControlReady { prefer_standby: bool, generation: u32 },
+    ControlExited { from_hook: bool },
+    RecoveryFailed { notify: bool, generation: u32 },
+    DpReturned { generation: u32, from_recovery: bool },
+    ToggleFocus,
+    EdgeEnterTv(usize),
+    TvEdgeExit(usize),
+    TvClipboard(String),
+    SyncConfig,
+    Stop,
+    StartDpWatcher,
+    RestoreDisplayIfIdle,
+}
+
 thread_local! {
     static APP_HOST: RefCell<Option<AppHost>> = const { RefCell::new(None) };
+    // UI-thread-only TakeoverSession + re-entrant event queue: prevents same-thread SRWLOCK
+    // deadlock AND RefCell double-borrow aborts when SetDisplayConfig / SetForegroundWindow /
+    // ShowWindow synchronously deliver inter-thread SendMessages (WM_DISPLAYCHANGE, WM_POWERBROADCAST).
+    static TAKEOVER_UI: RefCell<Option<TakeoverSession>> = const { RefCell::new(None) };
+    static DEFERRED_TAKEOVER_EVENTS: RefCell<std::collections::VecDeque<DeferredTakeoverEvent>> =
+        const { RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
+    let mut queued = Some(initial);
+    loop {
+        let Some(ev) = queued.take().or_else(|| {
+            DEFERRED_TAKEOVER_EVENTS.with(|q| q.borrow_mut().pop_front())
+        }) else {
+            break;
+        };
+
+        let mut post_update_tray = false;
+        let mut post_refresh_silent = false;
+        let mut post_refresh_force = false;
+        let mut post_recovery_balloon = false;
+
+        let deferred = TAKEOVER_UI.with(|cell| {
+            let Ok(mut slot) = cell.try_borrow_mut() else {
+                return Some(ev);
+            };
+            if let Some(ref mut to) = *slot {
+                match ev {
+                    DeferredTakeoverEvent::DisplayChanged => {
+                        to.on_display_changed();
+                        post_update_tray = true;
+                    }
+                    DeferredTakeoverEvent::Power(pev) => {
+                        match pev {
+                            PowerEvent::LidChanged(lid) => to.on_lid_state_changed(lid),
+                            PowerEvent::Suspend => to.on_power_suspend_ui(),
+                            PowerEvent::Resume => {
+                                post_refresh_silent = to.on_power_resume_ui();
+                            }
+                        }
+                        post_update_tray = true;
+                    }
+                    DeferredTakeoverEvent::DeferredDisplayRestore => {
+                        to.on_deferred_display_restore_ui();
+                        post_update_tray = true;
+                    }
+                    DeferredTakeoverEvent::ControlReady { prefer_standby, generation } => {
+                        to.on_control_ready_ui(prefer_standby, generation);
+                        post_update_tray = true;
+                    }
+                    DeferredTakeoverEvent::ControlExited { from_hook } => {
+                        to.on_control_exited_ui(from_hook);
+                        post_update_tray = true;
+                    }
+                    DeferredTakeoverEvent::RecoveryFailed { notify, generation } => {
+                        if to.on_recovery_failed_ui(generation) {
+                            post_update_tray = true;
+                            post_recovery_balloon = notify;
+                            post_refresh_force = true;
+                        }
+                    }
+                    DeferredTakeoverEvent::DpReturned { generation, from_recovery } => {
+                        if to.on_dp_returned_ui(generation, from_recovery) {
+                            post_update_tray = true;
+                            post_refresh_silent = true;
+                        }
+                    }
+                    DeferredTakeoverEvent::ToggleFocus => {
+                        to.toggle_focus_ui();
+                        post_update_tray = true;
+                    }
+                    DeferredTakeoverEvent::EdgeEnterTv(ratio) => {
+                        to.on_edge_enter_tv_ui(ratio);
+                        post_update_tray = true;
+                    }
+                    DeferredTakeoverEvent::TvEdgeExit(ratio) => {
+                        to.on_tv_edge_exit_ui(ratio);
+                        post_update_tray = true;
+                    }
+                    DeferredTakeoverEvent::TvClipboard(text) => {
+                        to.on_tv_clipboard_ui(text);
+                    }
+                    DeferredTakeoverEvent::SyncConfig => {
+                        to.sync_config();
+                        post_update_tray = true;
+                    }
+                    DeferredTakeoverEvent::Stop => {
+                        to.stop();
+                        post_update_tray = true;
+                    }
+                    DeferredTakeoverEvent::StartDpWatcher => {
+                        to.start_dp_return_watcher();
+                    }
+                    DeferredTakeoverEvent::RestoreDisplayIfIdle => {
+                        to.restore_display_if_idle();
+                    }
+                }
+            }
+            None
+        });
+
+        if let Some(ev) = deferred {
+            // Re-entrant Win32 callback while an outer TakeoverSession call is in progress:
+            // queue and return immediately; the outer loop drains it right after dropping its borrow.
+            DEFERRED_TAKEOVER_EVENTS.with(|q| q.borrow_mut().push_back(ev));
+            return;
+        }
+
+        if post_update_tray {
+            update_tray_visual();
+        }
+        if post_recovery_balloon {
+            if let Some(hwnd) = with_host(|h| h.hwnd) {
+                unsafe {
+                    show_tray_balloon(
+                        hwnd,
+                        "MiKVM",
+                        "电视连接已断开，后台自动重连失败，可点击托盘重连",
+                    );
+                }
+            }
+        }
+        if post_refresh_force && is_flyout_visible() {
+            trigger_refresh(false);
+        } else if post_refresh_silent && is_flyout_visible() {
+            trigger_refresh(true);
+        }
+    }
 }
 
 fn with_host<F, R>(f: F) -> Option<R>
@@ -263,12 +410,12 @@ fn handle_source_switch_inner(explicit_src: Option<SignalSource>) {
         hide_flyout();
     }
 
-    let Some((hwnd, cfg, dev, takeover)) = with_host(|h| {
+    let Some((hwnd, cfg, dev, starter)) = with_host(|h| {
         (
             h.hwnd as usize,
             Arc::clone(&h.cfg),
             Arc::clone(&h.dev),
-            Arc::clone(&h.takeover),
+            h.starter.clone(),
         )
     }) else {
         BUSY.store(false, Ordering::Release);
@@ -276,10 +423,7 @@ fn handle_source_switch_inner(explicit_src: Option<SignalSource>) {
     };
 
     if explicit_src != Some(SignalSource::TvSystem) {
-        if let Ok(mut to) = takeover.lock() {
-            to.stop();
-        }
-        update_tray_visual();
+        dispatch_takeover_event(DeferredTakeoverEvent::Stop);
     }
 
     std::thread::spawn(move || {
@@ -298,7 +442,7 @@ fn handle_source_switch_inner(explicit_src: Option<SignalSource>) {
                 Ok(())
             };
             if src == SignalSource::TvSystem && auto_to {
-                let params = takeover.lock().map_err(|_| "无法准备键鼠接管")?.start_control_params();
+                let params = starter.start_control_params();
                 TakeoverSession::run_start_control_blocking(params, Some(&mut switch))
             } else {
                 switch(&dev.tv_address())
@@ -318,10 +462,7 @@ fn handle_source_switch_inner(explicit_src: Option<SignalSource>) {
             } else {
                 reason
             };
-            let msg = Box::into_raw(Box::new(text)) as LPARAM;
-            unsafe {
-                PostMessageW(hwnd as HWND, WM_SHOW_BALLOON, confirmed.is_none() as WPARAM, msg);
-            }
+            post_boxed_msg(hwnd as HWND, WM_SHOW_BALLOON, confirmed.is_none() as WPARAM, text);
         }
         BUSY.store(false, Ordering::Release);
     });
@@ -331,13 +472,13 @@ fn start_control_only() {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
-    let Some((hwnd, cfg, dev, takeover, addr)) = with_host(|h| {
+    let Some((hwnd, cfg, dev, starter, addr)) = with_host(|h| {
         let addr = h.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default();
         (
             h.hwnd as usize,
             Arc::clone(&h.cfg),
             Arc::clone(&h.dev),
-            Arc::clone(&h.takeover),
+            h.starter.clone(),
             addr,
         )
     }) else {
@@ -347,21 +488,19 @@ fn start_control_only() {
 
     std::thread::spawn(move || {
         if ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr) {
-            let params = takeover.lock().ok().map(|to| to.start_control_params());
-            if let Some(p) = params {
-                match TakeoverSession::run_start_control_blocking(p, None) {
-                    Ok(()) => unsafe {
-                        PostMessageW(
-                            hwnd as HWND,
-                            WM_SOURCE_CONFIRMED,
-                            SignalSource::TvSystem as WPARAM,
-                            1,
-                        );
-                    },
-                    Err(e) => {
-                        diag_log!("ERR", "control-only start failed: {}", e);
-                        post_boxed_msg(hwnd as HWND, WM_SHOW_BALLOON, 0, e);
-                    }
+            let params = starter.start_control_params();
+            match TakeoverSession::run_start_control_blocking(params, None) {
+                Ok(()) => unsafe {
+                    PostMessageW(
+                        hwnd as HWND,
+                        WM_SOURCE_CONFIRMED,
+                        SignalSource::TvSystem as WPARAM,
+                        1,
+                    );
+                },
+                Err(e) => {
+                    diag_log!("ERR", "control-only start failed: {}", e);
+                    post_boxed_msg(hwnd as HWND, WM_SHOW_BALLOON, 0, e);
                 }
             }
         } else {
@@ -387,26 +526,22 @@ fn ensure_tray_icon_added() -> bool {
 
 fn sync_tray_visual(force_add: bool) -> bool {
     let mode = current_mode();
+    let recovering = is_recovering();
     let info = with_host(|h| {
         let (dp_key, focus_key) = h
             .cfg
             .lock()
             .map(|c| (c.keymap.return_dp_label(), c.keymap.toggle_focus_label()))
             .unwrap_or_else(|_| ("Ctrl+Alt+D".to_string(), Some("Ctrl+Alt+S".to_string())));
-        let recovering = h
-            .takeover
-            .lock()
-            .map(|t| t.is_recovering())
-            .unwrap_or(false);
         let pc_lbl = h.dev.resolve_pc_source().short_label();
         let icon = if mode.is_tv_capturing() {
             h.active_icon
         } else {
             h.idle_icon
         };
-        (h.hwnd, icon, dp_key, focus_key, pc_lbl, recovering)
+        (h.hwnd, icon, dp_key, focus_key, pc_lbl)
     });
-    if let Some((hwnd, icon, dp_key, focus_key, pc_lbl, recovering)) = info {
+    if let Some((hwnd, icon, dp_key, focus_key, pc_lbl)) = info {
         let tip = if recovering {
             "MiKVM 网络波动，正在后台静默重连电视...".to_string()
         } else {
@@ -442,35 +577,27 @@ fn toggle_flyout_panel() {
     if was_just_hidden() {
         return;
     }
-    let (tv_hint, lid_open) = with_host(|h| {
-        let hint = h
-            .cfg
+    let tv_hint = with_host(|h| {
+        h.cfg
             .lock()
             .map(|c| c.tv_monitor_hint.clone())
-            .unwrap_or_else(|_| "Mi Monitor".to_string());
-        let lid = h.takeover.lock().map(|t| t.is_lid_open()).unwrap_or(true);
-        (hint, lid)
+            .unwrap_or_else(|_| "Mi Monitor".to_string())
     })
-    .unwrap_or_else(|| ("Mi Monitor".to_string(), true));
+    .unwrap_or_else(|| "Mi Monitor".to_string());
 
-    show_flyout_near_tray(current_mode().is_session_active(), &tv_hint, lid_open);
+    show_flyout_near_tray(current_mode().is_session_active(), &tv_hint, is_lid_open());
     trigger_refresh(true);
 }
 
 fn open_settings() {
-    let Some((cfg, dev, takeover)) = with_host(|h| {
-        (Arc::clone(&h.cfg), Arc::clone(&h.dev), Arc::clone(&h.takeover))
-    }) else {
+    let Some((cfg, dev)) = with_host(|h| (Arc::clone(&h.cfg), Arc::clone(&h.dev))) else {
         return;
     };
     show_settings_window(
         cfg,
         dev,
         move || {
-            if let Ok(mut to) = takeover.lock() {
-                to.sync_config();
-            }
-            update_tray_visual();
+            dispatch_takeover_event(DeferredTakeoverEvent::SyncConfig);
         },
         exit_app,
     );
@@ -480,11 +607,11 @@ fn exit_app() {
     if EXITING.swap(true, Ordering::AcqRel) {
         return;
     }
+    if let Some(mut to) = TAKEOVER_UI.with(|cell| cell.borrow_mut().take()) {
+        to.stop_for_exit();
+    }
     let host = APP_HOST.with(|cell| cell.borrow_mut().take());
     if let Some(h) = host {
-        if let Ok(mut to) = h.takeover.lock() {
-            to.stop_for_exit();
-        }
         h.dev.stop_daemon_now();
         unregister_lid_notification(h.lid_notify);
         unsafe {
@@ -498,15 +625,8 @@ fn exit_app() {
 
 unsafe fn show_right_click_menu(hwnd: HWND) {
     let mode = current_mode();
-    let (running, pc_lbl) = with_host(|h| {
-        let run = h
-            .takeover
-            .lock()
-            .map(|t| t.is_running() || t.is_recovering())
-            .unwrap_or(false);
-        (run, h.dev.resolve_pc_source().short_label())
-    })
-    .unwrap_or((false, "DP"));
+    let running = is_channel_running() || is_recovering();
+    let pc_lbl = with_host(|h| h.dev.resolve_pc_source().short_label()).unwrap_or("DP");
     let menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, IDM_OPEN, to_wide("打开控制面板").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -575,24 +695,12 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_DISPLAYCHANGE => {
-            let to_opt = with_host(|h| Arc::clone(&h.takeover));
-            if let Some(to) = to_opt {
-                if let Ok(mut g) = to.lock() {
-                    g.on_display_changed();
-                }
-            }
-            update_tray_visual();
+            dispatch_takeover_event(DeferredTakeoverEvent::DisplayChanged);
             0
         }
         WM_TIMER => {
             if wp == TIMER_DEFERRED_DISPLAY_RESTORE {
-                let to_opt = with_host(|h| Arc::clone(&h.takeover));
-                if let Some(to) = to_opt {
-                    if let Ok(mut g) = to.lock() {
-                        g.on_deferred_display_restore_ui();
-                    }
-                }
-                update_tray_visual();
+                dispatch_takeover_event(DeferredTakeoverEvent::DeferredDisplayRestore);
                 return 0;
             }
             if wp == TIMER_TRAY_RETRY {
@@ -608,23 +716,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_POWERBROADCAST => {
             if let Some(ev) = parse_power_broadcast(msg, wp, lp) {
-                let to_opt = with_host(|h| Arc::clone(&h.takeover));
-                let mut should_refresh = false;
-                if let Some(to) = to_opt {
-                    if let Ok(mut g) = to.lock() {
-                        match ev {
-                            PowerEvent::LidChanged(lid_open) => g.on_lid_state_changed(lid_open),
-                            PowerEvent::Suspend => g.on_power_suspend_ui(),
-                            PowerEvent::Resume => {
-                                should_refresh = g.on_power_resume_ui();
-                            }
-                        }
-                    }
-                }
-                update_tray_visual();
-                if should_refresh && is_flyout_visible() {
-                    trigger_refresh(true);
-                }
+                dispatch_takeover_event(DeferredTakeoverEvent::Power(ev));
             }
             1
         }
@@ -678,31 +770,11 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 IDM_TV => handle_source_click(SignalSource::TvSystem),
                 IDM_DP => handle_return_pc_click(),
                 IDM_TOGGLE_FOCUS => {
-                    let to_opt = with_host(|h| Arc::clone(&h.takeover));
-                    if let Some(to) = to_opt {
-                        if let Ok(mut g) = to.lock() {
-                            g.toggle_focus_ui();
-                        }
-                    }
-                    update_tray_visual();
+                    dispatch_takeover_event(DeferredTakeoverEvent::ToggleFocus);
                 }
                 IDM_TOGGLE_CTRL => {
-                    let to_opt = with_host(|h| Arc::clone(&h.takeover));
-                    let running = to_opt
-                        .as_ref()
-                        .and_then(|t| {
-                            t.lock()
-                                .ok()
-                                .map(|g| g.is_running() || g.is_recovering())
-                        })
-                        .unwrap_or(false);
-                    if running {
-                        if let Some(to) = to_opt {
-                            if let Ok(mut g) = to.lock() {
-                                g.stop();
-                            }
-                        }
-                        update_tray_visual();
+                    if is_channel_running() || is_recovering() {
+                        dispatch_takeover_event(DeferredTakeoverEvent::Stop);
                     } else {
                         start_control_only();
                     }
@@ -718,100 +790,49 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_TRIGGER_TOGGLE_FOCUS => {
-            let to_opt = with_host(|h| Arc::clone(&h.takeover));
-            if let Some(to) = to_opt {
-                if let Ok(mut g) = to.lock() {
-                    g.toggle_focus_ui();
-                }
-            }
-            update_tray_visual();
+            dispatch_takeover_event(DeferredTakeoverEvent::ToggleFocus);
             0
         }
         WM_EDGE_ENTER_TV => {
-            let to_opt = with_host(|h| Arc::clone(&h.takeover));
-            if let Some(to) = to_opt {
-                if let Ok(mut g) = to.lock() {
-                    g.on_edge_enter_tv_ui(wp);
-                }
-            }
-            update_tray_visual();
+            dispatch_takeover_event(DeferredTakeoverEvent::EdgeEnterTv(wp));
             0
         }
         WM_TV_EDGE_EXIT => {
-            let to_opt = with_host(|h| Arc::clone(&h.takeover));
-            if let Some(to) = to_opt {
-                if let Ok(mut g) = to.lock() {
-                    g.on_tv_edge_exit_ui(wp);
-                }
-            }
-            update_tray_visual();
+            dispatch_takeover_event(DeferredTakeoverEvent::TvEdgeExit(wp));
             0
         }
         WM_TV_CLIPBOARD => {
             if lp != 0 {
                 let text = Box::from_raw(lp as *mut String);
-                let to_opt = with_host(|h| Arc::clone(&h.takeover));
-                if let Some(to) = to_opt {
-                    if let Ok(mut g) = to.lock() {
-                        g.on_tv_clipboard_ui(*text);
-                    }
-                }
+                dispatch_takeover_event(DeferredTakeoverEvent::TvClipboard(*text));
             }
             0
         }
         WM_CONTROL_READY => {
-            let prefer_standby = wp != 0;
-            let to_opt = with_host(|h| Arc::clone(&h.takeover));
-            if let Some(to) = to_opt {
-                if let Ok(mut g) = to.lock() {
-                    g.on_control_ready_ui(prefer_standby, lp as u32);
-                }
-            }
-            update_tray_visual();
+            dispatch_takeover_event(DeferredTakeoverEvent::ControlReady {
+                prefer_standby: wp != 0,
+                generation: lp as u32,
+            });
             0
         }
         WM_CONTROL_EXITED => {
-            let to_opt = with_host(|h| Arc::clone(&h.takeover));
-            if let Some(to) = to_opt {
-                if let Ok(mut g) = to.lock() {
-                    g.on_control_exited_ui();
-                }
-            }
-            update_tray_visual();
+            dispatch_takeover_event(DeferredTakeoverEvent::ControlExited {
+                from_hook: wp != 0,
+            });
             0
         }
         WM_RECOVERY_FAILED => {
-            let notify = wp != 0;
-            let gen = lp as u32;
-            let matched = with_host(|h| Arc::clone(&h.takeover))
-                .and_then(|to| to.lock().ok().map(|mut g| g.on_recovery_failed_ui(gen)))
-                .unwrap_or(false);
-            if !matched {
-                return 0;
-            }
-            update_tray_visual();
-            if notify {
-                show_tray_balloon(
-                    hwnd,
-                    "MiKVM",
-                    "电视连接已断开，后台自动重连失败，可点击托盘重连",
-                );
-            }
-            if is_flyout_visible() {
-                trigger_refresh(false);
-            }
+            dispatch_takeover_event(DeferredTakeoverEvent::RecoveryFailed {
+                notify: wp != 0,
+                generation: lp as u32,
+            });
             0
         }
         WM_DP_RETURNED => {
-            let gen = wp as u32;
-            let matched = with_host(|h| Arc::clone(&h.takeover))
-                .and_then(|to| to.lock().ok().map(|mut g| g.on_dp_returned_ui(gen)))
-                .unwrap_or(false);
-            if matched {
-                update_tray_visual();
-                // A remote control may have selected a different HDMI input.
-                trigger_refresh(true);
-            }
+            dispatch_takeover_event(DeferredTakeoverEvent::DpReturned {
+                generation: wp as u32,
+                from_recovery: lp != 0,
+            });
             0
         }
         WM_STATUS_UPDATED => {
@@ -838,12 +859,10 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             // message, if any, was posted first by the same worker.
             STATUS_REVISION.fetch_add(1, Ordering::AcqRel);
             let src = source_from_wparam(wp);
-            if let Some((dev, takeover)) = with_host(|h| (Arc::clone(&h.dev), Arc::clone(&h.takeover))) {
+            if let Some(dev) = with_host(|h| Arc::clone(&h.dev)) {
                 let mode = current_mode();
                 if lp != 0 && mode.is_session_active() {
-                    if let Ok(to) = takeover.lock() {
-                        to.start_dp_return_watcher();
-                    }
+                    dispatch_takeover_event(DeferredTakeoverEvent::StartDpWatcher);
                 }
                 set_flyout_source(src, &dev.tv_address(), mode);
             }
@@ -861,6 +880,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_SHOW_BALLOON => {
+            dispatch_takeover_event(DeferredTakeoverEvent::RestoreDisplayIfIdle);
             if wp != 0 && is_flyout_visible() {
                 trigger_refresh(true);
             }
@@ -958,19 +978,23 @@ fn main() {
     let dark_tb = is_system_dark_mode();
     let idle_icon = create_tray_icon(false, dark_tb);
     let active_icon = create_tray_icon(true, dark_tb);
-    let takeover = Arc::new(Mutex::new(TakeoverSession::new(
+    let takeover = TakeoverSession::new(
         scrcpy_dir,
         Arc::clone(&cfg),
         Arc::clone(&dev),
         host_hwnd,
-    )));
+    );
+    let starter = takeover.starter();
+    TAKEOVER_UI.with(|c| {
+        *c.borrow_mut() = Some(takeover);
+    });
 
     APP_HOST.with(|c| {
         *c.borrow_mut() = Some(AppHost {
             hwnd: host_hwnd,
             cfg: Arc::clone(&cfg),
             dev: Arc::clone(&dev),
-            takeover: Arc::clone(&takeover),
+            starter,
             idle_icon,
             active_icon,
             lid_notify: 0,
@@ -984,7 +1008,6 @@ fn main() {
 
     let cfg_for_flyout = Arc::clone(&cfg);
     let dev_for_flyout = Arc::clone(&dev);
-    let takeover_for_flyout = Arc::clone(&takeover);
     create_flyout(initial_block_edge_fs, move |act| match act {
         FlyoutAction::SwitchSource(src) => handle_source_click(src),
         FlyoutAction::SetBacklight(v, commit) => dev_for_flyout.queue_backlight(v, commit),
@@ -1000,14 +1023,8 @@ fn main() {
         FlyoutAction::VisibilityChanged(vis) => {
             if vis {
                 dev_for_flyout.set_keep_warm(true);
-            } else {
-                let running = takeover_for_flyout
-                    .lock()
-                    .map(|t| t.is_running())
-                    .unwrap_or(false);
-                if !running {
-                    dev_for_flyout.set_keep_warm(false);
-                }
+            } else if !is_channel_running() {
+                dev_for_flyout.set_keep_warm(false);
             }
         }
         FlyoutAction::OpenSettings => open_settings(),

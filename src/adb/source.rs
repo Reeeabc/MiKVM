@@ -199,4 +199,43 @@ mod tests {
         assert!(!command_rejected(-1, "", "timeout"));
         assert!(!command_rejected(255, "", "closed"));
     }
+
+    #[test]
+    fn external_source_focus_detection() {
+        let dp_out = "  mCurrentFocus=Window{2872f13 u0 com.xiaomi.mitv.tvplayer/com.xiaomi.mitv.tvplayer.ExternalSourceActivity}\n";
+        assert_eq!(parse_focus(dp_out), Some(Focus::External));
+        let tv_out = "  mCurrentFocus=Window{1e2106e u0 app.orchard.tv/app.orchard.tv.MainActivity}\n";
+        assert_eq!(parse_focus(tv_out), Some(Focus::TV));
+        assert_eq!(parse_focus("mCurrentFocus=null\nmFocusedApp=null"), None);
+        assert_eq!(
+            parse_focus("mCurrentFocus=null\nmFocusedApp=ActivityRecord{u0 tv/Home}"),
+            Some(Focus::TV)
+        );
+        assert_eq!(parse_focus(""), None);
+    }
+
+    #[test]
+    fn history_and_secondary_displays_cannot_trigger_a_return() {
+        let other = "Display: mDisplayId=7 rootTasks=1\nmFocusedApp=ActivityRecord{ExternalSourceActivity}";
+        let tv = "Display: mDisplayId=0 rootTasks=1\nmCurrentFocus=Window{tv/Home}";
+        let history = "WINDOW MANAGER LAST ANR (dumpsys window lastanr)\nmCurrentFocus=Window{ExternalSourceActivity}";
+        assert!(FOCUS_PROBE.starts_with("dumpsys window displays |"));
+        assert_eq!(parse_focus(history), None);
+        assert_eq!(
+            parse_focus(&format!("{history}\nWINDOW MANAGER DISPLAY CONTENTS\n{tv}")),
+            Some(Focus::TV)
+        );
+        for sample in [format!("{other}\n{tv}"), format!("SRC=29\n{tv}\n{other}\nBL=50")] {
+            assert_eq!(parse_focus(&sample), Some(Focus::TV));
+        }
+        assert_eq!(parse_focus(other), None);
+        assert_eq!(
+            parse_focus("Display #0:\nmCurrentFocus=null\nmFocusedApp=ActivityRecord{ExternalSourceActivity}"),
+            Some(Focus::External)
+        );
+        assert_eq!(
+            parse_focus("mCurrentFocus=Window{A}\nmCurrentFocus=Window{ExternalSourceActivity}"),
+            None
+        );
+    }
 }
