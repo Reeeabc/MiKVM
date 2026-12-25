@@ -13,7 +13,7 @@
 #>
 param(
     [string]$AndroidSdk = $(if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }),
-    [string]$BuildToolsVersion = "",
+    [string]$BuildToolsVersion = "34.0.0",
     [int]$CompileSdk = 34,
     [Parameter(Mandatory = $true)]
     [string]$LibXposedApiJar,
@@ -59,20 +59,12 @@ if (-not $KeyPass) {
 
 $buildToolsRoot = Join-Path $AndroidSdk "build-tools"
 if (-not $BuildToolsVersion) {
-    $latestBt = Get-ChildItem -LiteralPath $buildToolsRoot -Directory |
-        Sort-Object {
-            $parsed = $null
-            if ([version]::TryParse(($_.Name -split '-')[0], [ref]$parsed)) {
-                $parsed
-            } else {
-                [version]"0.0"
-            }
-        } -Descending |
-        Select-Object -First 1
-    if (-not $latestBt) { throw "No build-tools found under $buildToolsRoot" }
-    $BuildToolsVersion = $latestBt.Name
+    $BuildToolsVersion = "34.0.0"
 }
 $btDir = Join-Path $buildToolsRoot $BuildToolsVersion
+if (-not (Test-Path -LiteralPath $btDir)) {
+    throw "Android SDK build-tools;$BuildToolsVersion not found at $btDir. Install pinned build-tools;$BuildToolsVersion (or pass -BuildToolsVersion explicitly)."
+}
 $androidJar = Join-Path $AndroidSdk "platforms\android-$CompileSdk\android.jar"
 if (-not (Test-Path -LiteralPath $androidJar)) {
     throw "android.jar not found: $androidJar"
@@ -108,14 +100,30 @@ try {
     )
 
     # 2. Compile Java source to Java 8 bytecode and desugar to DEX with D8 (minSdk 26)
+    #    Accepts either an official io.github.libxposed:api .aar or an extracted classes.jar.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $apiClasspath = (Resolve-Path -LiteralPath $LibXposedApiJar).Path
+    if ($apiClasspath.EndsWith(".aar", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $extractedApiJar = Join-Path $work "libxposed-api-classes.jar"
+        $aarZip = [System.IO.Compression.ZipFile]::OpenRead($apiClasspath)
+        try {
+            $jarEntry = $aarZip.GetEntry("classes.jar")
+            if (-not $jarEntry) { throw "classes.jar missing from AAR: $apiClasspath" }
+            $fsOut = [System.IO.File]::Create($extractedApiJar)
+            $inStream = $jarEntry.Open()
+            try { $inStream.CopyTo($fsOut) } finally { $inStream.Dispose(); $fsOut.Dispose() }
+        } finally {
+            $aarZip.Dispose()
+        }
+        $apiClasspath = $extractedApiJar
+    }
     $javaSrc = Join-Path $root "src\com\mitv\fcitx5tvfix\HookEntry.java"
-    Invoke-Checked "javac" @("--release", "8", "-cp", "$androidJar;$LibXposedApiJar", "-d", (Join-Path $work "classes"), $javaSrc)
+    Invoke-Checked "javac" @("--release", "8", "-cp", "$androidJar;$apiClasspath", "-d", (Join-Path $work "classes"), $javaSrc)
     $classFiles = @(Get-ChildItem -LiteralPath (Join-Path $work "classes") -Recurse -Filter "*.class" | ForEach-Object { $_.FullName })
     if ($classFiles.Count -eq 0) { throw "javac produced no .class files" }
-    Invoke-Checked $d8 (@("--min-api", "26", "--lib", $androidJar, "--lib", $LibXposedApiJar, "--output", (Join-Path $work "dex")) + $classFiles)
+    Invoke-Checked $d8 (@("--min-api", "26", "--lib", $androidJar, "--lib", $apiClasspath, "--output", (Join-Path $work "dex")) + $classFiles)
 
     # 3. Merge classes.dex and META-INF/xposed/* into unsigned APK
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::Open($unsignedApk, [System.IO.Compression.ZipArchiveMode]::Update)
     try {
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(

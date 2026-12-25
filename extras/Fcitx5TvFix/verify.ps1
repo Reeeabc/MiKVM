@@ -1,14 +1,21 @@
 <#
 .SYNOPSIS
     Verifies a prebuilt Fcitx5TvFix APK against pinned file SHA-256, pinned signing certificate
-    SHA-256 (v2/v3 via apksigner + v1 CMS), strict ZIP entry whitelist, exact Xposed metadata,
-    and source-to-APK rebuild parity (aapt2 manifest/resources + javac/d8 classes.dex).
+    SHA-256 (v1/v2/v3 via apksigner + v1 CMS), strict ZIP entry whitelist, exact Xposed metadata,
+    and reproducible source-to-APK rebuild parity using pinned Android SDK, JDK, and official
+    io.github.libxposed:api artifact.
 
 .EXAMPLE
     .\verify.ps1 `
       -ApkPath ".\Fcitx5TvFix-v1.0.1.apk" `
       -ExpectedApkSha256 "128a3105a2bea6a24e9d4268aa1ed34290cf4409c0593437b495b22d844517a7" `
-      -ExpectedCertSha256 "d822e2ff8f62fc7c71b16e019a746b71f81b8300f7bbdb275d6a08fa37291aad"
+      -ExpectedCertSha256 "d822e2ff8f62fc7c71b16e019a746b71f81b8300f7bbdb275d6a08fa37291aad" `
+      -LibXposedApiJar "path\to\api-101.0.1.aar" `
+      -ExpectedApiSha256 "31ef4bd9d8e783354c0706ec29e5bd421011e73d20dbb01e08e9cf2658ba6047" `
+      -BuildToolsVersion "34.0.0" `
+      -CompileSdk 34 `
+      -RequireJdkMajor 17 `
+      -RequireExactDex
 #>
 param(
     [string]$ApkPath = "",
@@ -17,10 +24,13 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ExpectedCertSha256,
     [string]$AndroidSdk = $(if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }),
-    [string]$BuildToolsVersion = "",
+    [string]$BuildToolsVersion = "34.0.0",
     [int]$CompileSdk = 34,
     [string]$LibXposedApiJar = "",
+    [string]$ExpectedApiSha256 = "",
     [string]$JavacPath = "",
+    [int]$RequireJdkMajor = 0,
+    [switch]$RequireExactDex,
     [switch]$StaticOnly
 )
 
@@ -62,7 +72,7 @@ function Get-BytesSha256Hex([byte[]]$Bytes) {
 function Read-ZipEntryBytes($Zip, [string]$EntryName) {
     $entry = $Zip.GetEntry($EntryName)
     if (-not $entry) {
-        throw "Required entry missing from APK: $EntryName"
+        throw "Required entry missing from archive: $EntryName"
     }
     $ms = New-Object System.IO.MemoryStream
     $stream = $entry.Open()
@@ -75,14 +85,11 @@ function Read-ZipEntryBytes($Zip, [string]$EntryName) {
     }
 }
 
-function Normalize-Aapt2Dump([string]$Text, [switch]$StripCompileSdkMeta) {
+function Normalize-Aapt2Dump([string]$Text) {
     $lines = ($Text -replace "`r`n", "`n") -split "`n"
     $filtered = foreach ($line in $lines) {
         $trimmed = $line.TrimEnd()
         if ($trimmed -match '^(?:Binary APK:|File:)') { continue }
-        if ($StripCompileSdkMeta -and $trimmed -match '^\s*A:\s*(?:android:)?(?:compileSdkVersion|compileSdkVersionCodename|platformBuildVersionCode|platformBuildVersionName)\b') {
-            continue
-        }
         $trimmed
     }
     return ($filtered -join "`n").Trim()
@@ -134,7 +141,7 @@ if ($expectedCertHash -notmatch '^[0-9a-f]{64}$') {
     throw "Invalid ExpectedCertSha256: $ExpectedCertSha256"
 }
 
-# 1. Parse source AndroidManifest.xml and module.prop
+# 1. Parse source AndroidManifest.xml
 $manifestPath = Join-Path $root "AndroidManifest.xml"
 [xml]$manifestXml = Get-Content -LiteralPath $manifestPath -Raw
 $androidNs = "http://schemas.android.com/apk/res/android"
@@ -242,40 +249,33 @@ if ($StaticOnly) {
     return
 }
 
-# 4. Locate Android SDK tools & JDK
+# 4. Enforce exact pinned Android SDK toolchain, official libxposed API artifact, and JDK
 if (-not $AndroidSdk -or -not (Test-Path -LiteralPath $AndroidSdk)) {
     throw "Android SDK not found. Set ANDROID_HOME or pass -AndroidSdk."
 }
-$buildToolsRoot = Join-Path $AndroidSdk "build-tools"
-if (-not $BuildToolsVersion) {
-    if (Test-Path -LiteralPath (Join-Path $buildToolsRoot "34.0.0")) {
-        $BuildToolsVersion = "34.0.0"
-    } else {
-        $latestBt = Get-ChildItem -LiteralPath $buildToolsRoot -Directory |
-            Sort-Object {
-                $parsed = $null
-                if ([version]::TryParse(($_.Name -split '-')[0], [ref]$parsed)) { $parsed } else { [version]"0.0" }
-            } -Descending |
-            Select-Object -First 1
-        if (-not $latestBt) { throw "No build-tools found under $buildToolsRoot" }
-        $BuildToolsVersion = $latestBt.Name
-    }
+if (-not $LibXposedApiJar -or -not (Test-Path -LiteralPath $LibXposedApiJar)) {
+    throw "Official libxposed API artifact (.aar or .jar) is required. Pass -LibXposedApiJar (e.g. io.github.libxposed:api:101.0.1)."
 }
-$btDir = Join-Path $buildToolsRoot $BuildToolsVersion
+$resolvedApiInput = (Resolve-Path -LiteralPath $LibXposedApiJar).Path
+if ($ExpectedApiSha256) {
+    $expectedApiHash = $ExpectedApiSha256.Trim().ToLowerInvariant()
+    if ($expectedApiHash -notmatch '^[0-9a-f]{64}$') {
+        throw "Invalid ExpectedApiSha256: $ExpectedApiSha256"
+    }
+    $actualApiHash = (Get-FileHash -LiteralPath $resolvedApiInput -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualApiHash -ne $expectedApiHash) {
+        throw "libxposed API SHA-256 mismatch for ${resolvedApiInput}: expected $expectedApiHash, got $actualApiHash"
+    }
+    Write-Host "[OK] Official libxposed API SHA-256 verified: $([System.IO.Path]::GetFileName($resolvedApiInput)) ($actualApiHash)"
+}
 
+$btDir = Join-Path $AndroidSdk "build-tools\$BuildToolsVersion"
+if (-not (Test-Path -LiteralPath $btDir)) {
+    throw "Pinned Android SDK build-tools;$BuildToolsVersion not found at $btDir. Install it via sdkmanager `"build-tools;$BuildToolsVersion`"."
+}
 $androidJar = Join-Path $AndroidSdk "platforms\android-$CompileSdk\android.jar"
-$usedFallbackSdk = $false
 if (-not (Test-Path -LiteralPath $androidJar)) {
-    $fallbackPlat = Get-ChildItem -LiteralPath (Join-Path $AndroidSdk "platforms") -Directory -Filter "android-*" |
-        Sort-Object {
-            $n = 0
-            if ([int]::TryParse(($_.Name -replace '^android-', ''), [ref]$n)) { $n } else { 0 }
-        } -Descending |
-        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "android.jar") } |
-        Select-Object -First 1
-    if (-not $fallbackPlat) { throw "No android.jar found under $AndroidSdk\platforms" }
-    $androidJar = Join-Path $fallbackPlat.FullName "android.jar"
-    $usedFallbackSdk = $true
+    throw "Pinned Android SDK platforms;android-$CompileSdk not found at $androidJar. Install it via sdkmanager `"platforms;android-$CompileSdk`"."
 }
 
 $aapt2 = Join-Path $btDir "aapt2.exe"
@@ -291,7 +291,11 @@ foreach ($tool in @($aapt2, $d8, $apksigner, $dexdump)) {
 $prevJavaHome = $env:JAVA_HOME
 $prevPath = $env:Path
 if (-not $JavacPath) {
-    if ($env:JAVA_HOME_17_X64 -and (Test-Path -LiteralPath (Join-Path $env:JAVA_HOME_17_X64 "bin\javac.exe"))) {
+    if ($RequireJdkMajor -eq 17 -and $env:JAVA_HOME_17_X64 -and (Test-Path -LiteralPath (Join-Path $env:JAVA_HOME_17_X64 "bin\javac.exe"))) {
+        $JavacPath = Join-Path $env:JAVA_HOME_17_X64 "bin\javac.exe"
+        $env:JAVA_HOME = $env:JAVA_HOME_17_X64
+        $env:Path = "$(Join-Path $env:JAVA_HOME_17_X64 'bin');$env:Path"
+    } elseif ($env:JAVA_HOME_17_X64 -and (Test-Path -LiteralPath (Join-Path $env:JAVA_HOME_17_X64 "bin\javac.exe"))) {
         $JavacPath = Join-Path $env:JAVA_HOME_17_X64 "bin\javac.exe"
         $env:JAVA_HOME = $env:JAVA_HOME_17_X64
         $env:Path = "$(Join-Path $env:JAVA_HOME_17_X64 'bin');$env:Path"
@@ -302,15 +306,24 @@ if (-not $JavacPath) {
     }
 }
 
+$javacVer = (Invoke-CheckedCapture $JavacPath @("-version")).Trim()
+if ($RequireJdkMajor -gt 0 -and ($javacVer -notmatch "\b$RequireJdkMajor\.")) {
+    throw "Pinned JDK $RequireJdkMajor required, but resolved '$JavacPath' reports '$javacVer'"
+}
+Write-Host "[OK] Pinned toolchain verified: $javacVer | build-tools $BuildToolsVersion | android-$CompileSdk"
+
 $work = Join-Path $root "_verify_tmp"
 if (Test-Path -LiteralPath $work) {
     Remove-Item -LiteralPath $work -Recurse -Force
 }
-New-Item -ItemType Directory -Path "$work\res_flat", "$work\stubs_src\io\github\libxposed\api", "$work\stubs_classes", "$work\classes", "$work\dex" -Force | Out-Null
+New-Item -ItemType Directory -Path "$work\res_flat", "$work\classes", "$work\dex" -Force | Out-Null
 
 try {
-    # 5. Full cryptographic signature & certificate fingerprint verification via apksigner
+    # 5. Full cryptographic signature & certificate fingerprint verification via apksigner (v1 + v2 + v3)
     $signOut = Invoke-CheckedCapture $apksigner @("verify", "--verbose", "--print-certs", $resolvedApk)
+    if ($signOut -notmatch '(?m)^Verified using v1 scheme \(JAR signing\): true\s*$') {
+        throw "APK failed v1 signature verification:`n$signOut"
+    }
     if ($signOut -notmatch '(?m)^Verified using v2 scheme \(APK Signature Scheme v2\): true\s*$') {
         throw "APK failed v2 signature verification:`n$signOut"
     }
@@ -325,9 +338,9 @@ try {
     if ($apkSignerCert -ne $expectedCertHash) {
         throw "apksigner certificate SHA-256 mismatch: expected $expectedCertHash, got $apkSignerCert"
     }
-    Write-Host "[OK] apksigner v2/v3 verified with pinned cert SHA-256: $apkSignerCert (build-tools $BuildToolsVersion)"
+    Write-Host "[OK] apksigner v1/v2/v3 verified with pinned cert SHA-256: $apkSignerCert"
 
-    # 6. Verify manifest badging and source resource/manifest rebuild parity via aapt2
+    # 6. Verify manifest badging and exact source resource/manifest rebuild parity via aapt2
     $badging = Invoke-CheckedCapture $aapt2 @("dump", "badging", $resolvedApk)
     $expectedPkgLine = "package: name='$pkgName' versionCode='$verCode' versionName='$verName'"
     if (-not $badging.Contains($expectedPkgLine)) {
@@ -347,8 +360,8 @@ try {
         (Join-Path $work "res_flat\resources.zip")
     ) | Out-Null
 
-    $shippedXml = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "xmltree", "--file", "AndroidManifest.xml", $resolvedApk)) -StripCompileSdkMeta:$usedFallbackSdk
-    $rebuiltXml = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "xmltree", "--file", "AndroidManifest.xml", $rebuiltResApk)) -StripCompileSdkMeta:$usedFallbackSdk
+    $shippedXml = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "xmltree", "--file", "AndroidManifest.xml", $resolvedApk))
+    $rebuiltXml = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "xmltree", "--file", "AndroidManifest.xml", $rebuiltResApk))
     if ($shippedXml -ne $rebuiltXml) {
         throw "Shipped AndroidManifest.xml differs from source rebuild!"
     }
@@ -359,84 +372,17 @@ try {
     }
     Write-Host "[OK] Source AndroidManifest.xml & resources.arsc rebuild parity verified"
 
-    # 7. Rebuild HookEntry.java -> classes.dex and verify parity against shipped classes.dex
-    $apiJarPath = $LibXposedApiJar
-    if (-not $apiJarPath) {
-        $stubDir = Join-Path $work "stubs_src\io\github\libxposed\api"
-        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-        [System.IO.File]::WriteAllText((Join-Path $stubDir "XposedInterface.java"), @"
-package io.github.libxposed.api;
-
-import java.lang.reflect.Executable;
-
-public interface XposedInterface {
-    interface Chain {
-        Object getThisObject();
-        Object getArg(int index);
-        Object proceed() throws Throwable;
-    }
-
-    @FunctionalInterface
-    interface Hooker {
-        Object intercept(Chain chain) throws Throwable;
-    }
-
-    interface HookHandle {}
-
-    interface HookBuilder {
-        HookHandle intercept(Hooker hooker);
-    }
-
-    HookBuilder hook(Executable origin);
-    void log(int priority, String tag, String msg);
-    void log(int priority, String tag, String msg, Throwable tr);
-}
-"@, $utf8NoBom)
-        [System.IO.File]::WriteAllText((Join-Path $stubDir "XposedModuleInterface.java"), @"
-package io.github.libxposed.api;
-
-public interface XposedModuleInterface {
-    interface ModuleLoadedParam {
-        String getProcessName();
-    }
-
-    interface PackageReadyParam {
-        String getPackageName();
-        ClassLoader getClassLoader();
-    }
-
-    default void onModuleLoaded(ModuleLoadedParam param) {}
-    default void onPackageReady(PackageReadyParam param) {}
-}
-"@, $utf8NoBom)
-        [System.IO.File]::WriteAllText((Join-Path $stubDir "XposedModule.java"), @"
-package io.github.libxposed.api;
-
-import java.lang.reflect.Executable;
-
-public abstract class XposedModule implements XposedInterface, XposedModuleInterface {
-    public XposedModule() {}
-
-    @Override
-    public HookBuilder hook(Executable origin) {
-        throw new UnsupportedOperationException();
-    }
-
-    @Override
-    public void log(int priority, String tag, String msg) {
-        throw new UnsupportedOperationException();
-    }
-
-    @Override
-    public void log(int priority, String tag, String msg, Throwable tr) {
-        throw new UnsupportedOperationException();
-    }
-}
-"@, $utf8NoBom)
-        $stubFiles = @(Get-ChildItem -LiteralPath $stubDir -Filter "*.java" | ForEach-Object { $_.FullName })
-        Invoke-CheckedCapture $JavacPath (@("--release", "8", "-d", (Join-Path $work "stubs_classes")) + $stubFiles) | Out-Null
-        $apiJarPath = Join-Path $work "libxposed-api-101-stubs.jar"
-        [System.IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $work "stubs_classes"), $apiJarPath)
+    # 7. Rebuild HookEntry.java -> classes.dex against the official libxposed API artifact
+    $apiJarPath = $resolvedApiInput
+    if ($resolvedApiInput.EndsWith(".aar", [System.StringComparison]::OrdinalIgnoreCase)) {
+        $apiJarPath = Join-Path $work "libxposed-api-classes.jar"
+        $aarZip = [System.IO.Compression.ZipFile]::OpenRead($resolvedApiInput)
+        try {
+            $jarBytes = Read-ZipEntryBytes $aarZip "classes.jar"
+            [System.IO.File]::WriteAllBytes($apiJarPath, $jarBytes)
+        } finally {
+            $aarZip.Dispose()
+        }
     }
 
     $javaSrc = Join-Path $root "src\com\mitv\fcitx5tvfix\HookEntry.java"
@@ -457,10 +403,11 @@ public abstract class XposedModule implements XposedInterface, XposedModuleInter
     } else {
         $shippedDisasm = Normalize-DexDump (Invoke-CheckedCapture $dexdump @("-d", $shippedDexPath))
         $rebuiltDisasm = Normalize-DexDump (Invoke-CheckedCapture $dexdump @("-d", $rebuiltDexPath))
-        if (-not $shippedDisasm.Contains("Class descriptor: Lcom/mitv/fcitx5tvfix/HookEntry;")) {
-            throw "Shipped classes.dex is missing HookEntry class!"
+        $disasmEqual = ($shippedDisasm -eq $rebuiltDisasm) -and $shippedDisasm.Contains("Class descriptor: Lcom/mitv/fcitx5tvfix/HookEntry;")
+        if ($RequireExactDex) {
+            throw "Strict classes.dex byte-for-byte mismatch (shipped=$shippedDexHash rebuilt=$rebuiltDexHash; normalized_disasm_equal=$disasmEqual)!"
         }
-        if ($shippedDisasm -ne $rebuiltDisasm) {
+        if (-not $disasmEqual) {
             throw "Shipped classes.dex disassembly differs from rebuilt HookEntry.java (shipped=$shippedDexHash rebuilt=$rebuiltDexHash)!"
         }
         Write-Host "[OK] Source classes.dex normalized bytecode parity verified (shipped=$shippedDexHash rebuilt=$rebuiltDexHash)"

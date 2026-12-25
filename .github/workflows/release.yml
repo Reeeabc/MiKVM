@@ -16,6 +16,10 @@ env:
   FCITX5_APK: Fcitx5TvFix-v1.0.1.apk
   FCITX5_APK_SHA256: 128a3105a2bea6a24e9d4268aa1ed34290cf4409c0593437b495b22d844517a7
   FCITX5_CERT_SHA256: d822e2ff8f62fc7c71b16e019a746b71f81b8300f7bbdb275d6a08fa37291aad
+  FCITX5_BUILD_TOOLS: 34.0.0
+  FCITX5_COMPILE_SDK: 34
+  LIBXPOSED_API_VERSION: 101.0.1
+  LIBXPOSED_API_AAR_SHA256: 31ef4bd9d8e783354c0706ec29e5bd421011e73d20dbb01e08e9cf2658ba6047
 
 jobs:
   build-windows:
@@ -94,14 +98,53 @@ jobs:
           if ($unexpected.Count) { throw "Unexpected DLL imports: $($unexpected -join ', ')" }
           Write-Host "Verified MiKVM imports: $($imports -join ', ')"
 
-      - name: Verify Fcitx5TvFix APK signature, cert fingerprint & source parity
+      - name: Verify Fcitx5TvFix APK signature, cert fingerprint & byte-for-byte source parity
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+          if (-not $sdk -or -not (Test-Path -LiteralPath $sdk)) {
+            throw "ANDROID_HOME / ANDROID_SDK_ROOT not available on runner"
+          }
+          $btVer = $env:FCITX5_BUILD_TOOLS
+          $sdkApi = $env:FCITX5_COMPILE_SDK
+          $missingPkgs = @()
+          if (-not (Test-Path -LiteralPath (Join-Path $sdk "build-tools\$btVer"))) {
+            $missingPkgs += "build-tools;$btVer"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $sdk "platforms\android-$sdkApi\android.jar"))) {
+            $missingPkgs += "platforms;android-$sdkApi"
+          }
+          if ($missingPkgs.Count -gt 0) {
+            $sdkMgr = Join-Path $sdk "cmdline-tools\latest\bin\sdkmanager.bat"
+            if (-not (Test-Path -LiteralPath $sdkMgr)) {
+              throw "Pinned Android SDK packages missing ($($missingPkgs -join ', ')) and sdkmanager not found at $sdkMgr"
+            }
+            Write-Host "Installing pinned Android SDK packages: $($missingPkgs -join ', ')"
+            $yes = ("y`n" * 20)
+            $yes | & $sdkMgr --sdk_root="$sdk" @missingPkgs
+          }
+
+          $apiVer = $env:LIBXPOSED_API_VERSION
+          $apiDir = Join-Path $PWD "dist\libxposed"
+          New-Item -ItemType Directory -Force -Path $apiDir | Out-Null
+          $aarPath = Join-Path $apiDir "api-$apiVer.aar"
+          $aarUrl = "https://repo1.maven.org/maven2/io/github/libxposed/api/$apiVer/api-$apiVer.aar"
+          Write-Host "Downloading pinned official libxposed API $apiVer..."
+          Invoke-WebRequest -Uri $aarUrl -OutFile $aarPath -UseBasicParsing
+
           & extras/Fcitx5TvFix/verify.ps1 `
             -ApkPath "extras/Fcitx5TvFix/$env:FCITX5_APK" `
             -ExpectedApkSha256 $env:FCITX5_APK_SHA256 `
-            -ExpectedCertSha256 $env:FCITX5_CERT_SHA256
+            -ExpectedCertSha256 $env:FCITX5_CERT_SHA256 `
+            -AndroidSdk $sdk `
+            -BuildToolsVersion $btVer `
+            -CompileSdk ([int]$sdkApi) `
+            -LibXposedApiJar $aarPath `
+            -ExpectedApiSha256 $env:LIBXPOSED_API_AAR_SHA256 `
+            -RequireJdkMajor 17 `
+            -RequireExactDex
 
       - name: Fetch pinned official scrcpy (Windows 64-bit) & verify SHA-256
         shell: pwsh

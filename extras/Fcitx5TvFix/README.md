@@ -21,24 +21,38 @@
   ```text
   128a3105a2bea6a24e9d4268aa1ed34290cf4409c0593437b495b22d844517a7
   ```
-- 安装前可用 Android SDK `apksigner` 或同目录 [verify.ps1](verify.ps1)（CI 每次构建均强制执行）独立核验签名证书、条目白名单与源码重建一致性：
+- **锁定可复现构建工具链**（本地与 CI 共用）：
+  - JDK **17**（`javac --release 8`）
+  - Android SDK **`platforms;android-34`** + **`build-tools;34.0.0`**
+  - 官方 **`io.github.libxposed:api:101.0.1`**（`api-101.0.1.aar` SHA-256：`31ef4bd9d8e783354c0706ec29e5bd421011e73d20dbb01e08e9cf2658ba6047`）
+- 安装前可用 Android SDK `apksigner` 或同目录 [verify.ps1](verify.ps1)（CI 每次构建均以 `-RequireJdkMajor 17 -RequireExactDex` 强制执行）核验 v1/v2/v3 签名证书、条目白名单、Manifest/资源与 **`classes.dex` 逐字节源码重建一致**：
   ```powershell
   apksigner verify --verbose --print-certs Fcitx5TvFix-v1.0.1.apk
-  .\verify.ps1 -ExpectedApkSha256 "128a3105a2bea6a24e9d4268aa1ed34290cf4409c0593437b495b22d844517a7" -ExpectedCertSha256 "d822e2ff8f62fc7c71b16e019a746b71f81b8300f7bbdb275d6a08fa37291aad"
+  .\verify.ps1 `
+    -ExpectedApkSha256 "128a3105a2bea6a24e9d4268aa1ed34290cf4409c0593437b495b22d844517a7" `
+    -ExpectedCertSha256 "d822e2ff8f62fc7c71b16e019a746b71f81b8300f7bbdb275d6a08fa37291aad" `
+    -LibXposedApiJar "path\to\api-101.0.1.aar" `
+    -ExpectedApiSha256 "31ef4bd9d8e783354c0706ec29e5bd421011e73d20dbb01e08e9cf2658ba6047" `
+    -BuildToolsVersion "34.0.0" -CompileSdk 34 -RequireJdkMajor 17 -RequireExactDex
   ```
-- 从 GitHub Releases 下载的产物还附带 SLSA 构建溯源证明，可通过 GitHub CLI 核验：
+- 从 GitHub Releases 下载的产物还附带 SLSA 构建溯源证明，核验时建议一并约束发布工作流与对应标签（证明该产物确实出自本仓库 `release.yml` 工作流；独立签名根仍以上方固定证书指纹为准）：
   ```powershell
-  gh attestation verify Fcitx5TvFix-v1.0.1.apk --repo Reeeabc/MiKVM
+  gh attestation verify Fcitx5TvFix-v1.0.1.apk `
+    --repo Reeeabc/MiKVM `
+    --signer-workflow Reeeabc/MiKVM/.github/workflows/release.yml `
+    --source-ref refs/tags/v2.3.5
   ```
 
 ## 自行编译（Windows PowerShell）
 ```powershell
 .\build.ps1 `
   -AndroidSdk "D:\Android\Sdk" `
-  -LibXposedApiJar "D:\libs\api-101.jar" `
+  -BuildToolsVersion "34.0.0" `
+  -CompileSdk 34 `
+  -LibXposedApiJar "D:\libs\api-101.0.1.aar" `
   -Keystore "path\to\release.jks" `
   -KeyAlias "fcitx5tv" `
-  -StorePass "<store-pass>"
+  -StorePass $env:FCITX5_STORE_PASS
 ```
 > 提示：Android 14（HyperOS TV）要求启用 APK Signature Scheme v2/v3（`apksigner`），请勿仅用 `jarsigner`（v1）签名；若覆盖升级现有已安装版本，需使用同一签名密钥。
 
