@@ -46,7 +46,7 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
    │
    ├─► 拖动背光/音量滑块（或长按亮度 +/- 快捷键）
    │      ├─ flyout.rs 按 35ms 节流发最新值（按下立即发第一帧）
-   │      ├─ adb.rs 单工作队列 coalescing（只保留最新目标值，杜绝并发堆积）
+   │      ├─ adb/daemon.rs 单工作队列 coalescing（只保留最新目标值，杜绝并发堆积）
    │      └─ 经 stdin 写入 "B <v>\n" 或 "V <v>\n" -> 电视端内存反射直写（实测 6–9 ms）
    │
    ├─► 松开滑块（或亮度快捷键停止 450ms 后）
@@ -88,7 +88,7 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
   - 每次切入电视按需将电脑新剪贴板推送至电视（跳过含密码管理器隐私标记的剪贴板），电视复制文本时通过 `DEV_TYPE_CLIPBOARD` 自动同步回电脑。
 - **切源确认与接管顺序**
   - 开启自动接管时，若没有仍可使用的电脑屏幕，先准备控制通道再发 HOME。若另有可见电脑屏幕，先切到电视，确认后再检查能否复用连接。通道已断开时重新建立连接，失败时可从托盘重试。新会话在确认切源后才启用输入捕获和显示布局变更。关闭自动接管时直接切源。
-  - [source.rs](../src/adb/source.rs) 只发一次切源命令，随后在限定时间内读回实际焦点。外接输入还要核对配置的输入编号。状态刷新、恢复和监听共用 [parse_focus](../src/adb.rs)，读取 `dumpsys window displays` 的默认屏幕，排除历史 ANR 和虚拟副屏。焦点为空或不明确时，当前信号源保持未知。状态查询成功读到的外接输入编号仍可更新自动回切缓存。
+  - [source.rs](../src/adb/source.rs) 只发一次切源命令，随后在限定时间内读回实际焦点。外接输入还要核对配置的输入编号。状态刷新、恢复和监听共用 [parse_focus](../src/adb/source.rs)，读取 `dumpsys window displays` 的默认屏幕，排除历史 ANR 和虚拟副屏。焦点为空或不明确时，当前信号源保持未知。状态查询成功读到的外接输入编号仍可更新自动回切缓存。
   - `shell,v2` 必须收到完整退出包。若命令发出后连接中断，避免通过 `adb.exe` 重放。切源结果由读回确认。
   - [接管连接模块](../src/takeover/connect.rs) 在同一把锁下处理控制通道的发布和断线判定。收到延迟的 `WM_CONTROL_EXITED` 时，若现有连接可用就忽略该消息。否则先取消尚未完成的接管任务，再释放输入并开始恢复。
 - **文件部署与启动诊断**
@@ -190,7 +190,7 @@ Key.Power=Ctrl+Alt+P
 
 ## 5. 发布检查清单
 
-1. 在 Windows 上运行 `cargo test --locked`（默认执行 128 项单元与接缝状态机测试，跳过 3 项桌面集成测试以防静默改动本机剪贴板或注入按键），并在干净桌面环境运行 `cargo test --locked --test win32_integration -- --ignored --test-threads=1`（共 3 项串行 Win32 桌面集成测试），确认全部通过、零警告。运行 `cargo build --release --locked`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前依次跑通单元测试与显式启用的串行 Win32 桌面集成测试，用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，验证 ComCtl32 v6 和 PerMonitorV2 清单，校验标签与 `Cargo.toml`/`assets/app.manifest`/`extras/scoop/mikvm.json` 版本一致，对锁定版本的 `scrcpy` 压缩包校验 SHA-256，并通过 `extras/Fcitx5TvFix/verify.ps1` 以锁定工具链（Eclipse Temurin `17.0.14+7` + `build-tools;34.0.0` + `android-34` + 官方 `io.github.libxposed:api:101.0.1` AAR）强制核验预编译 APK 的固定 SHA-256、v1/v2/v3 签名证书指纹、ZIP 条目白名单及全部未签名载荷（`AndroidManifest.xml`/`resources.arsc`/`classes.dex`/`META-INF/xposed/*`）逐字节源码重建一致性。
+1. 在 Windows 上运行 `cargo test --locked`（默认执行 129 项单元与接缝状态机测试，跳过 3 项桌面集成测试以防静默改动本机剪贴板或注入按键），并在干净桌面环境运行 `cargo test --locked --test win32_integration -- --ignored --test-threads=1`（共 3 项串行 Win32 桌面集成测试），确认全部通过、零警告。运行 `cargo build --release --locked`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前依次跑通单元测试与显式启用的串行 Win32 桌面集成测试，用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，验证 ComCtl32 v6 和 PerMonitorV2 清单，校验标签与 `Cargo.toml`/`assets/app.manifest`/`extras/scoop/mikvm.json` 版本一致，对锁定版本的 `scrcpy` 压缩包校验 SHA-256，并通过 `extras/Fcitx5TvFix/verify.ps1` 以锁定工具链（Eclipse Temurin `17.0.14+7` + `build-tools;34.0.0` + `android-34` + 官方 `io.github.libxposed:api:101.0.1` AAR）强制核验预编译 APK 的固定 SHA-256、v1/v2/v3 签名证书指纹、ZIP 条目白名单及全部未签名载荷（`AndroidManifest.xml`/`resources.arsc`/`classes.dex`/`META-INF/xposed/*`）逐字节源码重建一致性。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`*.log.old`、`HANDOFF.md`、`.handoffs/`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`Cargo.lock`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
 4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将在独立受控的 `release` job 中自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，生成 SLSA 构建溯源证明（`actions/attest-build-provenance`），并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.1.apk` 与 `SHA256SUMS.txt`。

@@ -70,7 +70,7 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows unit tests (128) + serial Win32 desktop integration tests (3), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
+│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows unit tests (129) + serial Win32 desktop integration tests (3), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
 ├── tests/
 │   └── win32_integration.rs       # Independent serial opt-in (#[ignore]) Win32 desktop integration suite (--ignored --test-threads=1): real clipboard privacy filtering (with non-plain clipboard clobber guard), real MiKVM.exe apply_update.ps1 ready-handshake E2E (25s bounded timeout), and WH_KEYBOARD_LL + SendInput smoke test
 └── src/
