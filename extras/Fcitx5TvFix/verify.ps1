@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
     Verifies a prebuilt Fcitx5TvFix APK against pinned file SHA-256, pinned signing certificate
-    SHA-256 (v1/v2/v3 via apksigner + v1 CMS), strict ZIP entry whitelist, exact Xposed metadata,
-    and reproducible source-to-APK rebuild parity using pinned Android SDK, JDK, and official
-    io.github.libxposed:api artifact.
+    SHA-256 (v1/v2/v3 via apksigner + v1 CMS), strict ZIP entry whitelist, and reproducible
+    byte-for-byte source-to-APK rebuild parity for all 6 unsigned payload entries
+    (AndroidManifest.xml, resources.arsc, classes.dex, META-INF/xposed/*).
 
 .EXAMPLE
     .\verify.ps1 `
@@ -14,8 +14,8 @@
       -ExpectedApiSha256 "31ef4bd9d8e783354c0706ec29e5bd421011e73d20dbb01e08e9cf2658ba6047" `
       -BuildToolsVersion "34.0.0" `
       -CompileSdk 34 `
-      -RequireJdkMajor 17 `
-      -RequireExactDex
+      -RequireJdkVersion "17.0.14" `
+      -RequireExactPayload
 #>
 param(
     [string]$ApkPath = "",
@@ -29,8 +29,8 @@ param(
     [string]$LibXposedApiJar = "",
     [string]$ExpectedApiSha256 = "",
     [string]$JavacPath = "",
-    [int]$RequireJdkMajor = 0,
-    [switch]$RequireExactDex,
+    [string]$RequireJdkVersion = "",
+    [switch]$RequireExactPayload,
     [switch]$StaticOnly
 )
 
@@ -183,6 +183,8 @@ $requiredEntries = @(
     "META-INF/xposed/java_init.list",
     "META-INF/MANIFEST.MF"
 )
+$shippedManifestBytes = $null
+$shippedResBytes = $null
 $shippedDexBytes = $null
 $zip = [System.IO.Compression.ZipFile]::OpenRead($resolvedApk)
 try {
@@ -239,6 +241,8 @@ try {
     }
     Write-Host "[OK] v1 CMS certificate SHA-256 verified: $v1CertHash ($($cms.Certificates[0].Subject))"
 
+    $shippedManifestBytes = Read-ZipEntryBytes $zip "AndroidManifest.xml"
+    $shippedResBytes = Read-ZipEntryBytes $zip "resources.arsc"
     $shippedDexBytes = Read-ZipEntryBytes $zip "classes.dex"
 } finally {
     $zip.Dispose()
@@ -291,24 +295,30 @@ foreach ($tool in @($aapt2, $d8, $apksigner, $dexdump)) {
 $prevJavaHome = $env:JAVA_HOME
 $prevPath = $env:Path
 if (-not $JavacPath) {
-    if ($RequireJdkMajor -eq 17 -and $env:JAVA_HOME_17_X64 -and (Test-Path -LiteralPath (Join-Path $env:JAVA_HOME_17_X64 "bin\javac.exe"))) {
-        $JavacPath = Join-Path $env:JAVA_HOME_17_X64 "bin\javac.exe"
-        $env:JAVA_HOME = $env:JAVA_HOME_17_X64
-        $env:Path = "$(Join-Path $env:JAVA_HOME_17_X64 'bin');$env:Path"
+    # Prefer active JAVA_HOME (e.g. explicitly configured by actions/setup-java) before runner defaults.
+    if ($env:JAVA_HOME -and (Test-Path -LiteralPath (Join-Path $env:JAVA_HOME "bin\javac.exe"))) {
+        $JavacPath = Join-Path $env:JAVA_HOME "bin\javac.exe"
+        $env:Path = "$(Join-Path $env:JAVA_HOME 'bin');$env:Path"
     } elseif ($env:JAVA_HOME_17_X64 -and (Test-Path -LiteralPath (Join-Path $env:JAVA_HOME_17_X64 "bin\javac.exe"))) {
         $JavacPath = Join-Path $env:JAVA_HOME_17_X64 "bin\javac.exe"
         $env:JAVA_HOME = $env:JAVA_HOME_17_X64
         $env:Path = "$(Join-Path $env:JAVA_HOME_17_X64 'bin');$env:Path"
-    } elseif ($env:JAVA_HOME -and (Test-Path -LiteralPath (Join-Path $env:JAVA_HOME "bin\javac.exe"))) {
-        $JavacPath = Join-Path $env:JAVA_HOME "bin\javac.exe"
     } else {
         $JavacPath = "javac"
+    }
+} else {
+    $javacBinDir = [System.IO.Path]::GetDirectoryName((Resolve-Path -LiteralPath $JavacPath).Path)
+    if ($javacBinDir) {
+        $env:Path = "$javacBinDir;$env:Path"
     }
 }
 
 $javacVer = (Invoke-CheckedCapture $JavacPath @("-version")).Trim()
-if ($RequireJdkMajor -gt 0 -and ($javacVer -notmatch "\b$RequireJdkMajor\.")) {
-    throw "Pinned JDK $RequireJdkMajor required, but resolved '$JavacPath' reports '$javacVer'"
+if ($RequireJdkVersion) {
+    $reqVerEsc = [regex]::Escape($RequireJdkVersion.Trim())
+    if ($javacVer -notmatch "^javac\s+$reqVerEsc(?:\.|\b|$)") {
+        throw "Pinned JDK version '$RequireJdkVersion' required, but resolved '$JavacPath' reports '$javacVer'"
+    }
 }
 Write-Host "[OK] Pinned toolchain verified: $javacVer | build-tools $BuildToolsVersion | android-$CompileSdk"
 
@@ -340,7 +350,7 @@ try {
     }
     Write-Host "[OK] apksigner v1/v2/v3 verified with pinned cert SHA-256: $apkSignerCert"
 
-    # 6. Verify manifest badging and exact source resource/manifest rebuild parity via aapt2
+    # 6. Verify manifest badging and source AndroidManifest.xml & resources.arsc rebuild parity via aapt2
     $badging = Invoke-CheckedCapture $aapt2 @("dump", "badging", $resolvedApk)
     $expectedPkgLine = "package: name='$pkgName' versionCode='$verCode' versionName='$verName'"
     if (-not $badging.Contains($expectedPkgLine)) {
@@ -360,17 +370,39 @@ try {
         (Join-Path $work "res_flat\resources.zip")
     ) | Out-Null
 
-    $shippedXml = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "xmltree", "--file", "AndroidManifest.xml", $resolvedApk))
-    $rebuiltXml = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "xmltree", "--file", "AndroidManifest.xml", $rebuiltResApk))
-    if ($shippedXml -ne $rebuiltXml) {
-        throw "Shipped AndroidManifest.xml differs from source rebuild!"
+    $rebuiltResZip = [System.IO.Compression.ZipFile]::OpenRead($rebuiltResApk)
+    try {
+        $rebuiltManifestBytes = Read-ZipEntryBytes $rebuiltResZip "AndroidManifest.xml"
+        $rebuiltResBytes = Read-ZipEntryBytes $rebuiltResZip "resources.arsc"
+    } finally {
+        $rebuiltResZip.Dispose()
     }
-    $shippedRes = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "resources", $resolvedApk))
-    $rebuiltRes = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "resources", $rebuiltResApk))
-    if ($shippedRes -ne $rebuiltRes) {
-        throw "Shipped resources.arsc differs from source rebuild!"
+
+    $shippedManifestHash = Get-BytesSha256Hex $shippedManifestBytes
+    $rebuiltManifestHash = Get-BytesSha256Hex $rebuiltManifestBytes
+    $shippedResHash = Get-BytesSha256Hex $shippedResBytes
+    $rebuiltResHash = Get-BytesSha256Hex $rebuiltResBytes
+
+    if ($shippedManifestHash -eq $rebuiltManifestHash -and $shippedResHash -eq $rebuiltResHash) {
+        Write-Host "[OK] Source AndroidManifest.xml ($rebuiltManifestHash) & resources.arsc ($rebuiltResHash) matched BYTE-FOR-BYTE"
+    } else {
+        $shippedXml = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "xmltree", "--file", "AndroidManifest.xml", $resolvedApk))
+        $rebuiltXml = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "xmltree", "--file", "AndroidManifest.xml", $rebuiltResApk))
+        $shippedRes = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "resources", $resolvedApk))
+        $rebuiltRes = Normalize-Aapt2Dump (Invoke-CheckedCapture $aapt2 @("dump", "resources", $rebuiltResApk))
+        $xmlEqual = ($shippedXml -eq $rebuiltXml)
+        $resEqual = ($shippedRes -eq $rebuiltRes)
+        if ($RequireExactPayload) {
+            throw "Strict manifest/resources byte-for-byte mismatch (manifest shipped=$shippedManifestHash rebuilt=$rebuiltManifestHash dump_equal=$xmlEqual; resources shipped=$shippedResHash rebuilt=$rebuiltResHash dump_equal=$resEqual)!"
+        }
+        if (-not $xmlEqual) {
+            throw "Shipped AndroidManifest.xml differs from source rebuild!"
+        }
+        if (-not $resEqual) {
+            throw "Shipped resources.arsc differs from source rebuild!"
+        }
+        Write-Host "[OK] Source AndroidManifest.xml & resources.arsc aapt2 dump parity verified"
     }
-    Write-Host "[OK] Source AndroidManifest.xml & resources.arsc rebuild parity verified"
 
     # 7. Rebuild HookEntry.java -> classes.dex against the official libxposed API artifact
     $apiJarPath = $resolvedApiInput
@@ -404,7 +436,7 @@ try {
         $shippedDisasm = Normalize-DexDump (Invoke-CheckedCapture $dexdump @("-d", $shippedDexPath))
         $rebuiltDisasm = Normalize-DexDump (Invoke-CheckedCapture $dexdump @("-d", $rebuiltDexPath))
         $disasmEqual = ($shippedDisasm -eq $rebuiltDisasm) -and $shippedDisasm.Contains("Class descriptor: Lcom/mitv/fcitx5tvfix/HookEntry;")
-        if ($RequireExactDex) {
+        if ($RequireExactPayload) {
             throw "Strict classes.dex byte-for-byte mismatch (shipped=$shippedDexHash rebuilt=$rebuiltDexHash; normalized_disasm_equal=$disasmEqual)!"
         }
         if (-not $disasmEqual) {
