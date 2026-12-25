@@ -6,7 +6,7 @@ use super::{DeviceController, MIN_BACKLIGHT};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -145,6 +145,135 @@ trait SliderBackend {
     fn sync_backlight(&mut self, val: i32);
 }
 
+/// Single-owner lock-free cache pairing a 56-bit monotonic write epoch with an 8-bit
+/// backlight value (`0..=100`, or `BL_UNSET = 0xFF`).
+///
+/// Authoritative writes (UI slider drag, hotkey step, and worker step commit) advance the epoch
+/// via CAS. Background status probes snapshot `epoch()` before querying the TV and commit via
+/// `store_probe_if_fresh()`, atomically rejecting stale readouts with zero TOCTOU window.
+pub(super) struct BacklightCache {
+    packed: AtomicU64,
+}
+
+impl BacklightCache {
+    const BL_UNSET: u8 = 0xFF;
+    const EPOCH_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
+
+    fn new() -> Self {
+        Self {
+            packed: AtomicU64::new(Self::BL_UNSET as u64),
+        }
+    }
+
+    fn unpack(raw: u64) -> (u64, Option<i32>) {
+        let epoch = raw >> 8;
+        let byte = (raw & 0xFF) as u8;
+        let val = if byte <= 100 { Some(byte as i32) } else { None };
+        (epoch, val)
+    }
+
+    fn pack(epoch: u64, val: Option<i32>) -> u64 {
+        let byte = match val {
+            Some(v) if (0..=100).contains(&v) => v as u8,
+            _ => Self::BL_UNSET,
+        };
+        ((epoch & Self::EPOCH_MASK) << 8) | (byte as u64)
+    }
+
+    fn epoch(&self) -> u64 {
+        self.packed.load(Ordering::Acquire) >> 8
+    }
+
+    fn load(&self) -> Option<i32> {
+        Self::unpack(self.packed.load(Ordering::Acquire)).1
+    }
+
+    fn record_user_write(&self, val: i32) -> u64 {
+        let clamped = val.clamp(0, 100);
+        let mut cur = self.packed.load(Ordering::Acquire);
+        loop {
+            let next_epoch = (cur >> 8).wrapping_add(1) & Self::EPOCH_MASK;
+            let next = Self::pack(next_epoch, Some(clamped));
+            match self.packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next_epoch,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn bump_epoch(&self) -> u64 {
+        let mut cur = self.packed.load(Ordering::Acquire);
+        loop {
+            let (_, cur_val) = Self::unpack(cur);
+            let next_epoch = (cur >> 8).wrapping_add(1) & Self::EPOCH_MASK;
+            let next = Self::pack(next_epoch, cur_val);
+            match self.packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next_epoch,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Commits a worker-computed backlight value only if no newer UI write/step superseded
+    /// `expected_epoch`. Advances the epoch on success so in-flight status probes sampled
+    /// before the worker finished writing cannot clobber the committed value.
+    fn commit_worker_write(&self, expected_epoch: u64, val: i32) -> Option<u64> {
+        let clamped = val.clamp(0, 100);
+        let mut cur = self.packed.load(Ordering::Acquire);
+        loop {
+            let (cur_epoch, _) = Self::unpack(cur);
+            if cur_epoch != expected_epoch {
+                return None;
+            }
+            let next_epoch = cur_epoch.wrapping_add(1) & Self::EPOCH_MASK;
+            let next = Self::pack(next_epoch, Some(clamped));
+            match self.packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(next_epoch),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Commits a background probe reading only if the write epoch still equals `probe_epoch`.
+    /// Returns the authoritative backlight level (`val` when fresh, or the newer cached
+    /// user value when superseded by a concurrent drag/hotkey step).
+    fn store_probe_if_fresh(&self, val: i32, probe_epoch: u64) -> i32 {
+        let clamped = val.clamp(0, 100);
+        let mut cur = self.packed.load(Ordering::Acquire);
+        loop {
+            let (cur_epoch, cur_val) = Self::unpack(cur);
+            if cur_epoch != probe_epoch {
+                return cur_val.unwrap_or(clamped);
+            }
+            let next = Self::pack(cur_epoch, Some(clamped));
+            match self.packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return clamped,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
 struct SliderLoopState {
     last_activity: Instant,
     pending_bl_sync: Option<(i32, Instant)>,
@@ -163,8 +292,9 @@ impl SliderLoopState {
     fn run_task(
         &mut self,
         task: SliderQueue,
+        mut task_epoch: u64,
         keep_warm: &AtomicBool,
-        cached_bl: &AtomicI32,
+        cached_bl: &BacklightCache,
         ops: &mut impl SliderBackend,
     ) {
         if task.stop_daemon {
@@ -179,18 +309,14 @@ impl SliderLoopState {
         }
 
         if task.step_bl_delta != 0 {
-            let mut cur = cached_bl.load(Ordering::Relaxed);
-            if !(0..=100).contains(&cur) {
-                if let Some(bl) = ops.read_backlight_fallback() {
-                    cur = bl;
-                    cached_bl.store(bl, Ordering::Relaxed);
-                }
-            }
-            if !(0..=100).contains(&cur) {
-                cur = 50;
-            }
+            let cur = cached_bl
+                .load()
+                .or_else(|| ops.read_backlight_fallback())
+                .unwrap_or(50);
             let next = (cur + task.step_bl_delta).clamp(MIN_BACKLIGHT, 100);
-            cached_bl.store(next, Ordering::Relaxed);
+            if let Some(new_epoch) = cached_bl.commit_worker_write(task_epoch, next) {
+                task_epoch = new_epoch;
+            }
             self.last_bl_used_mtk = ops.write_backlight(next);
             if self.last_bl_used_mtk {
                 self.pending_bl_sync =
@@ -204,6 +330,7 @@ impl SliderLoopState {
         if let Some(v) = task.backlight {
             // Cancel any stale hotkey-scheduled sync so an older level cannot overwrite a live drag.
             self.pending_bl_sync = None;
+            let _ = cached_bl.commit_worker_write(task_epoch, v);
             self.last_bl_used_mtk = ops.write_backlight(v);
             self.last_activity = ops.now();
         }
@@ -247,7 +374,7 @@ pub(super) struct DaemonSliderHub {
     daemon_backoff: Mutex<Option<(String, Instant)>>,
     keep_warm: AtomicBool,
     daemon_fail_logged: AtomicBool,
-    cached_bl: AtomicI32,
+    cached_bl: BacklightCache,
     queue: Mutex<SliderQueue>,
     cv: Condvar,
     worker_started: AtomicBool,
@@ -262,15 +389,19 @@ impl DaemonSliderHub {
             daemon_backoff: Mutex::new(None),
             keep_warm: AtomicBool::new(false),
             daemon_fail_logged: AtomicBool::new(false),
-            cached_bl: AtomicI32::new(-1),
+            cached_bl: BacklightCache::new(),
             queue: Mutex::new(SliderQueue::default()),
             cv: Condvar::new(),
             worker_started: AtomicBool::new(false),
         }
     }
 
-    pub(super) fn cache_backlight(&self, val: i32) {
-        self.cached_bl.store(val, Ordering::Relaxed);
+    pub(super) fn backlight_epoch(&self) -> u64 {
+        self.cached_bl.epoch()
+    }
+
+    pub(super) fn cache_backlight_if_fresh(&self, val: i32, probe_epoch: u64) -> i32 {
+        self.cached_bl.store_probe_if_fresh(val, probe_epoch)
     }
 
     fn is_backed_off(&self, addr: &str, now: Instant) -> bool {
@@ -352,13 +483,15 @@ impl DaemonSliderHub {
 
     pub(super) fn queue_backlight(dev: &Arc<DeviceController>, val: i32, commit_sync: bool) {
         let v = val.clamp(MIN_BACKLIGHT, 100);
-        dev.daemon_hub.cached_bl.store(v, Ordering::Relaxed);
         Self::ensure_worker(dev);
         if let Ok(mut q) = dev.daemon_hub.queue.lock() {
+            dev.daemon_hub.cached_bl.record_user_write(v);
             q.backlight = Some(v);
             if commit_sync {
                 q.sync_backlight = Some(v);
             }
+        } else {
+            dev.daemon_hub.cached_bl.record_user_write(v);
         }
         dev.daemon_hub.cv.notify_one();
     }
@@ -375,20 +508,21 @@ impl DaemonSliderHub {
     pub(super) fn queue_step_backlight(dev: &Arc<DeviceController>, delta: i32) {
         Self::ensure_worker(dev);
         if let Ok(mut q) = dev.daemon_hub.queue.lock() {
+            dev.daemon_hub.cached_bl.bump_epoch();
             q.step_bl_delta += delta;
+        } else {
+            dev.daemon_hub.cached_bl.bump_epoch();
         }
         dev.daemon_hub.cv.notify_one();
     }
 
     /// Reads backlight & volume in ~15ms if `MiTVDaemon` is already warm.
-    pub(super) fn try_query_warm_status(&self) -> (Option<i32>, Option<i32>) {
+    pub(super) fn try_query_warm_status(&self, probe_epoch: u64) -> (Option<i32>, Option<i32>) {
         if let Ok(mut g) = self.daemon.lock() {
             if let Some(ref mut d) = *g {
                 if let Some(resp) = d.send_cmd("G") {
                     let (bl, vol) = parse_daemon_get_reply(&resp);
-                    if let Some(bl) = bl {
-                        self.cached_bl.store(bl, Ordering::Relaxed);
-                    }
+                    let bl = bl.map(|b| self.cached_bl.store_probe_if_fresh(b, probe_epoch));
                     return (bl, vol);
                 } else {
                     self.clear_daemon_locked(&mut g);
@@ -628,7 +762,7 @@ impl DaemonSliderHub {
         let mut backend = LiveSliderBackend { hub: self, dev };
 
         loop {
-            let task = {
+            let (task, task_epoch) = {
                 let mut q = match self.queue.lock() {
                     Ok(g) => g,
                     Err(_) => return,
@@ -646,10 +780,10 @@ impl DaemonSliderHub {
                     };
                     q = guard_after;
                 }
-                std::mem::take(&mut *q)
+                (std::mem::take(&mut *q), self.cached_bl.epoch())
             };
 
-            state.run_task(task, &self.keep_warm, &self.cached_bl, &mut backend);
+            state.run_task(task, task_epoch, &self.keep_warm, &self.cached_bl, &mut backend);
         }
     }
 }
@@ -788,7 +922,7 @@ mod tests {
         assert_eq!(q.sync_backlight, Some(42));
         assert_eq!(q.volume, Some(67));
         assert_eq!(q.step_bl_delta, 7);
-        assert_eq!(dev.daemon_hub.cached_bl.load(Ordering::Relaxed), 42);
+        assert_eq!(dev.daemon_hub.cached_bl.load(), Some(42));
 
         // MIN_BACKLIGHT floor applies on 0%
         dev.queue_backlight(0, false);
@@ -800,7 +934,7 @@ mod tests {
     #[test]
     fn slider_loop_pending_bl_sync_schedules_cancels_on_drag_and_fires_on_deadline() {
         let t0 = Instant::now();
-        let cached_bl = AtomicI32::new(-1);
+        let cached_bl = BacklightCache::new();
         let keep_warm = AtomicBool::new(false);
         let mut state = SliderLoopState::new(t0);
         let mut ops = FakeSliderBackend::new(t0, true, Some(40));
@@ -809,17 +943,19 @@ mod tests {
         ops.write_bl_latency = Duration::from_millis(600);
 
         // 1. Hotkey step (+15 from fallback 40 -> 55) via MTK schedules pending_bl_sync at +450ms post-write.
+        let ep1 = cached_bl.bump_epoch();
         state.run_task(
             SliderQueue {
                 step_bl_delta: 15,
                 ..Default::default()
             },
+            ep1,
             &keep_warm,
             &cached_bl,
             &mut ops,
         );
         let t_after_write = t0 + Duration::from_millis(600);
-        assert_eq!(cached_bl.load(Ordering::Relaxed), 55);
+        assert_eq!(cached_bl.load(), Some(55));
         assert_eq!(ops.writes_bl, vec![55]);
         assert!(ops.syncs_bl.is_empty());
         assert_eq!(
@@ -833,36 +969,52 @@ mod tests {
 
         // 2. Wakeup before deadline does NOT sync yet and does NOT idle-shutdown daemon.
         ops.now = t_after_write + Duration::from_millis(200);
-        state.run_task(SliderQueue::default(), &keep_warm, &cached_bl, &mut ops);
+        state.run_task(
+            SliderQueue::default(),
+            cached_bl.epoch(),
+            &keep_warm,
+            &cached_bl,
+            &mut ops,
+        );
         assert!(ops.syncs_bl.is_empty());
         assert_eq!(ops.clear_calls, 0);
 
         // 3. Wakeup at deadline fires sync_backlight(55) and clears pending_bl_sync.
         let t_sync = t_after_write + Duration::from_millis(STEP_BL_SYNC_DELAY_MS);
         ops.now = t_sync;
-        state.run_task(SliderQueue::default(), &keep_warm, &cached_bl, &mut ops);
+        state.run_task(
+            SliderQueue::default(),
+            cached_bl.epoch(),
+            &keep_warm,
+            &cached_bl,
+            &mut ops,
+        );
         assert_eq!(ops.syncs_bl, vec![55]);
         assert_eq!(state.pending_bl_sync, None);
 
         // 4. Another hotkey step schedules pending_bl_sync, then live slider drag cancels it.
         let t2 = t_sync + Duration::from_millis(50);
         ops.now = t2;
+        let ep4 = cached_bl.bump_epoch();
         state.run_task(
             SliderQueue {
                 step_bl_delta: -10,
                 ..Default::default()
             },
+            ep4,
             &keep_warm,
             &cached_bl,
             &mut ops,
         );
         assert!(state.pending_bl_sync.is_some());
         ops.now = t2 + Duration::from_millis(10);
+        let ep_drag = cached_bl.record_user_write(80);
         state.run_task(
             SliderQueue {
                 backlight: Some(80),
                 ..Default::default()
             },
+            ep_drag,
             &keep_warm,
             &cached_bl,
             &mut ops,
@@ -878,6 +1030,7 @@ mod tests {
                 sync_backlight: Some(80),
                 ..Default::default()
             },
+            cached_bl.epoch(),
             &keep_warm,
             &cached_bl,
             &mut ops,
@@ -886,12 +1039,14 @@ mod tests {
 
         ops.mtk_mode = false;
         ops.now = t2 + Duration::from_millis(30);
+        let ep5 = cached_bl.record_user_write(60);
         state.run_task(
             SliderQueue {
                 backlight: Some(60),
                 sync_backlight: Some(60),
                 ..Default::default()
             },
+            ep5,
             &keep_warm,
             &cached_bl,
             &mut ops,
@@ -903,10 +1058,22 @@ mod tests {
         let t_idle = t2 + Duration::from_millis(30) + Duration::from_secs(DAEMON_IDLE_SECS);
         ops.now = t_idle;
         keep_warm.store(true, Ordering::Release);
-        state.run_task(SliderQueue::default(), &keep_warm, &cached_bl, &mut ops);
+        state.run_task(
+            SliderQueue::default(),
+            cached_bl.epoch(),
+            &keep_warm,
+            &cached_bl,
+            &mut ops,
+        );
         assert_eq!(ops.clear_calls, 0);
         keep_warm.store(false, Ordering::Release);
-        state.run_task(SliderQueue::default(), &keep_warm, &cached_bl, &mut ops);
+        state.run_task(
+            SliderQueue::default(),
+            cached_bl.epoch(),
+            &keep_warm,
+            &cached_bl,
+            &mut ops,
+        );
         assert_eq!(ops.clear_calls, 1);
 
         // 7. stop_daemon clears pending_bl_sync and returns before executing remaining work.
@@ -919,6 +1086,7 @@ mod tests {
                 volume: Some(33),
                 ..Default::default()
             },
+            cached_bl.epoch(),
             &keep_warm,
             &cached_bl,
             &mut ops,
@@ -926,5 +1094,74 @@ mod tests {
         assert_eq!(state.pending_bl_sync, None);
         assert_eq!(ops.clear_calls, 2);
         assert!(ops.writes_vol.is_empty());
+    }
+
+    #[test]
+    fn backlight_cache_rejects_stale_status_probes_and_stale_worker_steps() {
+        let fake = Arc::new(FakeAdbTransport::new(vec![], vec![], vec![]));
+        let dev = Arc::new(make_test_controller(fake));
+        dev.daemon_hub.worker_started.store(true, Ordering::Release);
+
+        // 1. Fresh probe at matching epoch populates the cache.
+        let ep0 = dev.daemon_hub.backlight_epoch();
+        assert_eq!(dev.daemon_hub.cache_backlight_if_fresh(30, ep0), 30);
+        assert_eq!(dev.daemon_hub.cached_bl.load(), Some(30));
+
+        // 2. Background query_status starts at ep0, then user drags slider to 85 mid-flight.
+        //    When the slow probe finishes with stale 30, cache & returned level both stay 85.
+        let probe_before_drag = dev.daemon_hub.backlight_epoch();
+        dev.queue_backlight(85, false);
+        assert_eq!(
+            dev.daemon_hub
+                .cache_backlight_if_fresh(30, probe_before_drag),
+            85
+        );
+        assert_eq!(dev.daemon_hub.cached_bl.load(), Some(85));
+
+        // 3. Hotkey step queued while another probe is in-flight invalidates both probes started
+        //    before the hotkey AND probes started between enqueue and worker commit.
+        let probe_before_step = dev.daemon_hub.backlight_epoch();
+        dev.queue_step_backlight(5);
+        let probe_before_worker_commit = dev.daemon_hub.backlight_epoch();
+        assert_eq!(
+            dev.daemon_hub
+                .cache_backlight_if_fresh(30, probe_before_step),
+            85
+        );
+
+        let mut state = SliderLoopState::new(Instant::now());
+        let mut ops = FakeSliderBackend::new(Instant::now(), true, None);
+        let task = std::mem::take(&mut *dev.daemon_hub.queue.lock().unwrap());
+        // Coalesced batch had both backlight=85 and step_bl_delta=+5: worker runs step (90) then
+        // explicit drag (85), so the cache must reflect the final written value (85).
+        state.run_task(
+            task,
+            probe_before_worker_commit,
+            &dev.daemon_hub.keep_warm,
+            &dev.daemon_hub.cached_bl,
+            &mut ops,
+        );
+        assert_eq!(ops.writes_bl, vec![90, 85]);
+        assert_eq!(dev.daemon_hub.cached_bl.load(), Some(85));
+        assert_eq!(
+            dev.daemon_hub
+                .cache_backlight_if_fresh(30, probe_before_worker_commit),
+            85
+        );
+
+        // 4. Stale worker step popped at an older epoch cannot overwrite a newer UI drag.
+        let stale_worker_epoch = dev.daemon_hub.backlight_epoch();
+        dev.queue_backlight(22, false);
+        state.run_task(
+            SliderQueue {
+                step_bl_delta: 10,
+                ..Default::default()
+            },
+            stale_worker_epoch,
+            &dev.daemon_hub.keep_warm,
+            &dev.daemon_hub.cached_bl,
+            &mut ops,
+        );
+        assert_eq!(dev.daemon_hub.cached_bl.load(), Some(22));
     }
 }

@@ -323,8 +323,12 @@ impl DeviceController {
         st.connected = true;
         self.ensure_jars_deployed();
 
+        // Snapshot the backlight write epoch before querying the TV so a slow status probe
+        // can never overwrite a concurrent slider drag or hotkey step.
+        let bl_epoch = self.daemon_hub.backlight_epoch();
+
         // If daemon is already warm, read BL & VOL in ~15ms!
-        let (fast_bl, fast_vol) = self.daemon_hub.try_query_warm_status();
+        let (fast_bl, fast_vol) = self.daemon_hub.try_query_warm_status(bl_epoch);
         if let Some(bl) = fast_bl {
             st.backlight = Some(bl);
         }
@@ -355,8 +359,7 @@ impl DeviceController {
             if let Some(v) = line.strip_prefix("BL=") {
                 if let Ok(n) = v.trim().parse::<i32>() {
                     if (0..=100).contains(&n) {
-                        st.backlight = Some(n);
-                        self.daemon_hub.cache_backlight(n);
+                        st.backlight = Some(self.daemon_hub.cache_backlight_if_fresh(n, bl_epoch));
                     }
                 }
             } else if let Some(v) = line.strip_prefix("VOL=") {
@@ -389,8 +392,7 @@ impl DeviceController {
         if st.backlight.is_none() && st.active_source != SignalSource::TvSystem {
             let hint = self.tv_monitor_hint();
             if let Some(bl) = crate::ddc::get_brightness(&hint) {
-                st.backlight = Some(bl);
-                self.daemon_hub.cache_backlight(bl);
+                st.backlight = Some(self.daemon_hub.cache_backlight_if_fresh(bl, bl_epoch));
             }
         }
 
