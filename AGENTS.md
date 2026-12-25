@@ -55,7 +55,7 @@ Compile with Java 8 bytecode (`javac --release 8 -d target\dex_tmp\out assets\<N
 MiKVM/
 ├── Cargo.toml / Cargo.lock        # Package & locked dependency manifest; windows-sys scoped under [target.'cfg(windows)'.dependencies]
 ├── build.rs                       # Embeds assets/app.manifest (ComCtl32 v6 + PerMonitorV2)
-├── .agents/skills/                # Project-level engineering skills (tdd, codebase-design, diagnosing-bugs, code-review)
+├── .agents/skills/                # Project-level engineering skills (19: tdd, codebase-design, diagnosing-bugs, code-review, domain-modeling, grilling, improve-codebase-architecture, architect, arena, blast-radius, how, why, interrogate, unslop, and 5 principle-* skills)
 ├── assets/
 │   ├── app.manifest               # Win11 visual styles + PerMonitorV2 DPI manifest
 │   ├── MiTVDaemon.java / .jar     # ~3.4 KB on-demand stdin/stdout TV daemon (6–9ms backlight/volume)
@@ -70,7 +70,7 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows unit tests (116) + serial Win32 desktop integration tests (3), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
+│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows unit tests (128) + serial Win32 desktop integration tests (3), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
 ├── tests/
 │   └── win32_integration.rs       # Independent serial opt-in (#[ignore]) Win32 desktop integration suite (--ignored --test-threads=1): real clipboard privacy filtering (with non-plain clipboard clobber guard), real MiKVM.exe apply_update.ps1 ready-handshake E2E (25s bounded timeout), and WH_KEYBOARD_LL + SendInput smoke test
 └── src/
@@ -81,16 +81,27 @@ MiKVM/
     ├── ddc.rs                     # Optional DDC/CI VCP 0x10 fallback via dynamic dxva2.dll (DDC-capable monitors only; 27U MT9655 lacks DDC/CI)
     ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + 24-byte ADB CNXN check + single-flight CAS rediscovery
     ├── adb_proto.rs               # Direct TCP client for local ADB server (127.0.0.1:5037: get-state, connect, disconnect, shell,v2 with total cap)
-    ├── adb.rs                     # ADB runner (5037 direct first + Stdio::null start-server + bounded adb.exe fallback), internal AdbTransport seam, MiTVDaemon, MIN_BACKLIGHT=1 guard
-    ├── adb/deploy.rs              # Bounded, size-checked staging for the 3 active helper JARs and scrcpy-server
-    ├── adb/source.rs              # One-shot input switch and bounded live focus verification (`parse_focus`)
-    ├── update.rs / update_script.rs # On-demand update checker & atomic `.upd.bak` rollback self-updater (`MIKVM_UPDATE_READY_FILE` launch handshake) via dynamic winhttp.dll + strict System32 + SHA-256
+    ├── adb.rs                     # Deep DeviceController facade (7 cohesive fields, single adb_path() owner, handshake/status/MIN_BACKLIGHT=1)
+    ├── adb/                       # Private ADB ownership hubs & adapters
+    │   ├── transport.rs           # Internal AdbTransport seam (LiveAdbTransport: 5037 direct + Stdio::null start-server + bounded adb.exe; FakeAdbTransport)
+    │   ├── shell.rs               # FastShellHub: persistent adb shell, TrackedChild shadow kill handle, 1.2s Condvar stdin write watchdog
+    │   ├── daemon.rs              # DaemonSliderHub: on-demand MiTVDaemon, shadow daemon_child kill handle, address-scoped backoff, coalescing slider worker
+    │   ├── deploy.rs              # JarDeployer: bounded, size-checked staging for the 3 active helper JARs and scrcpy-server
+    │   └── source.rs              # One-shot input switch and bounded live focus verification (`parse_focus`)
+    ├── update/                    # On-demand manual update checker & verified atomic self-updater
+    │   ├── mod.rs                 # Public update entrypoints & check_latest_release orchestration
+    │   ├── http.rs                # Dynamically loaded System32 winhttp.dll client with strict trusted-GitHub redirect validation
+    │   ├── release.rs             # Pure in-memory SemVer, JSON, Atom feed, and release-notes parsing
+    │   ├── install.rs             # Pure Rust SHA-256, staging reparse-point validation, ready-handshake marker & updater launch
+    │   └── script.rs              # Standalone APPLY_UPDATE_SCRIPT (`MIKVM_UPDATE_READY_FILE`, zero crate::* deps, shared with win32_integration)
     ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier + close_sync/Drop), UHID mouse
     ├── scrcpy_proto/server_log.rs # Bounded PID-correlated scrcpy-server & Android exception log analyzer (max 4 lines / 200 chars)
     ├── display.rs                 # QueryDisplayConfig topology (cross-GPU RECT dedup), overlap seam_span, Xiaomi EDID 0xA961, private DisplayBackend seam, lid/sleep/resume & deferred Extend restore
     ├── clipboard.rs / clipboard/win32.rs # Win32 CF_UNICODETEXT sync (owner HWND + retry), pure ClipboardPrivacyFlags filtering & ClipboardSyncGuard PC<->TV loopback debounce
     ├── takeover/                  # Modular 4-state multi-screen KVM subsystem
-    │   ├── mod.rs                 # UI-thread TakeoverSession (`TAKEOVER_UI` + re-entrant queue), DisplayLifecycle state machine (DisplayBackend seam), lock-free ControlStarter, decoupled watch_gen, auto-recovery
+    │   ├── mod.rs                 # UI-thread TakeoverSession (`TAKEOVER_UI` + re-entrant queue), `enter_mode`, cursor/focus/clipboard orchestration
+    │   ├── display_lifecycle.rs   # DisplayLifecycle state machine (DisplayBackend seam), DisplayTimerAction, TvEdgeSide auto-persistence
+    │   ├── connect.rs             # Background ControlStarter, StartControlParams, run_start_control_blocking, recovery worker, publish_client & claim_disconnect
     │   ├── state.rs               # Shared lock-free atomics, TakeoverMode, TvStripSide, HELD_MODS (incl. MOD_WIN), SWALLOWED_VKS bitset
     │   ├── hooks.rs               # Thin WH_KEYBOARD_LL / WH_MOUSE_LL shells over pure keyboard/mouse hook state machines (zero-I/O dead-channel bailout), Win32 VK->Android mapping, WM_INPUT, SendInput flush, StickyKeysGuard
     │   ├── edge.rs                # PC elastic edge trigger (with ghost overlap guard), async TvEdgeSensor (MiTVEdge), 3.0x primed alignment
@@ -99,7 +110,10 @@ MiKVM/
     ├── keymap_ui.rs               # Native Win32 click-to-record shortcut editor (multi-monitor & WM_DPICHANGED aware)
     ├── flyout.rs                  # Double-buffered GDI+ Win11 rounded flyout (Light/Dark theme auto-sync, MIN_BACKLIGHT=1 floor)
     ├── gdi.rs                     # GDI+ lifecycle guard, ThemePalette, custom vector icons, DWM dark titlebar, WM_DPICHANGED relayout helper
-    └── settings_ui.rs             # Native Win32 ADB, PC return source, edge resistance, logs, updates & WM_DPICHANGED dialog
+    └── settings_ui/               # Native Win32 ADB, PC return source, edge resistance, logs, updates & WM_DPICHANGED dialog
+        ├── mod.rs                 # UI-thread SETTINGS_STATE, window class lifecycle & per-event settings_wnd_proc handlers
+        ├── layout.rs              # Control IDs, styles, populate_controls, pure form validation & scan summary formatting
+        └── workers.rs             # Cross-thread Dekker-paired ACTIVE_SETTINGS_HWND, generation/busy guards, unified async completion dispatch
 ```
 
 ---
@@ -157,7 +171,7 @@ MiKVM/
    - A recovered TV session enters `TvStandby` when a PC screen is visible and `TvLocked` otherwise. If the TV is already on DP or HDMI, recovery exits via `WM_DP_RETURNED`.
    - `ActivityThread.systemMain()` spawns non-daemon binder threads inside `app_process`. Both `MiTVDaemon.java` (`finally` guard) and `MiTVEdge.java` MUST call `System.exit(0)` after `Q`/EOF!
    - `DeviceController` keeps `MiTVDaemon` warm ONLY while flyout is open or a TV session is active, and auto-shuts it down after 25s idle (`DAEMON_IDLE_SECS = 25`), reading replies through a reader thread + `mpsc::recv_timeout` with an independently killable child handle (`stop_daemon_now()`) and `clear_daemon_locked` unconditionally resetting `daemon_alive: AtomicBool` (eliminating 1000 Hz idle spin and hung-pipe stalls). Cold-starting the local ADB server uses `Stdio::null()` so `adb fork-server` never inherits `run_adb` pipes.
-   - Keep `dxva2.dll` (`src/ddc.rs`), `iphlpapi.dll` (`src/lan_scan.rs`), `winhttp.dll` (`src/update.rs`), and `uxtheme.dll` (`src/gdi.rs`) dynamically loaded through `src/sys_dll.rs` (`LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32` + RAII `FreeLibrary`) so MinGW GNU and MSVC builds stay 100% warning-free with zero DLL sideloading risk or extra static link libraries. Note Redmi G Pro 27U MT9655 HyperOS firmware returns `ERROR_GEN_FAILURE` on DDC/CI, and hardware backlight control enforces `MIN_BACKLIGHT = 1` so the panel never blacks out at 0%.
+   - Keep `dxva2.dll` (`src/ddc.rs`), `iphlpapi.dll` (`src/lan_scan.rs`), `winhttp.dll` (`src/update/http.rs`), and `uxtheme.dll` (`src/gdi.rs`) dynamically loaded through `src/sys_dll.rs` (`LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32` + RAII `FreeLibrary`) so MinGW GNU and MSVC builds stay 100% warning-free with zero DLL sideloading risk or extra static link libraries. Note Redmi G Pro 27U MT9655 HyperOS firmware returns `ERROR_GEN_FAILURE` on DDC/CI, and hardware backlight control enforces `MIN_BACKLIGHT = 1` so the panel never blacks out at 0%.
 
 9. **Agent Hidden-Desktop Constraint (Windows)**
    - Automated shell commands run on an isolated Windows desktop where `Shell_TrayWnd = 0`.
