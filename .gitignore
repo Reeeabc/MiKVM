@@ -12,7 +12,6 @@ dist/
 
 # Rust build artifacts (for rust-rewrite branch/worktree)
 target/
-Cargo.lock
 extras/Fcitx5TvFix/_build_tmp/
 extras/Fcitx5TvFix/_verify_tmp/
 

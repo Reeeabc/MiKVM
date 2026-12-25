@@ -52,7 +52,7 @@ Compile with Java 8 bytecode (`javac --release 8 -d target\dex_tmp\out assets\<N
 
 ```text
 MiKVM/
-├── Cargo.toml                     # Package config; windows-sys scoped under [target.'cfg(windows)'.dependencies]
+├── Cargo.toml / Cargo.lock        # Package & locked dependency manifest; windows-sys scoped under [target.'cfg(windows)'.dependencies]
 ├── build.rs                       # Embeds assets/app.manifest (ComCtl32 v6 + PerMonitorV2)
 ├── .agents/skills/                # Project-level engineering skills (tdd, codebase-design, diagnosing-bugs, code-review)
 ├── assets/
@@ -161,7 +161,7 @@ MiKVM/
    - NEVER leave `MiKVM.exe` running from an automated shell command — it would hold `Local\MiKVM_SingleInstance` invisibly and prevent the user from launching their real tray icon!
 
 10. **Repository Security & Hygiene**
-    - NEVER commit: `AGENTS.local.md` (local toolchain paths), `config.ini` (personal LAN IP), `*.log` / `*.log.old` (`mikvm.log`), `HANDOFF.md` / `.handoffs/`, `scrcpy/`, `*.exe`, `target/`, `Cargo.lock`, `*.jks`, `*.keystore`.
+    - NEVER commit: `AGENTS.local.md` (local toolchain paths), `config.ini` (personal LAN IP), `*.log` / `*.log.old` (`mikvm.log`), `HANDOFF.md` / `.handoffs/`, `scrcpy/`, `*.exe`, `target/`, `*.jks`, `*.keystore`.
 
 ---
 
