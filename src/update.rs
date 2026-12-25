@@ -1195,7 +1195,9 @@ $swappedExe = $false\r\n\
 $copiedAll = $false\r\n\
 $auxBackups = @{}\r\n\
 $createdFiles = New-Object System.Collections.Generic.List[string]\r\n\
+$createdFileSet = @{}\r\n\
 $createdDirs = New-Object System.Collections.Generic.List[string]\r\n\
+$createdDirSet = @{}\r\n\
 $lastErr = ''\r\n\
 function Start-TargetApp([string]$exe, [string]$workDir) {\r\n\
     $psi = New-Object System.Diagnostics.ProcessStartInfo\r\n\
@@ -1258,6 +1260,45 @@ function Remove-UpdateBackups {\r\n\
         }\r\n\
     }\r\n\
 }\r\n\
+$stagingFiles = New-Object System.Collections.Generic.List[object]\r\n\
+$initialExistingFiles = @{}\r\n\
+$initialCreatedFiles = @{}\r\n\
+$initialMissingDirSet = @{}\r\n\
+$snapshotReady = $false\r\n\
+try {\r\n\
+    if (Test-Path -LiteralPath $StagingDir -PathType Container) {\r\n\
+        $rootPrefix = (Get-Item -LiteralPath $StagingDir).FullName.TrimEnd('\\', '/')\r\n\
+        $prefixWithSep = \"$rootPrefix\\\"\r\n\
+        Get-ChildItem -LiteralPath $rootPrefix -Recurse -File -Force | ForEach-Object {\r\n\
+            if (-not $_.FullName.StartsWith($prefixWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {\r\n\
+                throw \"Unexpected staging file path outside root: $($_.FullName)\"\r\n\
+            }\r\n\
+            $rel = $_.FullName.Substring($prefixWithSep.Length)\r\n\
+            if ($rel -ieq 'MiKVM.exe') { return }\r\n\
+            $dest = Join-Path $InstallDir $rel\r\n\
+            $parent = Split-Path -Parent $dest\r\n\
+            if ($parent -and -not (Test-Path -LiteralPath $parent)) {\r\n\
+                $curDir = $parent\r\n\
+                while ($curDir -and -not (Test-Path -LiteralPath $curDir)) {\r\n\
+                    $initialMissingDirSet[$curDir] = $true\r\n\
+                    $nextDir = Split-Path -Parent $curDir\r\n\
+                    if (-not $nextDir -or $nextDir -eq $curDir) { break }\r\n\
+                    $curDir = $nextDir\r\n\
+                }\r\n\
+            }\r\n\
+            if (Test-Path -LiteralPath $dest -PathType Leaf) {\r\n\
+                $initialExistingFiles[$dest] = $true\r\n\
+            } elseif (-not (Test-Path -LiteralPath $dest)) {\r\n\
+                $initialCreatedFiles[$dest] = $true\r\n\
+            }\r\n\
+            $stagingFiles.Add(@{ Src = $_.FullName; Dest = $dest; Parent = $parent })\r\n\
+        }\r\n\
+    }\r\n\
+    $snapshotReady = $true\r\n\
+} catch {\r\n\
+    $lastErr = $_.Exception.Message\r\n\
+}\r\n\
+if ($snapshotReady) {\r\n\
 for ($i = 0; $i -lt $MaxRetries; $i++) {\r\n\
     try {\r\n\
         if (-not $backedUpExe) {\r\n\
@@ -1273,16 +1314,9 @@ for ($i = 0; $i -lt $MaxRetries; $i++) {\r\n\
             [System.IO.File]::Copy($stagedExe, $TargetExe, $true)\r\n\
             $swappedExe = $true\r\n\
         }\r\n\
-        $rootPrefix = (Get-Item -LiteralPath $StagingDir).FullName.TrimEnd('\\', '/')\r\n\
-        $prefixWithSep = \"$rootPrefix\\\"\r\n\
-        Get-ChildItem -LiteralPath $rootPrefix -Recurse -File -Force | ForEach-Object {\r\n\
-            if (-not $_.FullName.StartsWith($prefixWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {\r\n\
-                throw \"Unexpected staging file path outside root: $($_.FullName)\"\r\n\
-            }\r\n\
-            $rel = $_.FullName.Substring($prefixWithSep.Length)\r\n\
-            if ($rel -ieq 'MiKVM.exe') { return }\r\n\
-            $dest = Join-Path $InstallDir $rel\r\n\
-            $parent = Split-Path -Parent $dest\r\n\
+        foreach ($entry in $stagingFiles) {\r\n\
+            $dest = $entry.Dest\r\n\
+            $parent = $entry.Parent\r\n\
             if ($parent -and -not (Test-Path -LiteralPath $parent)) {\r\n\
                 $toCreate = New-Object System.Collections.Generic.List[string]\r\n\
                 $curDir = $parent\r\n\
@@ -1292,21 +1326,26 @@ for ($i = 0; $i -lt $MaxRetries; $i++) {\r\n\
                     if (-not $nextDir -or $nextDir -eq $curDir) { break }\r\n\
                     $curDir = $nextDir\r\n\
                 }\r\n\
-                New-Item -ItemType Directory -Path $parent -Force | Out-Null\r\n\
                 for ($ci = $toCreate.Count - 1; $ci -ge 0; $ci--) {\r\n\
-                    if (-not $createdDirs.Contains($toCreate[$ci])) {\r\n\
-                        $createdDirs.Add($toCreate[$ci])\r\n\
+                    $dirItem = $toCreate[$ci]\r\n\
+                    if ($initialMissingDirSet.ContainsKey($dirItem) -and (-not $createdDirSet.ContainsKey($dirItem))) {\r\n\
+                        $createdDirSet[$dirItem] = $true\r\n\
+                        $createdDirs.Add($dirItem)\r\n\
                     }\r\n\
                 }\r\n\
+                New-Item -ItemType Directory -Path $parent -Force | Out-Null\r\n\
             }\r\n\
-            if ((Test-Path -LiteralPath $dest -PathType Leaf) -and (-not $auxBackups.ContainsKey($dest))) {\r\n\
-                $auxBak = \"$dest.upd.bak\"\r\n\
-                [System.IO.File]::Copy($dest, $auxBak, $true)\r\n\
-                $auxBackups[$dest] = $auxBak\r\n\
-            } elseif ((-not (Test-Path -LiteralPath $dest)) -and (-not $createdFiles.Contains($dest))) {\r\n\
+            if ($initialExistingFiles.ContainsKey($dest) -and (-not $initialCreatedFiles.ContainsKey($dest)) -and (-not $createdFileSet.ContainsKey($dest)) -and (-not $createdFiles.Contains($dest)) -and (-not $auxBackups.ContainsKey($dest))) {\r\n\
+                if (Test-Path -LiteralPath $dest -PathType Leaf) {\r\n\
+                    $auxBak = \"$dest.upd.bak\"\r\n\
+                    [System.IO.File]::Copy($dest, $auxBak, $true)\r\n\
+                    $auxBackups[$dest] = $auxBak\r\n\
+                }\r\n\
+            } elseif ($initialCreatedFiles.ContainsKey($dest) -and (-not $createdFileSet.ContainsKey($dest))) {\r\n\
+                $createdFileSet[$dest] = $true\r\n\
                 $createdFiles.Add($dest)\r\n\
             }\r\n\
-            [System.IO.File]::Copy($_.FullName, $dest, $true)\r\n\
+            [System.IO.File]::Copy($entry.Src, $dest, $true)\r\n\
         }\r\n\
         $copiedAll = $true\r\n\
         break\r\n\
@@ -1314,6 +1353,7 @@ for ($i = 0; $i -lt $MaxRetries; $i++) {\r\n\
         $lastErr = $_.Exception.Message\r\n\
         if ($RetryDelayMs -gt 0) { Start-Sleep -Milliseconds $RetryDelayMs }\r\n\
     }\r\n\
+}\r\n\
 }\r\n\
 if ($copiedAll) {\r\n\
     if ($NoLaunch) {\r\n\
@@ -1656,8 +1696,10 @@ mod tests {
         assert!(log1.contains("[UPDATER] Update failed after retries"));
         assert!(log1.contains("Rolled back MiKVM.exe"));
 
-        // Case 2: EXE + existing aux file + newly created subdir/file succeed, then a later aux file fails.
-        // Rollback must restore EXE & existing aux AND remove newly created files & empty directories!
+        // Case 2: EXE + existing aux file + newly created sibling file (sorted BEFORE blocker)
+        // succeed on Retry 1, then a later aux file fails and triggers Retry 2.
+        // Rollback must restore EXE & existing aux AND remove newly created files & empty dirs
+        // without mistakenly backing up the Retry-1 created file into $auxBackups!
         let c2 = base.join("case2_aux_fail");
         let c2_stage = c2.join("tmp\\stage");
         let c2_inst = c2.join("install");
@@ -1667,12 +1709,15 @@ mod tests {
         fs::write(c2_inst.join("MiKVM.exe"), b"OLD_EXE_2").unwrap();
         fs::write(c2_inst.join("assets\\a_good.jar"), b"OLD_JAR_2").unwrap();
         fs::write(c2_stage.join("MiKVM.exe"), b"NEW_EXE_2").unwrap();
+        fs::write(c2_stage.join("assets\\a_brand_new.txt"), b"BRAND_NEW_SIBLING").unwrap();
         fs::write(c2_stage.join("assets\\a_good.jar"), b"NEW_JAR_2").unwrap();
         fs::write(c2_stage.join("assets\\new_sub\\extra.txt"), b"BRAND_NEW").unwrap();
         fs::write(c2_stage.join("assets\\z_blocker.jar"), b"NEW_BLOCKER").unwrap();
         run_script(&c2, &c2_stage, &c2_inst, &c2.join("tmp"), &c2_log);
         assert_eq!(fs::read(c2_inst.join("MiKVM.exe")).unwrap(), b"OLD_EXE_2");
         assert_eq!(fs::read(c2_inst.join("assets\\a_good.jar")).unwrap(), b"OLD_JAR_2");
+        assert!(!c2_inst.join("assets\\a_brand_new.txt").exists());
+        assert!(!c2_inst.join("assets\\a_brand_new.txt.upd.bak").exists());
         assert!(!c2_inst.join("assets\\new_sub\\extra.txt").exists());
         assert!(!c2_inst.join("assets\\new_sub").exists());
         assert!(!c2_inst.join("MiKVM.exe.upd.bak").exists());
@@ -1718,5 +1763,135 @@ mod tests {
         let log4 = fs::read_to_string(&c4_log).unwrap();
         assert!(log4.contains("rolling back"));
         assert!(log4.contains("Rolled back MiKVM.exe"));
+    }
+
+    #[test]
+    fn apply_update_script_retry_never_backs_up_newly_created_files_or_subdirs() {
+        let Some(ps_exe) = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe") else {
+            return;
+        };
+        fn has_any_upd_bak(dir: &Path) -> bool {
+            let Ok(rd) = fs::read_dir(dir) else {
+                return false;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    if has_any_upd_bak(&p) {
+                        return true;
+                    }
+                } else if p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".upd.bak"))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "mikvm_upd_retry_new_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+
+        let run_case = |case_dir: &Path, staging: &Path, install: &Path, temp_root: &Path, log: &Path| {
+            let script = case_dir.join("apply_update.ps1");
+            fs::write(&script, APPLY_UPDATE_SCRIPT.as_bytes()).unwrap();
+            let out = Command::new(&ps_exe)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script)
+                .args(["-OldPid", "-1"])
+                .arg("-StagingDir")
+                .arg(staging)
+                .arg("-InstallDir")
+                .arg(install)
+                .arg("-TargetExe")
+                .arg(install.join("MiKVM.exe"))
+                .arg("-TempRoot")
+                .arg(temp_root)
+                .arg("-LogPath")
+                .arg(log)
+                .args(["-MaxRetries", "3", "-RetryDelayMs", "10", "-NoLaunch"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "apply_update.ps1 failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Regression A: Newly added sibling file `assets\a_brand_new.txt` enumerates BEFORE
+        // `assets\z_blocker.jar` in PS 5.1, so Retry 1 creates it on disk before failing, and
+        // Retry 2/3 encounter it already on disk. Rollback must erase it completely.
+        let ca = base.join("sibling_before_blocker");
+        let ca_stage = ca.join("tmp\\stage");
+        let ca_inst = ca.join("install");
+        let ca_log = ca.join("mikvm.log");
+        fs::create_dir_all(ca_stage.join("assets")).unwrap();
+        fs::create_dir_all(ca_inst.join("assets\\z_blocker.jar")).unwrap();
+        fs::write(ca_inst.join("MiKVM.exe"), b"OLD_EXE_A").unwrap();
+        fs::write(ca_inst.join("assets\\m_existing.jar"), b"OLD_JAR_A").unwrap();
+        fs::write(ca_stage.join("MiKVM.exe"), b"NEW_EXE_A").unwrap();
+        fs::write(ca_stage.join("assets\\a_brand_new.txt"), b"NEW_SIBLING_A").unwrap();
+        fs::write(ca_stage.join("assets\\m_existing.jar"), b"NEW_JAR_A").unwrap();
+        fs::write(ca_stage.join("assets\\z_blocker.jar"), b"BLOCKER_A").unwrap();
+        run_case(&ca, &ca_stage, &ca_inst, &ca.join("tmp"), &ca_log);
+        assert_eq!(fs::read(ca_inst.join("MiKVM.exe")).unwrap(), b"OLD_EXE_A");
+        assert_eq!(fs::read(ca_inst.join("assets\\m_existing.jar")).unwrap(), b"OLD_JAR_A");
+        assert!(!ca_inst.join("assets\\a_brand_new.txt").exists());
+        assert!(ca_inst.join("assets\\z_blocker.jar").is_dir());
+        assert!(!has_any_upd_bak(&ca_inst));
+
+        // Regression B: Newly added nested subdir `00_new_sub\nested\extra.txt` enumerates BEFORE
+        // `zz_dir\z_blocker.jar` in PS 5.1, forcing Retry 1 to create both directories and file
+        // before throwing on `zz_dir\z_blocker.jar` and entering Retry 2/3.
+        let cb = base.join("new_subdir_before_blocker");
+        let cb_stage = cb.join("tmp\\stage");
+        let cb_inst = cb.join("install");
+        let cb_log = cb.join("mikvm.log");
+        fs::create_dir_all(cb_stage.join("00_new_sub\\nested")).unwrap();
+        fs::create_dir_all(cb_stage.join("assets")).unwrap();
+        fs::create_dir_all(cb_stage.join("zz_dir")).unwrap();
+        fs::create_dir_all(cb_inst.join("assets")).unwrap();
+        fs::create_dir_all(cb_inst.join("zz_dir\\z_blocker.jar")).unwrap();
+        fs::write(cb_inst.join("MiKVM.exe"), b"OLD_EXE_B").unwrap();
+        fs::write(cb_inst.join("assets\\a_good.jar"), b"OLD_JAR_B").unwrap();
+        fs::write(cb_stage.join("MiKVM.exe"), b"NEW_EXE_B").unwrap();
+        fs::write(cb_stage.join("00_new_sub\\nested\\extra.txt"), b"NEW_NESTED_B").unwrap();
+        fs::write(cb_stage.join("assets\\a_good.jar"), b"NEW_JAR_B").unwrap();
+        fs::write(cb_stage.join("zz_dir\\z_blocker.jar"), b"BLOCKER_B").unwrap();
+        run_case(&cb, &cb_stage, &cb_inst, &cb.join("tmp"), &cb_log);
+        assert_eq!(fs::read(cb_inst.join("MiKVM.exe")).unwrap(), b"OLD_EXE_B");
+        assert_eq!(fs::read(cb_inst.join("assets\\a_good.jar")).unwrap(), b"OLD_JAR_B");
+        assert!(!cb_inst.join("00_new_sub\\nested\\extra.txt").exists());
+        assert!(!cb_inst.join("00_new_sub\\nested").exists());
+        assert!(!cb_inst.join("00_new_sub").exists());
+        assert!(cb_inst.join("zz_dir\\z_blocker.jar").is_dir());
+        assert!(!has_any_upd_bak(&cb_inst));
+        let log_b = fs::read_to_string(&cb_log).unwrap();
+        assert!(log_b.contains("Update failed after retries"));
+        assert!(log_b.contains("Rolled back MiKVM.exe"));
     }
 }

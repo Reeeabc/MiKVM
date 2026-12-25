@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -17,6 +17,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 const DAEMON_IDLE_SECS: u64 = 25;
 const DAEMON_READY_TIMEOUT_MS: u64 = 2500;
 const DAEMON_CMD_TIMEOUT_MS: u64 = 1200;
+const PERSISTENT_SHELL_WRITE_TIMEOUT_MS: u64 = 1200;
 const MAX_ADB_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 const FAST_SHELL_QUEUE_CAP: usize = 32;
 
@@ -298,6 +299,7 @@ impl AdbTransport for LiveAdbTransport {
 }
 
 struct PersistentShell {
+    id: u64,
     child: Arc<Mutex<Option<Child>>>,
     stdin: ChildStdin,
     gen: u64,
@@ -319,6 +321,176 @@ impl PersistentShell {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+struct TrackedChild {
+    gen: u64,
+    id: u64,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+fn kill_tracked_child(handle: Option<Arc<Mutex<Option<Child>>>>) -> bool {
+    if let Some(child_arc) = handle {
+        if let Ok(mut cg) = child_arc.lock() {
+            if let Some(mut child) = cg.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Kills and reaps the tracked shell child ONLY when its creation generation is strictly older
+/// than `before_gen`, preventing a delayed async stop from killing a newly started generation.
+fn kill_shared_child_before_gen(slot: &Mutex<Option<TrackedChild>>, before_gen: u64) -> bool {
+    let handle = slot.lock().ok().and_then(|mut g| {
+        if g.as_ref().is_some_and(|t| t.gen < before_gen) {
+            g.take().map(|t| t.child)
+        } else {
+            None
+        }
+    });
+    kill_tracked_child(handle)
+}
+
+/// Kills and reaps the tracked shell child ONLY when its unique instance id equals `target_id`.
+fn kill_shared_child_by_id(slot: &Mutex<Option<TrackedChild>>, target_id: u64) -> bool {
+    let handle = slot.lock().ok().and_then(|mut g| {
+        if g.as_ref().is_some_and(|t| t.id == target_id) {
+            g.take().map(|t| t.child)
+        } else {
+            None
+        }
+    });
+    kill_tracked_child(handle)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersistentWriteErr {
+    Timeout,
+    Io,
+}
+
+struct WatchdogState {
+    active: Option<(u64, u64, Instant)>,
+    next_token: u64,
+    last_timed_out_token: u64,
+    shutdown: bool,
+}
+
+struct WatchdogInner {
+    state: Mutex<WatchdogState>,
+    cv: Condvar,
+    timeout: Duration,
+}
+
+/// Lightweight reusable single-thread watchdog that stays parked on a Condvar (0% idle CPU)
+/// and fires `on_timeout(target_id)` if an armed persistent-shell stdin write stalls past `timeout`.
+struct ShellWriteWatchdog {
+    inner: Arc<WatchdogInner>,
+}
+
+impl ShellWriteWatchdog {
+    fn new(timeout: Duration, on_timeout: Arc<dyn Fn(u64) + Send + Sync>) -> Self {
+        let inner = Arc::new(WatchdogInner {
+            state: Mutex::new(WatchdogState {
+                active: None,
+                next_token: 0,
+                last_timed_out_token: 0,
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+            timeout,
+        });
+        let loop_inner = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            let mut st = match loop_inner.state.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            loop {
+                if st.shutdown {
+                    return;
+                }
+                let Some((token, target_id, deadline)) = st.active else {
+                    st = match loop_inner.cv.wait(st) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    continue;
+                };
+                let now = Instant::now();
+                if now < deadline {
+                    st = match loop_inner.cv.wait_timeout(st, deadline - now) {
+                        Ok((g, _)) => g,
+                        Err(_) => return,
+                    };
+                    continue;
+                }
+                st.active = None;
+                st.last_timed_out_token = token;
+                // Release watchdog lock before invoking kill/wait so disarm() never stalls.
+                drop(st);
+                on_timeout(target_id);
+                st = match loop_inner.state.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+        });
+        Self { inner }
+    }
+
+    fn arm(&self, target_id: u64) -> u64 {
+        let Ok(mut st) = self.inner.state.lock() else {
+            return 0;
+        };
+        st.next_token = st.next_token.wrapping_add(1).max(1);
+        let token = st.next_token;
+        st.active = Some((token, target_id, Instant::now() + self.inner.timeout));
+        self.inner.cv.notify_one();
+        token
+    }
+
+    fn disarm(&self, token: u64) -> bool {
+        let Ok(mut st) = self.inner.state.lock() else {
+            return false;
+        };
+        if st.active.is_some_and(|(t, _, _)| t == token) {
+            st.active = None;
+        }
+        st.last_timed_out_token == token
+    }
+}
+
+impl Drop for ShellWriteWatchdog {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.shutdown = true;
+            st.active = None;
+            self.inner.cv.notify_one();
+        }
+    }
+}
+
+fn write_line_with_watchdog<W: Write>(
+    writer: &mut W,
+    line: &str,
+    watchdog: &ShellWriteWatchdog,
+    target_id: u64,
+) -> Result<(), PersistentWriteErr> {
+    let token = watchdog.arm(target_id);
+    let io_ok = writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok();
+    let timed_out = watchdog.disarm(token);
+    if timed_out {
+        Err(PersistentWriteErr::Timeout)
+    } else if io_ok {
+        Ok(())
+    } else {
+        Err(PersistentWriteErr::Io)
     }
 }
 
@@ -433,9 +605,10 @@ pub struct DeviceController {
     cfg: Arc<Mutex<AppConfig>>,
     transport: Arc<dyn AdbTransport>,
     shell: Mutex<Option<PersistentShell>>,
-    shell_child: Mutex<Option<Arc<Mutex<Option<Child>>>>>,
+    shell_child: Mutex<Option<TrackedChild>>,
+    shell_child_seq: AtomicU64,
     shell_enabled: AtomicBool,
-    shell_gen: std::sync::atomic::AtomicU64,
+    shell_gen: AtomicU64,
     fast_cmd_tx: Mutex<Option<mpsc::SyncSender<(u64, String)>>>,
     daemon: Mutex<Option<DaemonProc>>,
     daemon_child: Mutex<Option<Arc<Mutex<Option<Child>>>>>,
@@ -501,8 +674,9 @@ impl DeviceController {
             transport,
             shell: Mutex::new(None),
             shell_child: Mutex::new(None),
+            shell_child_seq: AtomicU64::new(0),
             shell_enabled: AtomicBool::new(false),
-            shell_gen: std::sync::atomic::AtomicU64::new(0),
+            shell_gen: AtomicU64::new(0),
             fast_cmd_tx: Mutex::new(None),
             daemon: Mutex::new(None),
             daemon_child: Mutex::new(None),
@@ -1237,10 +1411,12 @@ impl DeviceController {
     }
 
     fn clear_persistent_shell_locked(&self, guard: &mut Option<PersistentShell>) {
-        if let Ok(mut ch) = self.shell_child.lock() {
-            *ch = None;
-        }
         if let Some(ps) = guard.take() {
+            if let Ok(mut ch) = self.shell_child.lock() {
+                if ch.as_ref().is_some_and(|t| t.id == ps.id) {
+                    *ch = None;
+                }
+            }
             ps.kill_and_wait();
         }
     }
@@ -1279,11 +1455,20 @@ impl DeviceController {
                     let _ = child.wait();
                     return false;
                 }
+                let child_id = self
+                    .shell_child_seq
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1);
                 let child_arc = Arc::new(Mutex::new(Some(child)));
                 if let Ok(mut ch) = self.shell_child.lock() {
-                    *ch = Some(Arc::clone(&child_arc));
+                    *ch = Some(TrackedChild {
+                        gen: expected_gen,
+                        id: child_id,
+                        child: Arc::clone(&child_arc),
+                    });
                 }
                 *guard = Some(PersistentShell {
+                    id: child_id,
                     child: child_arc,
                     stdin,
                     gen: expected_gen,
@@ -1297,6 +1482,53 @@ impl DeviceController {
         false
     }
 
+    fn dispatch_fast_cmd(
+        &self,
+        cmd_gen: u64,
+        line_cmd: &str,
+        watchdog: &ShellWriteWatchdog,
+    ) -> bool {
+        if !self.shell_enabled.load(Ordering::Acquire)
+            || self.shell_gen.load(Ordering::Acquire) != cmd_gen
+        {
+            return false;
+        }
+        let mut sent = false;
+        if let Ok(mut guard) = self.shell.lock() {
+            if self.ensure_persistent_shell_locked(&mut guard, cmd_gen) {
+                if let Some(ps) = guard.as_mut() {
+                    let line = format!("{}\n", line_cmd);
+                    match write_line_with_watchdog(&mut ps.stdin, &line, watchdog, ps.id) {
+                        Ok(()) => {
+                            sent = true;
+                        }
+                        Err(err) => {
+                            diag_log!(
+                                "ADB",
+                                "persistent shell write {} (gen={}, id={}), tearing down and falling back to one-shot",
+                                match err {
+                                    PersistentWriteErr::Timeout => "timed out",
+                                    PersistentWriteErr::Io => "failed",
+                                },
+                                cmd_gen,
+                                ps.id
+                            );
+                            self.clear_persistent_shell_locked(&mut guard);
+                        }
+                    }
+                }
+            }
+        }
+        if !sent
+            && self.shell_enabled.load(Ordering::Acquire)
+            && self.shell_gen.load(Ordering::Acquire) == cmd_gen
+        {
+            let _ = self.shell(line_cmd, 2500);
+            return true;
+        }
+        sent
+    }
+
     fn ensure_fast_cmd_worker(self: &Arc<Self>) -> Option<mpsc::SyncSender<(u64, String)>> {
         let mut slot = self.fast_cmd_tx.lock().ok()?;
         if let Some(ref existing) = *slot {
@@ -1305,33 +1537,15 @@ impl DeviceController {
         let (tx, rx) = mpsc::sync_channel::<(u64, String)>(FAST_SHELL_QUEUE_CAP);
         let dev = Arc::clone(self);
         std::thread::spawn(move || {
+            let kill_dev = Arc::clone(&dev);
+            let watchdog = ShellWriteWatchdog::new(
+                Duration::from_millis(PERSISTENT_SHELL_WRITE_TIMEOUT_MS),
+                Arc::new(move |target_id| {
+                    let _ = kill_shared_child_by_id(&kill_dev.shell_child, target_id);
+                }),
+            );
             while let Ok((cmd_gen, line_cmd)) = rx.recv() {
-                if !dev.shell_enabled.load(Ordering::Acquire)
-                    || dev.shell_gen.load(Ordering::Acquire) != cmd_gen
-                {
-                    continue;
-                }
-                let mut sent = false;
-                if let Ok(mut guard) = dev.shell.lock() {
-                    if dev.ensure_persistent_shell_locked(&mut guard, cmd_gen) {
-                        if let Some(ps) = guard.as_mut() {
-                            let line = format!("{}\n", line_cmd);
-                            if ps.stdin.write_all(line.as_bytes()).is_ok()
-                                && ps.stdin.flush().is_ok()
-                            {
-                                sent = true;
-                            } else {
-                                dev.clear_persistent_shell_locked(&mut guard);
-                            }
-                        }
-                    }
-                }
-                if !sent
-                    && dev.shell_enabled.load(Ordering::Acquire)
-                    && dev.shell_gen.load(Ordering::Acquire) == cmd_gen
-                {
-                    let _ = dev.shell(&line_cmd, 2500);
-                }
+                let _ = dev.dispatch_fast_cmd(cmd_gen, &line_cmd, &watchdog);
             }
         });
         *slot = Some(tx.clone());
@@ -1353,27 +1567,29 @@ impl DeviceController {
     }
 
     fn stop_persistent_shell(&self) {
-        // Mark disabled & bump generation FIRST, then kill the shared child handle WITHOUT waiting
+        // Mark disabled & bump generation FIRST, then kill only older generations WITHOUT waiting
         // for `self.shell` so a blocked `stdin.write_all` unblocks immediately!
         self.shell_enabled.store(false, Ordering::Release);
-        self.shell_gen.fetch_add(1, Ordering::AcqRel);
-        kill_shared_child(&self.shell_child);
+        let stop_gen = self.shell_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let _ = kill_shared_child_before_gen(&self.shell_child, stop_gen);
         if let Ok(mut guard) = self.shell.lock() {
-            self.clear_persistent_shell_locked(&mut guard);
+            if guard.as_ref().is_some_and(|ps| ps.gen < stop_gen) {
+                self.clear_persistent_shell_locked(&mut guard);
+            }
         }
     }
 
     pub fn stop_persistent_shell_async(self: &Arc<Self>) {
         // Synchronously invalidate generation & disable before async kill/reap so queued worker
-        // commands or a racing start thread can NEVER respawn an idle `adb.exe shell`.
+        // commands or a racing start thread can NEVER respawn an idle `adb.exe shell`, and carry
+        // `stop_gen` so a delayed stop thread NEVER kills a newly started next-generation child.
         self.shell_enabled.store(false, Ordering::Release);
-        self.shell_gen.fetch_add(1, Ordering::AcqRel);
+        let stop_gen = self.shell_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let dev = Arc::clone(self);
         std::thread::spawn(move || {
-            kill_shared_child(&dev.shell_child);
+            let _ = kill_shared_child_before_gen(&dev.shell_child, stop_gen);
             if let Ok(mut guard) = dev.shell.lock() {
-                // Only clear if no newer start_persistent_shell_async happened in the meantime.
-                if !dev.shell_enabled.load(Ordering::Acquire) {
+                if guard.as_ref().is_some_and(|ps| ps.gen < stop_gen) {
                     dev.clear_persistent_shell_locked(&mut guard);
                 }
             }
@@ -1417,6 +1633,7 @@ mod tests {
         states: Mutex<VecDeque<DeviceState>>,
         connects: Mutex<VecDeque<(String, String)>>,
         shells: Mutex<VecDeque<(i32, String, String)>>,
+        shell_cmds: Mutex<Vec<String>>,
         disconnects: Mutex<Vec<String>>,
     }
 
@@ -1440,6 +1657,7 @@ mod tests {
                         .map(|(rc, o, e)| (rc, o.to_string(), e.to_string()))
                         .collect(),
                 ),
+                shell_cmds: Mutex::new(Vec::new()),
                 disconnects: Mutex::new(Vec::new()),
             }
         }
@@ -1466,7 +1684,8 @@ mod tests {
             self.disconnects.lock().unwrap().push(addr.to_string());
         }
 
-        fn shell_at(&self, _addr: &str, _cmd: &str, _timeout_ms: u64) -> (i32, String, String) {
+        fn shell_at(&self, _addr: &str, cmd: &str, _timeout_ms: u64) -> (i32, String, String) {
+            self.shell_cmds.lock().unwrap().push(cmd.to_string());
             self.shells
                 .lock()
                 .unwrap()
@@ -1639,6 +1858,165 @@ mod tests {
         assert!(!dev.shell_enabled.load(Ordering::Acquire));
         let mut guard = dev.shell.lock().unwrap();
         assert!(!dev.ensure_persistent_shell_locked(&mut guard, g1));
+        assert!(guard.is_none());
+    }
+
+    fn spawn_sleeping_stdin_child() -> Option<(Child, ChildStdin)> {
+        let mut child = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 20",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        Some((child, stdin))
+    }
+
+    #[test]
+    fn persistent_shell_write_watchdog_times_out_kills_hung_child_and_falls_back_to_oneshot() {
+        // Part 1: Deterministic blocking writer verifies watchdog fires on timeout with exact id.
+        struct BlockingWriter {
+            signal: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Write for BlockingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                let (lock, cv) = &*self.signal;
+                let mut unblocked = lock.lock().unwrap();
+                while !*unblocked {
+                    unblocked = cv.wait(unblocked).unwrap();
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "watchdog killed pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let killed_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let sig_cb = Arc::clone(&signal);
+        let ids_cb = Arc::clone(&killed_ids);
+        let mock_wd = ShellWriteWatchdog::new(
+            Duration::from_millis(60),
+            Arc::new(move |id| {
+                ids_cb.lock().unwrap().push(id);
+                let (lock, cv) = &*sig_cb;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }),
+        );
+        let mut writer = BlockingWriter { signal };
+        let t0 = Instant::now();
+        let res = write_line_with_watchdog(&mut writer, "cmd input keyevent 3\n", &mock_wd, 42);
+        assert_eq!(res, Err(PersistentWriteErr::Timeout));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(*killed_ids.lock().unwrap(), vec![42]);
+
+        // Part 2: Real sleeping child whose stdin pipe fills and blocks write_all; watchdog kills
+        // the hung child, clears PersistentShell, and dispatch_fast_cmd falls back to one-shot shell.
+        let Some((child, stdin)) = spawn_sleeping_stdin_child() else {
+            return;
+        };
+        let fake = Arc::new(FakeAdbTransport::new(
+            vec![],
+            vec![],
+            vec![(0, "ok", "")],
+        ));
+        let dev = Arc::new(make_test_controller(Arc::clone(&fake)));
+        dev.shell_enabled.store(true, Ordering::Release);
+        let gen = dev.shell_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let child_id = dev
+            .shell_child_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+        *dev.shell_child.lock().unwrap() = Some(TrackedChild {
+            gen,
+            id: child_id,
+            child: Arc::clone(&child_arc),
+        });
+        *dev.shell.lock().unwrap() = Some(PersistentShell {
+            id: child_id,
+            child: child_arc,
+            stdin,
+            gen,
+        });
+
+        let kill_dev = Arc::clone(&dev);
+        let real_wd = ShellWriteWatchdog::new(
+            Duration::from_millis(120),
+            Arc::new(move |target_id| {
+                let _ = kill_shared_child_by_id(&kill_dev.shell_child, target_id);
+            }),
+        );
+        // 64 KiB exceeds Windows' 4 KiB anonymous pipe buffer, deterministically blocking write_all.
+        let big_cmd = format!("echo {}", "x".repeat(65_536));
+        let started = Instant::now();
+        assert!(dev.dispatch_fast_cmd(gen, &big_cmd, &real_wd));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "hung persistent shell write did not unblock via watchdog"
+        );
+        assert!(dev.shell.lock().unwrap().is_none());
+        assert!(dev.shell_child.lock().unwrap().is_none());
+        let fallback_cmds = fake.shell_cmds.lock().unwrap();
+        assert_eq!(fallback_cmds.len(), 1);
+        assert_eq!(fallback_cmds[0], big_cmd);
+    }
+
+    #[test]
+    fn stale_stop_gen_does_not_kill_newer_persistent_shell_child() {
+        let Some((child_new, stdin_new)) = spawn_sleeping_stdin_child() else {
+            return;
+        };
+        let fake = Arc::new(FakeAdbTransport::new(vec![], vec![], vec![]));
+        let dev = Arc::new(make_test_controller(fake));
+
+        // Simulate gen=1 started, stop_persistent_shell_async bumped stop_gen=2,
+        // and fast start_persistent_shell_async already spawned gen=3 before the old stop thread ran.
+        dev.shell_enabled.store(true, Ordering::Release);
+        dev.shell_gen.store(3, Ordering::Release);
+        let child_id = dev
+            .shell_child_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let child_arc = Arc::new(Mutex::new(Some(child_new)));
+        *dev.shell_child.lock().unwrap() = Some(TrackedChild {
+            gen: 3,
+            id: child_id,
+            child: Arc::clone(&child_arc),
+        });
+        *dev.shell.lock().unwrap() = Some(PersistentShell {
+            id: child_id,
+            child: Arc::clone(&child_arc),
+            stdin: stdin_new,
+            gen: 3,
+        });
+
+        // Delayed old stop (stop_gen=2) and same-gen (3) must NOT kill gen=3 child!
+        assert!(!kill_shared_child_before_gen(&dev.shell_child, 2));
+        assert!(!kill_shared_child_before_gen(&dev.shell_child, 3));
+        assert!(dev.shell_child.lock().unwrap().is_some());
+        assert!(dev.shell.lock().unwrap().as_ref().unwrap().is_running());
+
+        // Newer stop (stop_gen=4) MUST kill and reap gen=3 cleanly.
+        assert!(kill_shared_child_before_gen(&dev.shell_child, 4));
+        assert!(dev.shell_child.lock().unwrap().is_none());
+        assert!(!dev.shell.lock().unwrap().as_ref().unwrap().is_running());
+
+        // Clean up PersistentShell wrapper.
+        let mut guard = dev.shell.lock().unwrap();
+        dev.clear_persistent_shell_locked(&mut guard);
         assert!(guard.is_none());
     }
 }

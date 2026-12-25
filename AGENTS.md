@@ -69,7 +69,7 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows tests (98), version/manifest/DLL/scrcpy SHA-256 gates, tag-only release job
+│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows tests (105), version/manifest/DLL/scrcpy SHA-256 gates, tag-only release job
 └── src/
     ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, IsDialogMessageW, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
     ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + OnceLock lock-free panic hook

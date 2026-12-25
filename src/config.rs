@@ -1,7 +1,9 @@
 use crate::display::EdgeSide;
 use crate::keymap::{KeyChord, KeyMap, ALL_ACTIONS};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
@@ -342,26 +344,44 @@ impl AppConfig {
             return fs::write(&self.path, content)
                 .map_err(|e| format!("写入配置文件失败：{}", e));
         }
-        // Write atomically via temp file + MoveFileExW(MOVEFILE_REPLACE_EXISTING) so crashes
-        // mid-write never leave a truncated config.ini.
-        let tmp_path = self.path.with_extension("ini.tmp");
-        if fs::write(&tmp_path, content).is_ok() {
-            const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
-            }
-            let src_w = to_wide(&tmp_path.to_string_lossy());
-            let dst_w = to_wide(&self.path.to_string_lossy());
+        // Write atomically via unique temp file + MoveFileExW(MOVEFILE_REPLACE_EXISTING) so crashes
+        // mid-write or write errors never truncate an existing config.ini.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let base_name = self
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.ini");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!("{}.{}.{}.tmp", base_name, std::process::id(), seq));
+        fs::write(&tmp_path, content).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("写入配置临时文件失败：{}", e)
+        })?;
+
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        }
+        let src_w = to_wide(&tmp_path.to_string_lossy());
+        let dst_w = to_wide(&self.path.to_string_lossy());
+        for attempt in 0..2 {
             let moved = unsafe {
                 MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING) != 0
             };
             if moved {
                 return Ok(());
             }
-            let _ = fs::remove_file(&tmp_path);
+            if attempt == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
         }
-        fs::write(&self.path, content).map_err(|e| format!("写入配置文件失败：{}", e))
+        let err = io::Error::last_os_error();
+        let _ = fs::remove_file(&tmp_path);
+        Err(format!("原子替换配置文件失败：{}", err))
     }
 
     /// Background/automatic save: refuses to overwrite when startup failed to read an existing
@@ -378,13 +398,11 @@ impl AppConfig {
     }
 
     /// User-initiated explicit save (Settings / Keymap dialogs): backs up an unreadable prior
-    /// `config.ini` to `config.ini.bak` before saving and clears `load_error` on success.
+    /// `config.ini` to a non-overwriting timestamped `.bak` before saving. If backup fails,
+    /// aborts save and keeps `load_error` set so the original file is never overwritten unbacked.
     pub fn save_explicit(&mut self) -> Result<(), String> {
-        if self.load_error.is_some() && self.path.exists() {
-            let bak = self.path.with_extension("ini.bak");
-            if !bak.exists() {
-                let _ = fs::copy(&self.path, &bak);
-            }
+        if self.load_error.is_some() {
+            backup_unreadable_config(&self.path)?;
         }
         let content = self.format_ini_content();
         self.write_content_to_disk(&content)?;
@@ -412,6 +430,81 @@ impl AppConfig {
             format!("{}:5555", s)
         }
     }
+}
+
+fn classify_backup_source(meta_res: io::Result<()>) -> Result<bool, String> {
+    match meta_res {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "无法访问待备份的原配置文件（{}），已中止保存以保护原文件",
+            e
+        )),
+    }
+}
+
+fn backup_unreadable_config(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !classify_backup_source(fs::metadata(path).map(|_| ()))? {
+        return Ok(None);
+    }
+    let mut src = fs::File::open(path).map_err(|e| {
+        format!(
+            "备份原配置文件失败（无法读取原文件：{}），已中止保存以保护原文件",
+            e
+        )
+    })?;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.ini");
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let (bak_path, mut dst) = {
+        let mut chosen = None;
+        for seq in 0u32..1000 {
+            let name = if seq == 0 {
+                format!("{}.corrupt-{}.bak", base_name, millis)
+            } else {
+                format!("{}.corrupt-{}-{}.bak", base_name, millis, seq)
+            };
+            let candidate = parent.join(name);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    chosen = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "创建配置备份文件失败（{}），已中止保存以保护原文件",
+                        e
+                    ));
+                }
+            }
+        }
+        chosen.ok_or_else(|| {
+            "创建配置备份文件失败（同名备份文件过多），已中止保存以保护原文件".to_string()
+        })?
+    };
+
+    if let Err(e) = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+        drop(dst);
+        let _ = fs::remove_file(&bak_path);
+        return Err(format!(
+            "写入配置备份文件失败（{}），已中止保存以保护原文件",
+            e
+        ));
+    }
+    Ok(Some(bak_path))
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -665,7 +758,24 @@ pub fn set_autostart(enable: bool) {
 mod tests {
     use super::*;
     use crate::keymap::KeyAction;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn list_corrupt_backups(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("config.ini.corrupt-") && n.ends_with(".bak"))
+            })
+            .collect();
+        out.sort();
+        out
+    }
 
     fn temp_ini(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -839,14 +949,122 @@ mod tests {
         assert!(cfg.save().is_err());
         assert_eq!(fs::read(&path).unwrap(), raw_bad);
 
-        // Explicit user save backs up original file to config.ini.bak and clears load_error
+        // Explicit user save backs up original file to a timestamped .bak and clears load_error
         cfg.tv_address = "10.0.0.9:5555".to_string();
         cfg.save_explicit().expect("explicit save should succeed");
         assert!(cfg.load_error.is_none());
-        assert_eq!(fs::read(dir.join("config.ini.bak")).unwrap(), raw_bad);
+        let backups = list_corrupt_backups(&dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), raw_bad);
         let reloaded = AppConfig::load(path.clone());
         assert!(reloaded.load_error.is_none());
         assert_eq!(reloaded.tv_address, "10.0.0.9:5555");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_save_creates_fresh_timestamped_backup_even_when_stale_bak_exists() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mikvm_cfg_stale_bak_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.ini");
+        let stale_bak = dir.join("config.ini.bak");
+        fs::write(&stale_bak, b"STALE_OLD_BAK").unwrap();
+
+        let bad1 = b"TvAddress=10.0.0.11:5555\r\n# \xFF\xFE\r\n";
+        fs::write(&path, bad1).unwrap();
+        let mut cfg1 = AppConfig::load(path.clone());
+        assert!(cfg1.load_error.is_some());
+        cfg1.tv_address = "10.0.0.12:5555".to_string();
+        cfg1.save_explicit().expect("first explicit save succeeds");
+
+        // Second corrupt occurrence even within the same millisecond must produce a second distinct backup
+        let bad2 = b"TvAddress=10.0.0.13:5555\r\n# \x80\x81\r\n";
+        fs::write(&path, bad2).unwrap();
+        let mut cfg2 = AppConfig::load(path.clone());
+        assert!(cfg2.load_error.is_some());
+        cfg2.tv_address = "10.0.0.14:5555".to_string();
+        cfg2.save_explicit().expect("second explicit save succeeds");
+
+        // Legacy config.ini.bak remains untouched, and both corrupt payloads have distinct backups
+        assert_eq!(fs::read(&stale_bak).unwrap(), b"STALE_OLD_BAK");
+        let backups = list_corrupt_backups(&dir);
+        assert_eq!(backups.len(), 2);
+        let contents: Vec<Vec<u8>> = backups.iter().map(|p| fs::read(p).unwrap()).collect();
+        assert!(contents.contains(&bad1.to_vec()));
+        assert!(contents.contains(&bad2.to_vec()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_save_aborts_and_preserves_load_error_when_backup_fails() {
+        // PermissionDenied on metadata must NEVER be treated as NotFound
+        assert!(classify_backup_source(Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "access denied"
+        )))
+        .is_err());
+        assert_eq!(
+            classify_backup_source(Err(io::Error::new(io::ErrorKind::NotFound, "missing")))
+                .unwrap(),
+            false
+        );
+        assert_eq!(classify_backup_source(Ok(())).unwrap(), true);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mikvm_cfg_bak_fail_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.ini");
+        let raw_bad = b"TvAddress=10.0.0.20:5555\r\n# \xC4\xE3\r\n";
+        fs::write(&path, raw_bad).unwrap();
+
+        let mut cfg = AppConfig::load(path.clone());
+        assert!(cfg.load_error.is_some());
+
+        // Hold an exclusive Windows handle (share_mode = 0) so backup read fails reliably.
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("acquire exclusive lock on config.ini");
+
+        cfg.tv_address = "10.0.0.21:5555".to_string();
+        let err = cfg
+            .save_explicit()
+            .expect_err("save_explicit must abort when backup fails");
+        assert!(err.contains("中止保存"));
+        assert!(
+            cfg.load_error.is_some(),
+            "load_error must NOT be cleared when backup fails"
+        );
+        assert!(list_corrupt_backups(&dir).is_empty());
+
+        drop(lock_handle);
+        assert_eq!(fs::read(&path).unwrap(), raw_bad);
+
+        // Once original file is removed (NotFound), explicit save succeeds without needing a backup.
+        fs::remove_file(&path).unwrap();
+        cfg.save_explicit()
+            .expect("explicit save should succeed when original file is NotFound");
+        assert!(cfg.load_error.is_none());
+        assert!(list_corrupt_backups(&dir).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

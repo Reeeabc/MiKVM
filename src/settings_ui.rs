@@ -14,7 +14,7 @@ use crate::update::{
 };
 use std::cell::RefCell;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -60,22 +60,139 @@ const WM_SCAN_DONE: u32 = WM_APP + 51;
 const WM_UPDATE_DONE: u32 = WM_APP + 52;
 const WM_APPLY_UPDATE_DONE: u32 = WM_APP + 53;
 
+const BUSY_CLAIMING: u64 = u64::MAX;
+const STATUS_BOTH_BUSY: &str = "上一次扫描与更新任务仍在后台执行，请稍候...";
+const STATUS_SCAN_BUSY: &str = "上一次局域网扫描仍在后台执行，请稍候...";
+const STATUS_UPDATE_BUSY: &str = "上一次更新任务仍在后台执行，请稍候...";
+
 static ACTIVE_SETTINGS_HWND: AtomicUsize = AtomicUsize::new(0);
-static SCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static SCAN_BUSY_GEN: AtomicU64 = AtomicU64::new(0);
+static UPDATE_BUSY_GEN: AtomicU64 = AtomicU64::new(0);
 static SCAN_GEN: AtomicU64 = AtomicU64::new(0);
 static UPDATE_GEN: AtomicU64 = AtomicU64::new(0);
 static TEST_GEN: AtomicU64 = AtomicU64::new(0);
 
-struct AtomicFlagReset(&'static AtomicBool);
-impl Drop for AtomicFlagReset {
+fn next_nonzero_gen(counter: &AtomicU64) -> u64 {
+    loop {
+        let next = counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if next != 0 && next != BUSY_CLAIMING {
+            return next;
+        }
+    }
+}
+
+fn is_busy(busy_gen: &AtomicU64) -> bool {
+    busy_gen.load(Ordering::SeqCst) != 0
+}
+
+fn try_acquire_busy_gen(busy_gen: &AtomicU64, gen_counter: &AtomicU64) -> Option<u64> {
+    if busy_gen
+        .compare_exchange(0, BUSY_CLAIMING, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return None;
+    }
+    let gen = next_nonzero_gen(gen_counter);
+    busy_gen.store(gen, Ordering::SeqCst);
+    Some(gen)
+}
+
+fn release_busy_gen(busy_gen: &AtomicU64, owner_gen: u64) -> bool {
+    if owner_gen == 0 || owner_gen == BUSY_CLAIMING {
+        return false;
+    }
+    busy_gen
+        .compare_exchange(owner_gen, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+struct BusyGenGuard<'a> {
+    slot: &'a AtomicU64,
+    gen: u64,
+    released: bool,
+}
+
+impl<'a> BusyGenGuard<'a> {
+    fn new(slot: &'a AtomicU64, gen: u64) -> Self {
+        Self {
+            slot,
+            gen,
+            released: false,
+        }
+    }
+
+    fn release_now(&mut self) {
+        if !self.released {
+            self.released = true;
+            release_busy_gen(self.slot, self.gen);
+        }
+    }
+}
+
+impl Drop for BusyGenGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.release_now();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompletionAction {
+    ApplyCurrent,
+    StaleRestoreButton,
+    StaleKeepDisabled,
+}
+
+fn classify_completion(msg_gen: u64, current_gen: u64, busy_gen: u64) -> CompletionAction {
+    if msg_gen == current_gen {
+        CompletionAction::ApplyCurrent
+    } else if busy_gen == 0 {
+        CompletionAction::StaleRestoreButton
+    } else {
+        CompletionAction::StaleKeepDisabled
+    }
+}
+
+fn busy_status_text(scan_busy: bool, update_busy: bool) -> &'static str {
+    match (scan_busy, update_busy) {
+        (true, true) => STATUS_BOTH_BUSY,
+        (true, false) => STATUS_SCAN_BUSY,
+        (false, true) => STATUS_UPDATE_BUSY,
+        (false, false) => "",
+    }
+}
+
+fn next_status_after_stale_completion(
+    current_text: &str,
+    scan_busy: bool,
+    update_busy: bool,
+) -> Option<&'static str> {
+    if matches!(
+        current_text,
+        STATUS_BOTH_BUSY | STATUS_SCAN_BUSY | STATUS_UPDATE_BUSY
+    ) {
+        Some(busy_status_text(scan_busy, update_busy))
+    } else {
+        None
+    }
+}
+
+unsafe fn refresh_busy_status_if_placeholder(hwnd: HWND) {
+    let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
+    if lbl.is_null() {
+        return;
+    }
+    let current = get_edit_text(hwnd, ID_LBL_STATUS);
+    if let Some(next) = next_status_after_stale_completion(
+        &current,
+        is_busy(&SCAN_BUSY_GEN),
+        is_busy(&UPDATE_BUSY_GEN),
+    ) {
+        SetWindowTextW(lbl, to_wide(next).as_ptr());
     }
 }
 
 unsafe fn post_to_active_settings(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
-    let raw = ACTIVE_SETTINGS_HWND.load(Ordering::Acquire);
+    let raw = ACTIVE_SETTINGS_HWND.load(Ordering::SeqCst);
     if raw == 0 {
         return false;
     }
@@ -259,7 +376,6 @@ where
             DeleteObject(edit_brush as _);
             return;
         }
-        ACTIVE_SETTINGS_HWND.store(hwnd as usize, Ordering::Release);
         apply_dwm_dark_titlebar(hwnd, pal.dark);
 
         let font = create_ui_font(SETTINGS_FONT_DIP, s);
@@ -394,28 +510,22 @@ where
         make_ctrl("BUTTON", "保存", 0, BS_DEFPUSHBUTTON | WS_TABSTOP, cw_dip - pad_dip - 142.0, btn_y, 68.0, 32.0, ID_BTN_SAVE);
         make_ctrl("BUTTON", "取消", 0, WS_TABSTOP, cw_dip - pad_dip - 68.0, btn_y, 68.0, 32.0, ID_BTN_CANCEL);
 
-        let scan_busy = SCAN_IN_PROGRESS.load(Ordering::Acquire);
-        let update_busy = UPDATE_IN_PROGRESS.load(Ordering::Acquire);
+        // Publish active HWND (SeqCst) AFTER all controls exist and BEFORE checking busy state,
+        // pairing with worker SeqCst release-before-post so a reopened window never misses a wakeup.
+        ACTIVE_SETTINGS_HWND.store(hwnd as usize, Ordering::SeqCst);
+        let scan_busy = is_busy(&SCAN_BUSY_GEN);
+        let update_busy = is_busy(&UPDATE_BUSY_GEN);
         if scan_busy {
             EnableWindow(GetDlgItem(hwnd, ID_BTN_SCAN), 0);
         }
         if update_busy {
             EnableWindow(GetDlgItem(hwnd, ID_BTN_UPDATE), 0);
         }
-        if scan_busy && update_busy {
+        let initial_status = busy_status_text(scan_busy, update_busy);
+        if !initial_status.is_empty() {
             SetWindowTextW(
                 GetDlgItem(hwnd, ID_LBL_STATUS),
-                to_wide("上一次扫描与更新任务仍在后台执行，请稍候...").as_ptr(),
-            );
-        } else if scan_busy {
-            SetWindowTextW(
-                GetDlgItem(hwnd, ID_LBL_STATUS),
-                to_wide("上一次局域网扫描仍在后台执行，请稍候...").as_ptr(),
-            );
-        } else if update_busy {
-            SetWindowTextW(
-                GetDlgItem(hwnd, ID_LBL_STATUS),
-                to_wide("上一次更新任务仍在后台执行，请稍候...").as_ptr(),
+                to_wide(initial_status).as_ptr(),
             );
         }
 
@@ -559,13 +669,17 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     0
                 }
                 ID_BTN_SCAN => {
-                    if SCAN_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+                    let dev = SETTINGS_STATE.with(|c| c.borrow().as_ref().map(|s| Arc::clone(&s.dev)));
+                    let Some(dev) = dev else {
+                        return 0;
+                    };
+                    let Some(gen) = try_acquire_busy_gen(&SCAN_BUSY_GEN, &SCAN_GEN) else {
                         let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
                         if !lbl.is_null() {
-                            SetWindowTextW(lbl, to_wide("上一次扫描仍在后台执行，请稍候...").as_ptr());
+                            SetWindowTextW(lbl, to_wide(STATUS_SCAN_BUSY).as_ptr());
                         }
                         return 0;
-                    }
+                    };
                     let hint = get_edit_text(hwnd, ID_EDIT_ADDR);
                     let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
                     let btn = GetDlgItem(hwnd, ID_BTN_SCAN);
@@ -573,32 +687,25 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         EnableWindow(btn, 0);
                     }
                     SetWindowTextW(lbl, to_wide("正在扫描局域网 5555 无线 ADB 设备...").as_ptr());
-                    let dev = SETTINGS_STATE.with(|c| c.borrow().as_ref().map(|s| Arc::clone(&s.dev)));
-                    if let Some(dev) = dev {
-                        let gen = SCAN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-                        std::thread::spawn(move || {
-                            let _reset = AtomicFlagReset(&SCAN_IN_PROGRESS);
-                            let found = scan_lan_adb_devices(&dev, &hint);
-                            if SCAN_GEN.load(Ordering::Acquire) != gen {
-                                return;
-                            }
+                    std::thread::spawn(move || {
+                        let mut busy_guard = BusyGenGuard::new(&SCAN_BUSY_GEN, gen);
+                        let found = scan_lan_adb_devices(&dev, &hint);
+                        if SCAN_GEN.load(Ordering::Acquire) == gen {
                             if let Ok(mut slot) = SCAN_RESULT.lock() {
                                 *slot = Some((gen, found));
                             }
-                            if !post_to_active_settings(WM_SCAN_DONE, gen as WPARAM, 0) {
-                                if let Ok(mut slot) = SCAN_RESULT.lock() {
-                                    if slot.as_ref().is_some_and(|(g, _)| *g == gen) {
-                                        *slot = None;
-                                    }
+                        }
+                        // Release busy ownership BEFORE posting so the UI thread never sees a
+                        // transient false-busy window immediately after handling WM_SCAN_DONE.
+                        busy_guard.release_now();
+                        if !post_to_active_settings(WM_SCAN_DONE, gen as WPARAM, 0) {
+                            if let Ok(mut slot) = SCAN_RESULT.lock() {
+                                if slot.as_ref().is_some_and(|(g, _)| *g == gen) {
+                                    *slot = None;
                                 }
                             }
-                        });
-                    } else {
-                        SCAN_IN_PROGRESS.store(false, Ordering::Release);
-                        if !btn.is_null() {
-                            EnableWindow(btn, 1);
                         }
-                    }
+                    });
                     0
                 }
                 ID_BTN_TEST => {
@@ -676,13 +783,13 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     0
                 }
                 ID_BTN_UPDATE => {
-                    if UPDATE_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+                    let Some(gen) = try_acquire_busy_gen(&UPDATE_BUSY_GEN, &UPDATE_GEN) else {
                         let lbl = GetDlgItem(hwnd, ID_LBL_STATUS);
                         if !lbl.is_null() {
-                            SetWindowTextW(lbl, to_wide("上一次检查更新仍在后台执行，请稍候...").as_ptr());
+                            SetWindowTextW(lbl, to_wide(STATUS_UPDATE_BUSY).as_ptr());
                         }
                         return 0;
-                    }
+                    };
                     let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
                     if !btn.is_null() {
                         EnableWindow(btn, 0);
@@ -691,16 +798,15 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     if !lbl.is_null() {
                         SetWindowTextW(lbl, to_wide("正在检查 GitHub 最新版本...").as_ptr());
                     }
-                    let gen = UPDATE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
                     std::thread::spawn(move || {
-                        let _reset = AtomicFlagReset(&UPDATE_IN_PROGRESS);
+                        let mut busy_guard = BusyGenGuard::new(&UPDATE_BUSY_GEN, gen);
                         let res = check_latest_release();
-                        if UPDATE_GEN.load(Ordering::Acquire) != gen {
-                            return;
+                        if UPDATE_GEN.load(Ordering::Acquire) == gen {
+                            if let Ok(mut slot) = UPDATE_RESULT.lock() {
+                                *slot = Some((gen, res));
+                            }
                         }
-                        if let Ok(mut slot) = UPDATE_RESULT.lock() {
-                            *slot = Some((gen, res));
-                        }
+                        busy_guard.release_now();
                         if !post_to_active_settings(WM_UPDATE_DONE, gen as WPARAM, 0) {
                             if let Ok(mut slot) = UPDATE_RESULT.lock() {
                                 if slot.as_ref().is_some_and(|(g, _)| *g == gen) {
@@ -824,8 +930,21 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         None
                     }
                 });
-            if gen != SCAN_GEN.load(Ordering::Acquire) {
-                return 0;
+            match classify_completion(
+                gen,
+                SCAN_GEN.load(Ordering::Acquire),
+                SCAN_BUSY_GEN.load(Ordering::SeqCst),
+            ) {
+                CompletionAction::StaleKeepDisabled => return 0,
+                CompletionAction::StaleRestoreButton => {
+                    let btn = GetDlgItem(hwnd, ID_BTN_SCAN);
+                    if !btn.is_null() {
+                        EnableWindow(btn, 1);
+                    }
+                    refresh_busy_status_if_placeholder(hwnd);
+                    return 0;
+                }
+                CompletionAction::ApplyCurrent => {}
             }
             let btn = GetDlgItem(hwnd, ID_BTN_SCAN);
             if !btn.is_null() {
@@ -870,8 +989,21 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         None
                     }
                 });
-            if gen != UPDATE_GEN.load(Ordering::Acquire) {
-                return 0;
+            match classify_completion(
+                gen,
+                UPDATE_GEN.load(Ordering::Acquire),
+                UPDATE_BUSY_GEN.load(Ordering::SeqCst),
+            ) {
+                CompletionAction::StaleKeepDisabled => return 0,
+                CompletionAction::StaleRestoreButton => {
+                    let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
+                    if !btn.is_null() {
+                        EnableWindow(btn, 1);
+                    }
+                    refresh_busy_status_if_placeholder(hwnd);
+                    return 0;
+                }
+                CompletionAction::ApplyCurrent => {}
             }
             let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
             if !btn.is_null() {
@@ -907,45 +1039,47 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                                 MB_YESNOCANCEL | MB_ICONINFORMATION,
                             );
                             if ans == IDYES {
-                                if IsWindow(hwnd) != 0 && !UPDATE_IN_PROGRESS.swap(true, Ordering::AcqRel) {
-                                    if !btn.is_null() {
-                                        EnableWindow(btn, 0);
-                                    }
-                                    if !lbl.is_null() {
-                                        let dl_msg = format!("正在下载 {} 并校验 SHA256...", latest);
-                                        SetWindowTextW(lbl, to_wide(&dl_msg).as_ptr());
-                                    }
-                                    let dl_gen = UPDATE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-                                    let tag_dl = latest.clone();
-                                    let url_fb = url.clone();
-                                    std::thread::spawn(move || {
-                                        let _reset = AtomicFlagReset(&UPDATE_IN_PROGRESS);
-                                        let prep = prepare_self_update(&tag_dl);
-                                        if UPDATE_GEN.load(Ordering::Acquire) != dl_gen {
-                                            if let Ok(p) = prep {
+                                if IsWindow(hwnd) != 0 {
+                                    if let Some(dl_gen) = try_acquire_busy_gen(&UPDATE_BUSY_GEN, &UPDATE_GEN) {
+                                        if !btn.is_null() {
+                                            EnableWindow(btn, 0);
+                                        }
+                                        if !lbl.is_null() {
+                                            let dl_msg = format!("正在下载 {} 并校验 SHA256...", latest);
+                                            SetWindowTextW(lbl, to_wide(&dl_msg).as_ptr());
+                                        }
+                                        let tag_dl = latest.clone();
+                                        let url_fb = url.clone();
+                                        std::thread::spawn(move || {
+                                            let mut busy_guard = BusyGenGuard::new(&UPDATE_BUSY_GEN, dl_gen);
+                                            let prep = prepare_self_update(&tag_dl);
+                                            if UPDATE_GEN.load(Ordering::Acquire) == dl_gen {
+                                                if let Ok(mut slot) = APPLY_UPDATE_RESULT.lock() {
+                                                    if let Some((_, Ok(old_p), _)) = slot.replace((dl_gen, prep, url_fb)) {
+                                                        old_p.cleanup();
+                                                    }
+                                                }
+                                            } else if let Ok(p) = prep {
                                                 p.cleanup();
                                             }
-                                            return;
-                                        }
-                                        if let Ok(mut slot) = APPLY_UPDATE_RESULT.lock() {
-                                            if let Some((_, Ok(old_p), _)) = slot.replace((dl_gen, prep, url_fb)) {
-                                                old_p.cleanup();
-                                            }
-                                        }
-                                        if !post_to_active_settings(
-                                            WM_APPLY_UPDATE_DONE,
-                                            dl_gen as WPARAM,
-                                            0,
-                                        ) {
-                                            if let Ok(mut slot) = APPLY_UPDATE_RESULT.lock() {
-                                                if slot.as_ref().is_some_and(|(g, _, _)| *g == dl_gen) {
-                                                    if let Some((_, Ok(p), _)) = slot.take() {
-                                                        p.cleanup();
+                                            busy_guard.release_now();
+                                            if !post_to_active_settings(
+                                                WM_APPLY_UPDATE_DONE,
+                                                dl_gen as WPARAM,
+                                                0,
+                                            ) {
+                                                if let Ok(mut slot) = APPLY_UPDATE_RESULT.lock() {
+                                                    if slot.as_ref().is_some_and(|(g, _, _)| *g == dl_gen) {
+                                                        if let Some((_, Ok(p), _)) = slot.take() {
+                                                            p.cleanup();
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                    });
+                                        });
+                                    } else if !lbl.is_null() {
+                                        SetWindowTextW(lbl, to_wide(STATUS_UPDATE_BUSY).as_ptr());
+                                    }
                                 }
                             } else if ans == IDNO {
                                 open_release_url(hwnd, &url);
@@ -988,11 +1122,29 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                         None
                     }
                 });
-            if gen != UPDATE_GEN.load(Ordering::Acquire) {
-                if let Some((Ok(prep), _)) = payload {
-                    prep.cleanup();
+            match classify_completion(
+                gen,
+                UPDATE_GEN.load(Ordering::Acquire),
+                UPDATE_BUSY_GEN.load(Ordering::SeqCst),
+            ) {
+                CompletionAction::StaleKeepDisabled => {
+                    if let Some((Ok(prep), _)) = payload {
+                        prep.cleanup();
+                    }
+                    return 0;
                 }
-                return 0;
+                CompletionAction::StaleRestoreButton => {
+                    if let Some((Ok(prep), _)) = payload {
+                        prep.cleanup();
+                    }
+                    let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
+                    if !btn.is_null() {
+                        EnableWindow(btn, 1);
+                    }
+                    refresh_busy_status_if_placeholder(hwnd);
+                    return 0;
+                }
+                CompletionAction::ApplyCurrent => {}
             }
             let btn = GetDlgItem(hwnd, ID_BTN_UPDATE);
             if !btn.is_null() {
@@ -1074,14 +1226,14 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             let _ = ACTIVE_SETTINGS_HWND.compare_exchange(
                 hwnd as usize,
                 0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             );
             // Bump all async operation generations so in-flight workers started by this closed
             // window instance can NEVER inject stale results into a newly reopened Settings window.
-            SCAN_GEN.fetch_add(1, Ordering::AcqRel);
-            UPDATE_GEN.fetch_add(1, Ordering::AcqRel);
-            TEST_GEN.fetch_add(1, Ordering::AcqRel);
+            let _ = next_nonzero_gen(&SCAN_GEN);
+            let _ = next_nonzero_gen(&UPDATE_GEN);
+            let _ = next_nonzero_gen(&TEST_GEN);
             // Reclaim any posted-but-undispatched background results so closing Settings mid-flight
             // never leaks downloaded update staging dirs.
             if let Ok(mut slot) = SCAN_RESULT.lock() {
@@ -1111,5 +1263,91 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_reopen_restores_button_and_status_when_stale_worker_finishes() {
+        let busy = AtomicU64::new(0);
+        let gen_counter = AtomicU64::new(0);
+
+        // Window A starts a scan task (gen = 1).
+        let gen1 = try_acquire_busy_gen(&busy, &gen_counter).expect("first acquire succeeds");
+        assert_eq!(gen1, 1);
+        assert!(is_busy(&busy));
+
+        // Duplicate attempt while running is rejected WITHOUT advancing gen_counter.
+        assert_eq!(try_acquire_busy_gen(&busy, &gen_counter), None);
+        assert_eq!(gen_counter.load(Ordering::Acquire), 1);
+
+        // Window A closes -> generation bumps to 2, but worker gen1 is still running.
+        let win_b_gen = next_nonzero_gen(&gen_counter);
+        assert_eq!(win_b_gen, 2);
+        assert!(is_busy(&busy));
+        assert_eq!(busy_status_text(true, false), STATUS_SCAN_BUSY);
+
+        // Old worker gen1 finishes: releases busy BEFORE posting stale completion message.
+        assert!(release_busy_gen(&busy, gen1));
+        assert!(!is_busy(&busy));
+
+        // Window B receives WM_SCAN_DONE(gen1): must NOT apply stale result, MUST restore button!
+        assert_eq!(
+            classify_completion(gen1, win_b_gen, busy.load(Ordering::SeqCst)),
+            CompletionAction::StaleRestoreButton
+        );
+        assert_eq!(
+            next_status_after_stale_completion(STATUS_SCAN_BUSY, false, false),
+            Some("")
+        );
+        // Dual-busy banner steps down cleanly when only one task finished, and user messages stay untouched.
+        assert_eq!(
+            next_status_after_stale_completion(STATUS_BOTH_BUSY, false, true),
+            Some(STATUS_UPDATE_BUSY)
+        );
+        assert_eq!(
+            next_status_after_stale_completion("连接成功！设备已就绪", false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn settings_busy_gen_cas_blocks_non_owner_and_release_before_post_allows_followup() {
+        let busy = AtomicU64::new(0);
+        let gen_counter = AtomicU64::new(0);
+
+        // Task 1 (e.g. check_latest_release) acquires gen1 and releases BEFORE posting WM_UPDATE_DONE.
+        let gen1 = try_acquire_busy_gen(&busy, &gen_counter).unwrap();
+        {
+            let mut guard = BusyGenGuard::new(&busy, gen1);
+            guard.release_now();
+            assert!(!is_busy(&busy));
+            assert_eq!(
+                classify_completion(gen1, gen_counter.load(Ordering::Acquire), busy.load(Ordering::SeqCst)),
+                CompletionAction::ApplyCurrent
+            );
+
+            // Immediate follow-up (e.g. clicking IDYES to start prepare_self_update) succeeds with zero false-busy!
+            let gen2 = try_acquire_busy_gen(&busy, &gen_counter)
+                .expect("follow-up download after release-before-post must succeed");
+            assert_eq!(gen2, 2);
+
+            // Non-owner stale gen1 CANNOT release gen2's busy slot, and dropping guard1 is also a no-op!
+            assert!(!release_busy_gen(&busy, gen1));
+            assert_eq!(busy.load(Ordering::SeqCst), gen2);
+            assert_eq!(
+                classify_completion(gen1, gen2, busy.load(Ordering::SeqCst)),
+                CompletionAction::StaleKeepDisabled
+            );
+            drop(guard);
+            assert_eq!(busy.load(Ordering::SeqCst), gen2);
+
+            // RAII drop of owner guard2 releases busy slot cleanly.
+            let _guard2 = BusyGenGuard::new(&busy, gen2);
+        }
+        assert!(!is_busy(&busy));
     }
 }
