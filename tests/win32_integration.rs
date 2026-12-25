@@ -18,7 +18,7 @@ mod config {
 mod clipboard;
 
 #[allow(dead_code)]
-#[path = "../src/update_script.rs"]
+#[path = "../src/update/script.rs"]
 mod update_script;
 
 use std::ffi::{c_void, OsStr};
