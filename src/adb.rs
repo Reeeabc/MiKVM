@@ -323,19 +323,21 @@ impl DeviceController {
         st.connected = true;
         self.ensure_jars_deployed();
 
-        // Snapshot the backlight write epoch before querying the TV so a slow status probe
-        // can never overwrite a concurrent slider drag or hotkey step.
-        let bl_epoch = self.daemon_hub.backlight_epoch();
+        // Snapshot backlight probe eligibility before querying the TV. A probe can only update
+        // the cache if no backlight write was queued or in-flight at start and none arrived or
+        // completed before commit.
+        let bl_probe = self.daemon_hub.begin_backlight_probe();
 
         // If daemon is already warm, read BL & VOL in ~15ms!
-        let (fast_bl, fast_vol) = self.daemon_hub.try_query_warm_status(bl_epoch);
-        if let Some(bl) = fast_bl {
+        let warm = self.daemon_hub.try_query_warm_status(bl_probe);
+        if let Some(bl) = warm.backlight {
             st.backlight = Some(bl);
         }
-        if let Some(vol) = fast_vol {
+        if let Some(vol) = warm.volume {
             st.volume = Some(vol);
         }
-        let got_fast = st.backlight.is_some() && st.volume.is_some();
+        let mut got_raw_bl = warm.got_raw_bl;
+        let got_fast = warm.got_both_raw;
 
         let mut cmd = source::status_probe();
         if !got_fast {
@@ -359,7 +361,8 @@ impl DeviceController {
             if let Some(v) = line.strip_prefix("BL=") {
                 if let Ok(n) = v.trim().parse::<i32>() {
                     if (0..=100).contains(&n) {
-                        st.backlight = Some(self.daemon_hub.cache_backlight_if_fresh(n, bl_epoch));
+                        got_raw_bl = true;
+                        st.backlight = self.daemon_hub.cache_backlight_if_fresh(n, bl_probe);
                     }
                 }
             } else if let Some(v) = line.strip_prefix("VOL=") {
@@ -389,10 +392,10 @@ impl DeviceController {
         };
 
         // Rootless DDC/CI backlight readout fallback when TV is unrooted and displaying PC input
-        if st.backlight.is_none() && st.active_source != SignalSource::TvSystem {
+        if !got_raw_bl && st.backlight.is_none() && st.active_source != SignalSource::TvSystem {
             let hint = self.tv_monitor_hint();
             if let Some(bl) = crate::ddc::get_brightness(&hint) {
-                st.backlight = Some(self.daemon_hub.cache_backlight_if_fresh(bl, bl_epoch));
+                st.backlight = self.daemon_hub.cache_backlight_if_fresh(bl, bl_probe);
             }
         }
 
@@ -426,8 +429,7 @@ mod tests {
     use transport::FakeAdbTransport;
 
     pub(super) fn make_test_controller(fake: Arc<FakeAdbTransport>) -> DeviceController {
-        let mut cfg = AppConfig::load(std::env::temp_dir().join("mikvm_adb_unit_nonexistent.ini"));
-        let _ = std::fs::remove_file(&cfg.path);
+        let mut cfg = AppConfig::defaults_with_path(PathBuf::new());
         cfg.tv_address = "192.168.1.200:5555".to_string();
         DeviceController::with_transport(
             PathBuf::from("nonexistent_adb.exe"),

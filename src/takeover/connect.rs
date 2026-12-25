@@ -534,12 +534,7 @@ mod tests {
     #[test]
     fn control_starter_invalidates_recovery_and_aborts_superseded_start_without_io() {
         let _guard = RECOVERING_TEST_LOCK.lock().unwrap();
-        let tmp = std::env::temp_dir().join(format!(
-            "mikvm_connect_starter_test_{}.ini",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&tmp);
-        let cfg = Arc::new(Mutex::new(AppConfig::load(tmp.clone())));
+        let cfg = Arc::new(Mutex::new(AppConfig::defaults_with_path(PathBuf::new())));
         let dev = Arc::new(DeviceController::new(
             PathBuf::new(),
             PathBuf::new(),
@@ -583,6 +578,5 @@ mod tests {
         );
 
         clear_recovering_all();
-        let _ = std::fs::remove_file(&tmp);
     }
 }

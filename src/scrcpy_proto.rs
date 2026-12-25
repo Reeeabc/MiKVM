@@ -1294,10 +1294,7 @@ mod tests {
             }
         });
 
-        let cfg = crate::config::AppConfig::load(
-            std::env::temp_dir().join("mikvm_scrcpy_unit_nonexistent.ini"),
-        );
-        let _ = std::fs::remove_file(&cfg.path);
+        let cfg = crate::config::AppConfig::defaults_with_path(PathBuf::new());
         let dummy_dev = Arc::new(DeviceController::new(
             PathBuf::new(),
             PathBuf::new(),

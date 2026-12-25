@@ -181,8 +181,9 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    pub fn load(path: PathBuf) -> Self {
-        let mut cfg = Self {
+    /// Creates an in-memory default configuration bound to `path` without touching disk.
+    pub fn defaults_with_path(path: PathBuf) -> Self {
+        Self {
             path,
             load_error: None,
             tv_address: "192.168.1.200:5555".to_string(),
@@ -201,7 +202,11 @@ impl AppConfig {
             hdmi1_input: 23,
             hdmi2_input: 24,
             keymap: KeyMap::default(),
-        };
+        }
+    }
+
+    pub fn load(path: PathBuf) -> Self {
+        let mut cfg = Self::defaults_with_path(path);
         let text = match fs::read_to_string(&cfg.path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
