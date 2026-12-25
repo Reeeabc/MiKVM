@@ -1,5 +1,6 @@
 use crate::config::from_wide;
 use std::ptr;
+use std::sync::Arc;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
@@ -209,12 +210,12 @@ fn dpi_scale_for_monitor(hmon: HMONITOR) -> f32 {
     }
 }
 
-struct RawTarget {
-    source_key: (u32, i32, u32),
-    friendly_name: String,
-    edid_mfg: u16,
-    is_internal: bool,
-    rect: RECT,
+pub(crate) struct RawTarget {
+    pub(crate) source_key: (u32, i32, u32),
+    pub(crate) friendly_name: String,
+    pub(crate) edid_mfg: u16,
+    pub(crate) is_internal: bool,
+    pub(crate) rect: RECT,
 }
 
 fn query_active_display_config() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
@@ -365,7 +366,7 @@ pub fn find_tv_monitor_rect(tv_hint: &str) -> Option<RECT> {
         .map(|(_, t)| t.rect)
 }
 
-fn resolve_topology_from_targets(
+pub(crate) fn resolve_topology_from_targets(
     raw: &[RawTarget],
     tv_hint: &str,
     lid_open: bool,
@@ -916,18 +917,119 @@ pub unsafe fn parse_power_broadcast(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<
     }
 }
 
+/// Opaque snapshot of an active display layout captured before switching Extend -> Internal.
+pub(crate) enum DisplayConfigSnapshot {
+    Win32 {
+        paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+        modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+    },
+    #[cfg(test)]
+    Fake(u32),
+}
+
+/// Internal seam separating Win32 CCD (`QueryDisplayConfig` / `SetDisplayConfig`) from
+/// multi-monitor topology queries and `AutoInternalOnTv` save/restore state transitions.
+/// Two adapters exist: `Win32DisplayBackend` (production) and in-memory fakes (tests).
+pub(crate) trait DisplayBackend: Send + Sync {
+    fn query_topology(
+        &self,
+        tv_hint: &str,
+        lid_open: bool,
+        fallback_side: EdgeSide,
+    ) -> DisplayTopology;
+    fn switch_internal_only(&self) -> Option<DisplayConfigSnapshot>;
+    fn restore_config(&self, snapshot: &DisplayConfigSnapshot) -> bool;
+}
+
+pub(crate) struct Win32DisplayBackend;
+
+impl DisplayBackend for Win32DisplayBackend {
+    fn query_topology(
+        &self,
+        tv_hint: &str,
+        lid_open: bool,
+        fallback_side: EdgeSide,
+    ) -> DisplayTopology {
+        query_display_topology(tv_hint, lid_open, fallback_side)
+    }
+
+    fn switch_internal_only(&self) -> Option<DisplayConfigSnapshot> {
+        let (paths, modes) = query_active_display_config()?;
+        let ok = unsafe {
+            SetDisplayConfig(
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                SDC_APPLY | SDC_TOPOLOGY_INTERNAL,
+            ) == 0
+        };
+        if ok {
+            Some(DisplayConfigSnapshot::Win32 { paths, modes })
+        } else {
+            None
+        }
+    }
+
+    fn restore_config(&self, snapshot: &DisplayConfigSnapshot) -> bool {
+        unsafe {
+            let rc = match snapshot {
+                DisplayConfigSnapshot::Win32 { paths, modes }
+                    if !paths.is_empty() && !modes.is_empty() =>
+                {
+                    SetDisplayConfig(
+                        paths.len() as u32,
+                        paths.as_ptr(),
+                        modes.len() as u32,
+                        modes.as_ptr(),
+                        SDC_APPLY
+                            | SDC_USE_SUPPLIED_DISPLAY_CONFIG
+                            | SDC_ALLOW_CHANGES
+                            | SDC_SAVE_TO_DATABASE,
+                    )
+                }
+                _ => -1,
+            };
+            if rc == 0 {
+                return true;
+            }
+            SetDisplayConfig(
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                SDC_APPLY | SDC_TOPOLOGY_EXTEND,
+            ) == 0
+        }
+    }
+}
+
 /// Optional helper: temporarily switch Windows to "PC screen only" when entering TV mode,
 /// and restore the exact prior Extend display config when returning to DP (deferring until
 /// lid-open if the laptop lid is closed when returning to DP).
-#[derive(Default)]
 pub struct SavedDisplayConfig {
-    paths: Vec<DISPLAYCONFIG_PATH_INFO>,
-    modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+    backend: Arc<dyn DisplayBackend>,
+    snapshot: Option<DisplayConfigSnapshot>,
     switched_to_internal: bool,
     pending_restore_on_lid_open: bool,
 }
 
+impl Default for SavedDisplayConfig {
+    fn default() -> Self {
+        Self::with_backend(Arc::new(Win32DisplayBackend))
+    }
+}
+
 impl SavedDisplayConfig {
+    pub(crate) fn with_backend(backend: Arc<dyn DisplayBackend>) -> Self {
+        Self {
+            backend,
+            snapshot: None,
+            switched_to_internal: false,
+            pending_restore_on_lid_open: false,
+        }
+    }
+
     pub fn cancel_pending_restore(&mut self) {
         self.pending_restore_on_lid_open = false;
     }
@@ -937,53 +1039,34 @@ impl SavedDisplayConfig {
     }
 
     pub fn switch_to_internal_if_extended(&mut self, tv_hint: &str, lid_open: bool) -> bool {
-        let topo = query_display_topology(tv_hint, lid_open, EdgeSide::Left);
-        let can_switch = topo.tv_ghost_monitor.is_some()
-            && topo.visible_pc_monitors.iter().any(|m| m.is_internal);
-        self.switch_to_internal_with(
-            lid_open,
-            can_switch,
-            query_active_display_config,
-            || unsafe {
-                SetDisplayConfig(
-                    0,
-                    ptr::null(),
-                    0,
-                    ptr::null(),
-                    SDC_APPLY | SDC_TOPOLOGY_INTERNAL,
-                ) == 0
-            },
-        )
-    }
-
-    fn switch_to_internal_with(
-        &mut self,
-        lid_open: bool,
-        can_switch: bool,
-        capture_config: impl FnOnce() -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)>,
-        apply_internal: impl FnOnce() -> bool,
-    ) -> bool {
         // Re-entering a TV session cancels any deferred restore while keeping the saved snapshot intact.
         self.pending_restore_on_lid_open = false;
-        if self.switched_to_internal || !lid_open || !can_switch {
+        if self.switched_to_internal || !lid_open {
             return false;
         }
-        let Some((paths, modes)) = capture_config() else {
+        let topo = self.backend.query_topology(tv_hint, lid_open, EdgeSide::Left);
+        let can_switch = topo.tv_ghost_monitor.is_some()
+            && topo.visible_pc_monitors.iter().any(|m| m.is_internal);
+        if !can_switch {
+            return false;
+        }
+        let Some(snapshot) = self.backend.switch_internal_only() else {
             return false;
         };
-        if apply_internal() {
-            self.paths = paths;
-            self.modes = modes;
-            self.switched_to_internal = true;
-            self.pending_restore_on_lid_open = false;
-            diag_log!(
-                "DISP",
-                "switched Extend -> Internal (saved {} paths)",
-                self.paths.len()
-            );
-            return true;
-        }
-        false
+        let path_count = match &snapshot {
+            DisplayConfigSnapshot::Win32 { paths, .. } => paths.len(),
+            #[cfg(test)]
+            DisplayConfigSnapshot::Fake(_) => 2,
+        };
+        self.snapshot = Some(snapshot);
+        self.switched_to_internal = true;
+        self.pending_restore_on_lid_open = false;
+        diag_log!(
+            "DISP",
+            "switched Extend -> Internal (saved {} paths)",
+            path_count
+        );
+        true
     }
 
     /// Restores the saved Extend display topology immediately when `lid_open` is true.
@@ -1034,39 +1117,16 @@ impl SavedDisplayConfig {
     }
 
     fn apply_saved_config(&self) -> bool {
-        unsafe {
-            let rc = if !self.paths.is_empty() && !self.modes.is_empty() {
-                SetDisplayConfig(
-                    self.paths.len() as u32,
-                    self.paths.as_ptr(),
-                    self.modes.len() as u32,
-                    self.modes.as_ptr(),
-                    SDC_APPLY
-                        | SDC_USE_SUPPLIED_DISPLAY_CONFIG
-                        | SDC_ALLOW_CHANGES
-                        | SDC_SAVE_TO_DATABASE,
-                )
-            } else {
-                -1
-            };
-            if rc == 0 {
-                return true;
-            }
-            SetDisplayConfig(
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                SDC_APPLY | SDC_TOPOLOGY_EXTEND,
-            ) == 0
-        }
+        let Some(ref snapshot) = self.snapshot else {
+            return false;
+        };
+        self.backend.restore_config(snapshot)
     }
 
     fn clear_saved_state(&mut self) {
         self.switched_to_internal = false;
         self.pending_restore_on_lid_open = false;
-        self.paths.clear();
-        self.modes.clear();
+        self.snapshot = None;
     }
 }
 
@@ -1185,40 +1245,104 @@ mod tests {
         assert_eq!(pt.y, 800);
     }
 
+    struct StubDisplayBackend {
+        extended: std::sync::atomic::AtomicBool,
+        switch_calls: std::sync::atomic::AtomicU32,
+        restore_calls: std::sync::atomic::AtomicU32,
+        restore_ok: std::sync::atomic::AtomicBool,
+    }
+
+    impl StubDisplayBackend {
+        fn new_extended() -> Arc<Self> {
+            Arc::new(Self {
+                extended: std::sync::atomic::AtomicBool::new(true),
+                switch_calls: std::sync::atomic::AtomicU32::new(0),
+                restore_calls: std::sync::atomic::AtomicU32::new(0),
+                restore_ok: std::sync::atomic::AtomicBool::new(true),
+            })
+        }
+    }
+
+    impl DisplayBackend for StubDisplayBackend {
+        fn query_topology(
+            &self,
+            tv_hint: &str,
+            lid_open: bool,
+            fallback_side: EdgeSide,
+        ) -> DisplayTopology {
+            let mut raw = vec![RawTarget {
+                source_key: (1, 0, 0),
+                friendly_name: "Built-in Display".to_string(),
+                edid_mfg: 0x0610,
+                is_internal: true,
+                rect: RECT { left: 3840, top: 0, right: 6400, bottom: 1600 },
+            }];
+            if self.extended.load(std::sync::atomic::Ordering::Acquire) {
+                raw.push(RawTarget {
+                    source_key: (1, 0, 1),
+                    friendly_name: "Redmi G Pro 27U".to_string(),
+                    edid_mfg: EDID_MFG_XIAOMI,
+                    is_internal: false,
+                    rect: RECT { left: 0, top: 0, right: 3840, bottom: 2160 },
+                });
+            }
+            resolve_topology_from_targets(&raw, tv_hint, lid_open, fallback_side, |r| (r, 1.0))
+        }
+
+        fn switch_internal_only(&self) -> Option<DisplayConfigSnapshot> {
+            let n = self.switch_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            self.extended.store(false, std::sync::atomic::Ordering::Release);
+            Some(DisplayConfigSnapshot::Fake(n))
+        }
+
+        fn restore_config(&self, _snapshot: &DisplayConfigSnapshot) -> bool {
+            self.restore_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if self.restore_ok.load(std::sync::atomic::Ordering::Acquire) {
+                self.extended.store(true, std::sync::atomic::Ordering::Release);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
     #[test]
     fn saved_display_defers_restore_when_lid_closed_and_cancels_on_reentry() {
-        let mut saved = SavedDisplayConfig::default();
+        let backend = StubDisplayBackend::new_extended();
+        let mut saved = SavedDisplayConfig::with_backend(Arc::clone(&backend) as Arc<dyn DisplayBackend>);
         assert!(!saved.has_pending_restore());
         // Nothing saved yet -> restore_or_defer is a no-op even when lid is closed
         assert!(saved.restore_or_defer(false));
         assert!(!saved.has_pending_restore());
 
         // Exercise real internal switch seam while lid is open
-        assert!(saved.switch_to_internal_with(
-            true,
-            true,
-            || Some((
-                vec![unsafe { std::mem::zeroed() }],
-                vec![unsafe { std::mem::zeroed() }],
-            )),
-            || true,
-        ));
+        assert!(saved.switch_to_internal_if_extended("Mi Monitor", true));
+        assert_eq!(backend.switch_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert!(!backend.extended.load(std::sync::atomic::Ordering::Acquire));
 
         // Returning to DP while lid is closed must defer restore and preserve snapshot
         assert!(!saved.restore_or_defer(false));
         assert!(saved.has_pending_restore());
+        assert_eq!(backend.restore_calls.load(std::sync::atomic::Ordering::Acquire), 0);
 
         // Re-entering TV while still closed cancels pending restore without losing snapshot
-        assert!(!saved.switch_to_internal_with(false, true, || None, || false));
+        assert!(!saved.switch_to_internal_if_extended("Mi Monitor", false));
         assert!(!saved.has_pending_restore());
+        assert_eq!(backend.switch_calls.load(std::sync::atomic::Ordering::Acquire), 1);
 
         // Returning to DP while still closed defers again (proving snapshot was preserved)
         assert!(!saved.restore_or_defer(false));
         assert!(saved.has_pending_restore());
 
-        // Explicit cancel clears pending flag only
-        saved.cancel_pending_restore();
+        // Failed try_restore_now keeps snapshot intact for a subsequent retry
+        backend.restore_ok.store(false, std::sync::atomic::Ordering::Release);
+        assert!(!saved.try_restore_now());
+        assert!(saved.has_pending_restore());
+        backend.restore_ok.store(true, std::sync::atomic::Ordering::Release);
+        assert!(saved.try_restore_now());
         assert!(!saved.has_pending_restore());
+        assert!(backend.extended.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(backend.restore_calls.load(std::sync::atomic::Ordering::Acquire), 2);
     }
 
     #[test]

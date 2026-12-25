@@ -251,11 +251,6 @@ pub(super) fn mod_mask_from_held(held: u16) -> u8 {
     m
 }
 
-/// Used ONLY in TvFocused / TvLocked (strictly isolated from Windows GetAsyncKeyState).
-pub(super) fn tv_held_mod_mask() -> u8 {
-    mod_mask_from_held(HELD_MODS.load(Ordering::Relaxed))
-}
-
 pub(super) fn swallowed_is_set(vk: u16) -> bool {
     if vk >= 256 {
         return false;

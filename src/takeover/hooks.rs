@@ -1,5 +1,5 @@
 use super::state::*;
-use crate::keymap::{KeyAction, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
+use crate::keymap::{KeyAction, KeyMap, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
 use crate::scrcpy_proto::{ACTION_DOWN, ACTION_UP, MOUSE_BTN_LEFT, MOUSE_BTN_RIGHT};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -248,27 +248,24 @@ pub(super) fn reset_dead_client_guard() {
     DEAD_CLIENT_NOTIFIED.store(false, Ordering::Release);
 }
 
-/// Verifies the TV control channel is still alive before low-level hooks swallow PC input.
-/// If dead while still in a TV-capturing mode, posts `WM_CONTROL_EXITED` immediately (once)
-/// without doing any blocking lock or disk I/O inside the low-level hook.
-fn is_tv_channel_live_or_bail() -> bool {
+fn is_tv_channel_live() -> bool {
     match GLOBAL_CLIENT.try_lock() {
-        Ok(g) => match *g {
-            Some(ref c) if c.is_alive() => true,
-            _ => {
-                if !DEAD_CLIENT_NOTIFIED.swap(true, Ordering::AcqRel) {
-                    let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
-                    if host != 0 {
-                        unsafe {
-                            // wParam = 1 signals hook-detected dead channel so UI thread logs it.
-                            PostMessageW(host as HWND, WM_CONTROL_EXITED, 1, 0);
-                        }
-                    }
-                }
-                false
-            }
-        },
+        Ok(g) => matches!(*g, Some(ref c) if c.is_alive()),
         Err(_) => true,
+    }
+}
+
+/// Posts `WM_CONTROL_EXITED` immediately (once) when a hook observes a dead control channel,
+/// without doing any blocking lock or disk I/O inside the low-level hook.
+fn notify_dead_channel_once() {
+    if !DEAD_CLIENT_NOTIFIED.swap(true, Ordering::AcqRel) {
+        let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
+        if host != 0 {
+            unsafe {
+                // wParam = 1 signals hook-detected dead channel so UI thread logs it.
+                PostMessageW(host as HWND, WM_CONTROL_EXITED, 1, 0);
+            }
+        }
     }
 }
 
@@ -496,8 +493,9 @@ fn vk_to_android_keycode(vk: u16, extended: bool) -> Option<i32> {
 }
 
 /// Computes Android KeyEvent metastate bitmask strictly from our own tracked held-modifier bits
-/// (isolated from Windows GetAsyncKeyState so a modifier held during PC->TV switch never leaks!).
-fn android_metastate_from_held(held: u16) -> i32 {
+/// plus explicit lock-key toggle states (isolated from Windows GetAsyncKeyState so a modifier
+/// held during PC->TV switch never leaks!).
+fn android_metastate_from_held(held: u16, caps_lock: bool, num_lock: bool) -> i32 {
     let mut m = 0i32;
     if (held & HMOD_LSHIFT) != 0 {
         m |= AMETA_SHIFT_ON | AMETA_SHIFT_LEFT_ON;
@@ -523,15 +521,19 @@ fn android_metastate_from_held(held: u16) -> i32 {
     if (held & HMOD_RWIN) != 0 {
         m |= AMETA_META_ON | AMETA_META_RIGHT_ON;
     }
-    unsafe {
-        if (GetKeyState(VK_CAPITAL as i32) & 1) != 0 {
-            m |= AMETA_CAPS_LOCK_ON;
-        }
-        if (GetKeyState(VK_NUMLOCK as i32) & 1) != 0 {
-            m |= AMETA_NUM_LOCK_ON;
-        }
+    if caps_lock {
+        m |= AMETA_CAPS_LOCK_ON;
+    }
+    if num_lock {
+        m |= AMETA_NUM_LOCK_ON;
     }
     m
+}
+
+unsafe fn current_lock_key_states() -> (bool, bool) {
+    let caps = (GetKeyState(VK_CAPITAL as i32) & 1) != 0;
+    let num = (GetKeyState(VK_NUMLOCK as i32) & 1) != 0;
+    (caps, num)
 }
 
 fn dispatch_key_action(action: KeyAction) {
@@ -596,234 +598,484 @@ fn dispatch_key_action(action: KeyAction) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookDisposition {
+    PassThrough,
+    Swallow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyHookEffect {
+    None,
+    BailDeadChannel,
+    DispatchAction(KeyAction),
+    SendAndroidKey {
+        action: u8,
+        keycode: i32,
+        metastate: i32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyHookOutcome {
+    disposition: HookDisposition,
+    effect: KeyHookEffect,
+    diag_snapshot: Option<usize>,
+}
+
+impl KeyHookOutcome {
+    const fn pass(effect: KeyHookEffect) -> Self {
+        Self {
+            disposition: HookDisposition::PassThrough,
+            effect,
+            diag_snapshot: None,
+        }
+    }
+
+    const fn swallow(effect: KeyHookEffect, diag_snapshot: Option<usize>) -> Self {
+        Self {
+            disposition: HookDisposition::Swallow,
+            effect,
+            diag_snapshot,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KeyHookInput {
+    code: i32,
+    msg: u32,
+    vk: u16,
+    flags: u32,
+    mode: TakeoverMode,
+    channel_live: bool,
+    standby_mods: u8,
+    caps_lock: bool,
+    num_lock: bool,
+}
+
+trait KeyHookState {
+    fn held_mods(&self) -> u16;
+    fn held_mods_or(&mut self, bits: u16);
+    fn held_mods_and_not(&mut self, bits: u16);
+    fn swallowed_is_set(&self, vk: u16) -> bool;
+    fn swallowed_test_and_set(&mut self, vk: u16) -> bool;
+    fn swallowed_clear(&mut self, vk: u16) -> bool;
+}
+
+struct AtomicKeyHookState;
+
+impl KeyHookState for AtomicKeyHookState {
+    fn held_mods(&self) -> u16 {
+        HELD_MODS.load(Ordering::Relaxed)
+    }
+
+    fn held_mods_or(&mut self, bits: u16) {
+        HELD_MODS.fetch_or(bits, Ordering::Relaxed);
+    }
+
+    fn held_mods_and_not(&mut self, bits: u16) {
+        HELD_MODS.fetch_and(!bits, Ordering::Relaxed);
+    }
+
+    fn swallowed_is_set(&self, vk: u16) -> bool {
+        swallowed_is_set(vk)
+    }
+
+    fn swallowed_test_and_set(&mut self, vk: u16) -> bool {
+        swallowed_test_and_set(vk)
+    }
+
+    fn swallowed_clear(&mut self, vk: u16) -> bool {
+        swallowed_clear(vk)
+    }
+}
+
+/// Pure keyboard hook state machine driving both `WH_KEYBOARD_LL` in production and full
+/// key-sequence replay unit tests.
+fn process_keyboard_event<S: KeyHookState>(
+    state: &mut S,
+    ev: KeyHookInput,
+    keymap: Option<&KeyMap>,
+) -> KeyHookOutcome {
+    if ev.code < 0 || !ev.mode.is_session_active() || (ev.flags & LLKHF_INJECTED_FLAG) != 0 {
+        return KeyHookOutcome::pass(KeyHookEffect::None);
+    }
+
+    let is_down = ev.msg == WM_KEYDOWN || ev.msg == WM_SYSKEYDOWN;
+    let is_up = ev.msg == WM_KEYUP || ev.msg == WM_SYSKEYUP;
+
+    if ev.mode == TakeoverMode::TvStandby {
+        // Only intercept standby-global hotkeys (ReturnDp & ToggleFocus); pass all other keys to PC!
+        if is_down {
+            let mods = ev.standby_mods;
+            let diag_snapshot = if ev.vk == VK_ESCAPE
+                && (mods & (MOD_CTRL | MOD_SHIFT)) == (MOD_CTRL | MOD_SHIFT)
+            {
+                let held = state.held_mods() as usize;
+                Some((ev.mode as usize) | ((mods as usize) << 8) | (held << 16))
+            } else {
+                None
+            };
+            let matched = keymap
+                .and_then(|km| km.match_event(mods, ev.vk))
+                .filter(|a| a.is_standby_global());
+            if let Some(action) = matched {
+                let was_down = state.swallowed_test_and_set(ev.vk);
+                let effect = if !was_down {
+                    KeyHookEffect::DispatchAction(action)
+                } else {
+                    KeyHookEffect::None
+                };
+                return KeyHookOutcome::swallow(effect, diag_snapshot);
+            }
+            // Invariant: if we let a KEYDOWN pass through to Windows, clear any stale
+            // SWALLOWED_VKS bit for this VK so its matching KEYUP is NEVER swallowed
+            // (prevents stuck Ctrl/Alt/Shift in Windows if a prior KEYUP was missed).
+            state.swallowed_clear(ev.vk);
+            return KeyHookOutcome {
+                disposition: HookDisposition::PassThrough,
+                effect: KeyHookEffect::None,
+                diag_snapshot,
+            };
+        } else if is_up && state.swallowed_clear(ev.vk) {
+            return KeyHookOutcome::swallow(KeyHookEffect::None, None);
+        }
+        return KeyHookOutcome::pass(KeyHookEffect::None);
+    }
+
+    if ev.mode.is_tv_capturing() {
+        // Never swallow PC keyboard events into a dead control channel!
+        if !ev.channel_live {
+            if is_up {
+                let hmod_bit = vk_to_hmod(ev.vk);
+                if hmod_bit != 0 {
+                    state.held_mods_and_not(hmod_bit);
+                }
+                state.swallowed_clear(ev.vk);
+            }
+            return KeyHookOutcome::pass(KeyHookEffect::BailDeadChannel);
+        }
+
+        // Capture EVERY physical key for TV -> zero Windows focus / IME disturbance!
+        let hmod_bit = vk_to_hmod(ev.vk);
+        if is_down {
+            // Ignore auto-repeat of a modifier that was still held down from PC->TV switch
+            if hmod_bit != 0 && state.swallowed_is_set(ev.vk) {
+                return KeyHookOutcome::swallow(KeyHookEffect::None, None);
+            }
+            if hmod_bit != 0 {
+                state.held_mods_or(hmod_bit);
+            }
+            let held = state.held_mods();
+            let mods = mod_mask_from_held(held);
+            let diag_snapshot = if ev.vk == VK_ESCAPE
+                && (mods & (MOD_CTRL | MOD_SHIFT)) == (MOD_CTRL | MOD_SHIFT)
+            {
+                Some((ev.mode as usize) | ((mods as usize) << 8) | ((held as usize) << 16))
+            } else {
+                None
+            };
+            let matched = keymap.and_then(|km| km.match_event(mods, ev.vk));
+            let was_swallowed = state.swallowed_is_set(ev.vk);
+            match decide_tv_keydown(was_swallowed, matched) {
+                TvKeydownDecision::DispatchHotkey(action) => {
+                    state.swallowed_test_and_set(ev.vk);
+                    return KeyHookOutcome::swallow(
+                        KeyHookEffect::DispatchAction(action),
+                        diag_snapshot,
+                    );
+                }
+                TvKeydownDecision::SwallowOnly => {
+                    return KeyHookOutcome::swallow(KeyHookEffect::None, diag_snapshot);
+                }
+                TvKeydownDecision::ForwardToTv => {}
+            }
+            let extended = (ev.flags & LLKHF_EXTENDED_FLAG) != 0;
+            let effect = if let Some(kc) = vk_to_android_keycode(ev.vk, extended) {
+                let metastate = android_metastate_from_held(held, ev.caps_lock, ev.num_lock);
+                KeyHookEffect::SendAndroidKey {
+                    action: ACTION_DOWN,
+                    keycode: kc,
+                    metastate,
+                }
+            } else {
+                KeyHookEffect::None
+            };
+            return KeyHookOutcome::swallow(effect, diag_snapshot);
+        } else if is_up {
+            if hmod_bit != 0 {
+                state.held_mods_and_not(hmod_bit);
+            }
+            if state.swallowed_clear(ev.vk) {
+                return KeyHookOutcome::swallow(KeyHookEffect::None, None);
+            }
+            let extended = (ev.flags & LLKHF_EXTENDED_FLAG) != 0;
+            let effect = if let Some(kc) = vk_to_android_keycode(ev.vk, extended) {
+                let metastate =
+                    android_metastate_from_held(state.held_mods(), ev.caps_lock, ev.num_lock);
+                KeyHookEffect::SendAndroidKey {
+                    action: ACTION_UP,
+                    keycode: kc,
+                    metastate,
+                }
+            } else {
+                KeyHookEffect::None
+            };
+            return KeyHookOutcome::swallow(effect, None);
+        }
+    }
+
+    KeyHookOutcome::pass(KeyHookEffect::None)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseHookEffect {
+    None,
+    BailDeadChannel,
+    MouseButton { button: u8, down: bool },
+    TapKeycode(i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MouseHookOutcome {
+    disposition: HookDisposition,
+    effect: MouseHookEffect,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MouseHookInput {
+    code: i32,
+    msg: u32,
+    flags: u32,
+    mouse_data: u32,
+    mode: TakeoverMode,
+    channel_live: bool,
+    now_ms: u32,
+}
+
+trait MouseHookState {
+    fn set_lbutton_down(&mut self, down: bool);
+    fn last_wheel_ms(&self) -> u32;
+    fn set_last_wheel_ms(&mut self, ms: u32);
+}
+
+struct AtomicMouseHookState;
+
+impl MouseHookState for AtomicMouseHookState {
+    fn set_lbutton_down(&mut self, down: bool) {
+        TV_LBUTTON_DOWN.store(down, Ordering::Relaxed);
+    }
+
+    fn last_wheel_ms(&self) -> u32 {
+        LAST_WHEEL_MS.load(Ordering::Relaxed)
+    }
+
+    fn set_last_wheel_ms(&mut self, ms: u32) {
+        LAST_WHEEL_MS.store(ms, Ordering::Relaxed);
+    }
+}
+
+/// Pure mouse hook state machine driving both `WH_MOUSE_LL` in production and unit tests.
+fn process_mouse_event<S: MouseHookState>(state: &mut S, ev: MouseHookInput) -> MouseHookOutcome {
+    if ev.code < 0 || !ev.mode.is_tv_capturing() {
+        return MouseHookOutcome {
+            disposition: HookDisposition::PassThrough,
+            effect: MouseHookEffect::None,
+        };
+    }
+    if !ev.channel_live {
+        state.set_lbutton_down(false);
+        return MouseHookOutcome {
+            disposition: HookDisposition::PassThrough,
+            effect: MouseHookEffect::BailDeadChannel,
+        };
+    }
+    if (ev.flags & LLMHF_INJECTED_FLAG) != 0 {
+        return MouseHookOutcome {
+            disposition: HookDisposition::PassThrough,
+            effect: MouseHookEffect::None,
+        };
+    }
+    let effect = match ev.msg {
+        // Relative deltas are delivered at full fidelity via WM_INPUT; freeze Windows cursor.
+        WM_MOUSEMOVE | WM_MBUTTONUP | WM_XBUTTONUP => MouseHookEffect::None,
+        WM_LBUTTONDOWN => {
+            state.set_lbutton_down(true);
+            MouseHookEffect::MouseButton {
+                button: MOUSE_BTN_LEFT,
+                down: true,
+            }
+        }
+        WM_LBUTTONUP => {
+            state.set_lbutton_down(false);
+            MouseHookEffect::MouseButton {
+                button: MOUSE_BTN_LEFT,
+                down: false,
+            }
+        }
+        WM_RBUTTONDOWN => MouseHookEffect::MouseButton {
+            button: MOUSE_BTN_RIGHT,
+            down: true,
+        },
+        WM_RBUTTONUP => MouseHookEffect::MouseButton {
+            button: MOUSE_BTN_RIGHT,
+            down: false,
+        },
+        // Preserves MiKVM default +hbh mapping: Middle button -> HOME (3)
+        WM_MBUTTONDOWN => MouseHookEffect::TapKeycode(3),
+        WM_XBUTTONDOWN => {
+            let xbtn = ((ev.mouse_data >> 16) & 0xFFFF) as u16;
+            // XBUTTON1 (Back) -> BACK (4), XBUTTON2 (Forward) -> HOME (3)
+            let kc = if xbtn == 1 { 4 } else { 3 };
+            MouseHookEffect::TapKeycode(kc)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((ev.mouse_data >> 16) & 0xFFFF) as i16;
+            if delta != 0 && ev.now_ms.wrapping_sub(state.last_wheel_ms()) >= 50 {
+                state.set_last_wheel_ms(ev.now_ms);
+                MouseHookEffect::TapKeycode(if delta > 0 { 19 } else { 20 })
+            } else {
+                MouseHookEffect::None
+            }
+        }
+        WM_MOUSEHWHEEL => {
+            let delta = ((ev.mouse_data >> 16) & 0xFFFF) as i16;
+            if delta != 0 && ev.now_ms.wrapping_sub(state.last_wheel_ms()) >= 50 {
+                state.set_last_wheel_ms(ev.now_ms);
+                MouseHookEffect::TapKeycode(if delta > 0 { 22 } else { 21 })
+            } else {
+                MouseHookEffect::None
+            }
+        }
+        _ => {
+            return MouseHookOutcome {
+                disposition: HookDisposition::PassThrough,
+                effect: MouseHookEffect::None,
+            };
+        }
+    };
+    MouseHookOutcome {
+        disposition: HookDisposition::Swallow,
+        effect,
+    }
+}
+
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let mode = current_mode();
     if code >= 0 && mode.is_session_active() {
         let kb = &*(lp as *const KBDLLHOOKSTRUCT);
-        if (kb.flags & LLKHF_INJECTED_FLAG) == 0 {
-            let vk = kb.vkCode as u16;
-            let msg = wp as u32;
-            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        let msg = wp as u32;
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let injected = (kb.flags & LLKHF_INJECTED_FLAG) != 0;
+        let standby_mods = if !injected && mode == TakeoverMode::TvStandby && is_down {
+            standby_mod_mask()
+        } else {
+            0
+        };
+        let channel_live = if !injected && mode.is_tv_capturing() {
+            is_tv_channel_live()
+        } else {
+            true
+        };
+        let (caps_lock, num_lock) = if !injected && mode.is_tv_capturing() && channel_live {
+            current_lock_key_states()
+        } else {
+            (false, false)
+        };
+        let km_guard = if !injected && is_down {
+            ACTIVE_KEYMAP.try_lock().ok()
+        } else {
+            None
+        };
+        let outcome = process_keyboard_event(
+            &mut AtomicKeyHookState,
+            KeyHookInput {
+                code,
+                msg,
+                vk: kb.vkCode as u16,
+                flags: kb.flags,
+                mode,
+                channel_live,
+                standby_mods,
+                caps_lock,
+                num_lock,
+            },
+            km_guard.as_deref().and_then(|o| o.as_ref()),
+        );
+        drop(km_guard);
 
-            if mode == TakeoverMode::TvStandby {
-                // Only intercept standby-global hotkeys (ReturnDp & ToggleFocus); pass all other keys to PC!
-                if is_down {
-                    let mods = standby_mod_mask();
-                    if vk == VK_ESCAPE && (mods & (MOD_CTRL | MOD_SHIFT)) == (MOD_CTRL | MOD_SHIFT) {
-                        let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
-                        if host != 0 {
-                            let held = HELD_MODS.load(Ordering::Relaxed) as usize;
-                            let payload = (mode as usize) | ((mods as usize) << 8) | (held << 16);
-                            PostMessageW(host as HWND, WM_DIAG_SNAPSHOT, payload, 0);
-                        }
+        if let Some(payload) = outcome.diag_snapshot {
+            let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
+            if host != 0 {
+                PostMessageW(host as HWND, WM_DIAG_SNAPSHOT, payload, 0);
+            }
+        }
+        match outcome.effect {
+            KeyHookEffect::None => {}
+            KeyHookEffect::BailDeadChannel => notify_dead_channel_once(),
+            KeyHookEffect::DispatchAction(action) => dispatch_key_action(action),
+            KeyHookEffect::SendAndroidKey {
+                action,
+                keycode,
+                metastate,
+            } => {
+                if let Ok(g) = GLOBAL_CLIENT.try_lock() {
+                    if let Some(ref client) = *g {
+                        client.send_keycode(action, keycode, 0, metastate);
                     }
-                    let matched = ACTIVE_KEYMAP
-                        .try_lock()
-                        .ok()
-                        .and_then(|g| g.as_ref().and_then(|km| km.match_event(mods, vk)))
-                        .filter(|a| a.is_standby_global());
-                    if let Some(action) = matched {
-                        let was_down = swallowed_test_and_set(vk);
-                        if !was_down {
-                            dispatch_key_action(action);
-                        }
-                        return 1;
-                    }
-                    // Invariant: if we let a KEYDOWN pass through to Windows, clear any stale
-                    // SWALLOWED_VKS bit for this VK so its matching KEYUP is NEVER swallowed
-                    // (prevents stuck Ctrl/Alt/Shift in Windows if a prior KEYUP was missed).
-                    swallowed_clear(vk);
-                } else if is_up && swallowed_clear(vk) {
-                    return 1;
-                }
-            } else if mode.is_tv_capturing() {
-                // Never swallow PC keyboard events into a dead control channel!
-                if !is_tv_channel_live_or_bail() {
-                    if is_up {
-                        let hmod_bit = vk_to_hmod(vk);
-                        if hmod_bit != 0 {
-                            HELD_MODS.fetch_and(!hmod_bit, Ordering::Relaxed);
-                        }
-                        swallowed_clear(vk);
-                    }
-                    return CallNextHookEx(KEY_HOOK.load(Ordering::Relaxed) as HHOOK, code, wp, lp);
-                }
-                // Capture EVERY physical key for TV -> zero Windows focus / IME disturbance!
-                let hmod_bit = vk_to_hmod(vk);
-                if is_down {
-                    // Ignore auto-repeat of a modifier that was still held down from PC->TV switch
-                    if hmod_bit != 0 && swallowed_is_set(vk) {
-                        return 1;
-                    }
-                    if hmod_bit != 0 {
-                        HELD_MODS.fetch_or(hmod_bit, Ordering::Relaxed);
-                    }
-                    let mods = tv_held_mod_mask();
-                    if vk == VK_ESCAPE && (mods & (MOD_CTRL | MOD_SHIFT)) == (MOD_CTRL | MOD_SHIFT) {
-                        let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
-                        if host != 0 {
-                            let held = HELD_MODS.load(Ordering::Relaxed) as usize;
-                            let payload = (mode as usize) | ((mods as usize) << 8) | (held << 16);
-                            PostMessageW(host as HWND, WM_DIAG_SNAPSHOT, payload, 0);
-                        }
-                    }
-                    let matched = ACTIVE_KEYMAP
-                        .try_lock()
-                        .ok()
-                        .and_then(|g| g.as_ref().and_then(|km| km.match_event(mods, vk)));
-                    let was_swallowed = swallowed_is_set(vk);
-                    match decide_tv_keydown(was_swallowed, matched) {
-                        TvKeydownDecision::DispatchHotkey(action) => {
-                            swallowed_test_and_set(vk);
-                            dispatch_key_action(action);
-                            return 1;
-                        }
-                        TvKeydownDecision::SwallowOnly => {
-                            return 1;
-                        }
-                        TvKeydownDecision::ForwardToTv => {}
-                    }
-                    let extended = (kb.flags & LLKHF_EXTENDED_FLAG) != 0;
-                    if let Some(kc) = vk_to_android_keycode(vk, extended) {
-                        let meta = android_metastate_from_held(HELD_MODS.load(Ordering::Relaxed));
-                        if let Ok(g) = GLOBAL_CLIENT.try_lock() {
-                            if let Some(ref client) = *g {
-                                client.send_keycode(ACTION_DOWN, kc, 0, meta);
-                            }
-                        }
-                    }
-                    return 1;
-                } else if is_up {
-                    if hmod_bit != 0 {
-                        HELD_MODS.fetch_and(!hmod_bit, Ordering::Relaxed);
-                    }
-                    if swallowed_clear(vk) {
-                        return 1;
-                    }
-                    let extended = (kb.flags & LLKHF_EXTENDED_FLAG) != 0;
-                    if let Some(kc) = vk_to_android_keycode(vk, extended) {
-                        let meta = android_metastate_from_held(HELD_MODS.load(Ordering::Relaxed));
-                        if let Ok(g) = GLOBAL_CLIENT.try_lock() {
-                            if let Some(ref client) = *g {
-                                client.send_keycode(ACTION_UP, kc, 0, meta);
-                            }
-                        }
-                    }
-                    return 1;
                 }
             }
+        }
+        if outcome.disposition == HookDisposition::Swallow {
+            return 1;
         }
     }
     CallNextHookEx(KEY_HOOK.load(Ordering::Relaxed) as HHOOK, code, wp, lp)
 }
 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code >= 0 && current_mode().is_tv_capturing() {
-        if !is_tv_channel_live_or_bail() {
-            TV_LBUTTON_DOWN.store(false, Ordering::Relaxed);
-            return CallNextHookEx(MOUSE_HOOK.load(Ordering::Relaxed) as HHOOK, code, wp, lp);
-        }
+    let mode = current_mode();
+    if code >= 0 && mode.is_tv_capturing() {
         let ms = &*(lp as *const MSLLHOOKSTRUCT);
-        if (ms.flags & LLMHF_INJECTED_FLAG) == 0 {
-            let msg = wp as u32;
-            match msg {
-                WM_MOUSEMOVE => {
-                    // Relative deltas are delivered at full fidelity via WM_INPUT; freeze Windows cursor.
-                    return 1;
-                }
-                WM_LBUTTONDOWN => {
-                    TV_LBUTTON_DOWN.store(true, Ordering::Relaxed);
-                    if let Ok(g) = GLOBAL_CLIENT.try_lock() {
-                        if let Some(ref c) = *g {
-                            c.send_mouse_button(MOUSE_BTN_LEFT, true);
-                        }
+        let msg = wp as u32;
+        let now_ms = if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+            get_tick_count()
+        } else {
+            0
+        };
+        let outcome = process_mouse_event(
+            &mut AtomicMouseHookState,
+            MouseHookInput {
+                code,
+                msg,
+                flags: ms.flags,
+                mouse_data: ms.mouseData,
+                mode,
+                channel_live: is_tv_channel_live(),
+                now_ms,
+            },
+        );
+        match outcome.effect {
+            MouseHookEffect::None => {}
+            MouseHookEffect::BailDeadChannel => notify_dead_channel_once(),
+            MouseHookEffect::MouseButton { button, down } => {
+                if let Ok(g) = GLOBAL_CLIENT.try_lock() {
+                    if let Some(ref c) = *g {
+                        c.send_mouse_button(button, down);
                     }
-                    return 1;
                 }
-                WM_LBUTTONUP => {
-                    TV_LBUTTON_DOWN.store(false, Ordering::Relaxed);
-                    if let Ok(g) = GLOBAL_CLIENT.try_lock() {
-                        if let Some(ref c) = *g {
-                            c.send_mouse_button(MOUSE_BTN_LEFT, false);
-                        }
-                    }
-                    return 1;
-                }
-                WM_RBUTTONDOWN => {
-                    if let Ok(g) = GLOBAL_CLIENT.try_lock() {
-                        if let Some(ref c) = *g {
-                            c.send_mouse_button(MOUSE_BTN_RIGHT, true);
-                        }
-                    }
-                    return 1;
-                }
-                WM_RBUTTONUP => {
-                    if let Ok(g) = GLOBAL_CLIENT.try_lock() {
-                        if let Some(ref c) = *g {
-                            c.send_mouse_button(MOUSE_BTN_RIGHT, false);
-                        }
-                    }
-                    return 1;
-                }
-                WM_MBUTTONDOWN => {
-                    // Preserves MiKVM default +hbh mapping: Middle button -> HOME (3)
-                    if let Ok(g) = GLOBAL_CLIENT.try_lock() {
-                        if let Some(ref c) = *g {
-                            c.tap_keycode(3);
-                        }
-                    }
-                    return 1;
-                }
-                WM_MBUTTONUP => return 1,
-                WM_XBUTTONDOWN => {
-                    let xbtn = ((ms.mouseData >> 16) & 0xFFFF) as u16;
-                    // XBUTTON1 (Back) -> BACK (4), XBUTTON2 (Forward) -> HOME (3)
-                    let kc = if xbtn == 1 { 4 } else { 3 };
-                    if let Ok(g) = GLOBAL_CLIENT.try_lock() {
-                        if let Some(ref c) = *g {
-                            c.tap_keycode(kc);
-                        }
-                    }
-                    return 1;
-                }
-                WM_XBUTTONUP => return 1,
-                WM_MOUSEWHEEL => {
-                    let delta = ((ms.mouseData >> 16) & 0xFFFF) as i16;
-                    if delta != 0 {
-                        let now = get_tick_count();
-                        let prev = LAST_WHEEL_MS.load(Ordering::Relaxed);
-                        if now.wrapping_sub(prev) >= 50 {
-                            LAST_WHEEL_MS.store(now, Ordering::Relaxed);
-                            let kc = if delta > 0 { 19 } else { 20 };
-                            if let Ok(g) = GLOBAL_CLIENT.try_lock() {
-                                if let Some(ref c) = *g {
-                                    c.tap_keycode(kc);
-                                }
-                            }
-                        }
-                    }
-                    return 1;
-                }
-                WM_MOUSEHWHEEL => {
-                    let delta = ((ms.mouseData >> 16) & 0xFFFF) as i16;
-                    if delta != 0 {
-                        let now = get_tick_count();
-                        let prev = LAST_WHEEL_MS.load(Ordering::Relaxed);
-                        if now.wrapping_sub(prev) >= 50 {
-                            LAST_WHEEL_MS.store(now, Ordering::Relaxed);
-                            let kc = if delta > 0 { 22 } else { 21 }; // DPAD_RIGHT / DPAD_LEFT
-                            if let Ok(g) = GLOBAL_CLIENT.try_lock() {
-                                if let Some(ref c) = *g {
-                                    c.tap_keycode(kc);
-                                }
-                            }
-                        }
-                    }
-                    return 1;
-                }
-                _ => {}
             }
+            MouseHookEffect::TapKeycode(kc) => {
+                if let Ok(g) = GLOBAL_CLIENT.try_lock() {
+                    if let Some(ref c) = *g {
+                        c.tap_keycode(kc);
+                    }
+                }
+            }
+        }
+        if outcome.disposition == HookDisposition::Swallow {
+            return 1;
         }
     }
     CallNextHookEx(MOUSE_HOOK.load(Ordering::Relaxed) as HHOOK, code, wp, lp)
@@ -908,5 +1160,618 @@ mod tests {
         assert_eq!(vk_to_android_keycode(VK_BROWSER_HOME, false), Some(3));
         assert_eq!(vk_to_android_keycode(VK_BROWSER_SEARCH, false), Some(84));
         assert_eq!(vk_to_android_keycode(0xFFFF, false), None);
+    }
+
+    #[derive(Default)]
+    struct FakeKeyState {
+        held_mods: u16,
+        swallowed: [u64; 4],
+    }
+
+    impl FakeKeyState {
+        fn is_swallowed_empty(&self) -> bool {
+            self.swallowed == [0; 4]
+        }
+
+        /// Mirrors `release_pc_modifiers_and_swallow()` + `HELD_MODS = 0` when entering TV capture.
+        fn simulate_enter_tv_from_pc(&mut self, pc_down_mod_vks: &[u16]) {
+            for &vk in pc_down_mod_vks {
+                self.swallowed_test_and_set(vk);
+            }
+            self.held_mods = 0;
+        }
+
+        /// Mirrors `swallow_currently_held_modifiers()` when leaving TV capture -> TvStandby.
+        fn simulate_leave_tv_to_standby(&mut self) {
+            let held = std::mem::take(&mut self.held_mods);
+            let pairs = [
+                (HMOD_LSHIFT, VK_LSHIFT),
+                (HMOD_RSHIFT, VK_RSHIFT),
+                (HMOD_LCTRL, VK_LCONTROL),
+                (HMOD_RCTRL, VK_RCONTROL),
+                (HMOD_LALT, VK_LMENU),
+                (HMOD_RALT, VK_RMENU),
+                (HMOD_LWIN, VK_LWIN),
+                (HMOD_RWIN, VK_RWIN),
+            ];
+            for (bit, vk) in pairs {
+                if (held & bit) != 0 {
+                    self.swallowed_test_and_set(vk);
+                }
+            }
+        }
+    }
+
+    impl KeyHookState for FakeKeyState {
+        fn held_mods(&self) -> u16 {
+            self.held_mods
+        }
+
+        fn held_mods_or(&mut self, bits: u16) {
+            self.held_mods |= bits;
+        }
+
+        fn held_mods_and_not(&mut self, bits: u16) {
+            self.held_mods &= !bits;
+        }
+
+        fn swallowed_is_set(&self, vk: u16) -> bool {
+            if vk >= 256 {
+                return false;
+            }
+            (self.swallowed[(vk as usize) >> 6] & (1u64 << (vk & 63))) != 0
+        }
+
+        fn swallowed_test_and_set(&mut self, vk: u16) -> bool {
+            if vk >= 256 {
+                return false;
+            }
+            let slot = &mut self.swallowed[(vk as usize) >> 6];
+            let mask = 1u64 << (vk & 63);
+            let was = (*slot & mask) != 0;
+            *slot |= mask;
+            was
+        }
+
+        fn swallowed_clear(&mut self, vk: u16) -> bool {
+            if vk >= 256 {
+                return false;
+            }
+            let slot = &mut self.swallowed[(vk as usize) >> 6];
+            let mask = 1u64 << (vk & 63);
+            let was = (*slot & mask) != 0;
+            *slot &= !mask;
+            was
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeMouseState {
+        lbutton_down: bool,
+        last_wheel_ms: u32,
+    }
+
+    impl MouseHookState for FakeMouseState {
+        fn set_lbutton_down(&mut self, down: bool) {
+            self.lbutton_down = down;
+        }
+
+        fn last_wheel_ms(&self) -> u32 {
+            self.last_wheel_ms
+        }
+
+        fn set_last_wheel_ms(&mut self, ms: u32) {
+            self.last_wheel_ms = ms;
+        }
+    }
+
+    fn key_ev(
+        mode: TakeoverMode,
+        msg: u32,
+        vk: u16,
+        standby_mods: u8,
+        channel_live: bool,
+    ) -> KeyHookInput {
+        KeyHookInput {
+            code: 0,
+            msg,
+            vk,
+            flags: 0,
+            mode,
+            channel_live,
+            standby_mods,
+            caps_lock: false,
+            num_lock: false,
+        }
+    }
+
+    #[test]
+    fn combo_hotkey_focus_switch_pairs_swallowed_keyups_across_states() {
+        let km = KeyMap::default();
+        let mut st = FakeKeyState::default();
+
+        // 1. In TvStandby, user presses Ctrl + Alt + S (ToggleFocus).
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvStandby, WM_KEYDOWN, VK_LCONTROL, MOD_CTRL, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::pass(KeyHookEffect::None)
+        );
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvStandby, WM_SYSKEYDOWN, VK_LMENU, MOD_CTRL | MOD_ALT, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::pass(KeyHookEffect::None)
+        );
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvStandby, WM_SYSKEYDOWN, b'S' as u16, MOD_CTRL | MOD_ALT, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::DispatchAction(KeyAction::ToggleFocus), None)
+        );
+
+        // 2. UI thread transitions TvStandby -> TvFocused and flushes held PC modifiers.
+        st.simulate_enter_tv_from_pc(&[VK_LCONTROL, VK_LMENU]);
+
+        // 3. Auto-repeats of Ctrl, Alt, S while still held after switching to TvFocused must be
+        //    swallowed cleanly without setting HELD_MODS or leaking ACTION_DOWN to TV.
+        for (msg, vk) in [
+            (WM_KEYDOWN, VK_LCONTROL),
+            (WM_SYSKEYDOWN, VK_LMENU),
+            (WM_SYSKEYDOWN, b'S' as u16),
+        ] {
+            assert_eq!(
+                process_keyboard_event(
+                    &mut st,
+                    key_ev(TakeoverMode::TvFocused, msg, vk, 0, true),
+                    Some(&km),
+                ),
+                KeyHookOutcome::swallow(KeyHookEffect::None, None)
+            );
+        }
+        assert_eq!(st.held_mods, 0);
+
+        // 4. Releasing S, Alt, Ctrl in TvFocused clears every swallowed bit without sending ACTION_UP.
+        for (msg, vk) in [
+            (WM_SYSKEYUP, b'S' as u16),
+            (WM_SYSKEYUP, VK_LMENU),
+            (WM_KEYUP, VK_LCONTROL),
+        ] {
+            assert_eq!(
+                process_keyboard_event(
+                    &mut st,
+                    key_ev(TakeoverMode::TvFocused, msg, vk, 0, true),
+                    Some(&km),
+                ),
+                KeyHookOutcome::swallow(KeyHookEffect::None, None)
+            );
+        }
+        assert!(st.is_swallowed_empty());
+        assert_eq!(st.held_mods, 0);
+
+        // 5. Now in TvFocused, user presses Ctrl + Alt + S to return focus to PC.
+        let r_ctrl = process_keyboard_event(
+            &mut st,
+            key_ev(TakeoverMode::TvFocused, WM_KEYDOWN, VK_LCONTROL, 0, true),
+            Some(&km),
+        );
+        assert_eq!(r_ctrl.disposition, HookDisposition::Swallow);
+        assert!(matches!(r_ctrl.effect, KeyHookEffect::SendAndroidKey { action: ACTION_DOWN, keycode: 113, .. }));
+        let r_alt = process_keyboard_event(
+            &mut st,
+            key_ev(TakeoverMode::TvFocused, WM_SYSKEYDOWN, VK_LMENU, 0, true),
+            Some(&km),
+        );
+        assert_eq!(r_alt.disposition, HookDisposition::Swallow);
+        assert!(matches!(r_alt.effect, KeyHookEffect::SendAndroidKey { action: ACTION_DOWN, keycode: 57, .. }));
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvFocused, WM_SYSKEYDOWN, b'S' as u16, 0, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::DispatchAction(KeyAction::ToggleFocus), None)
+        );
+
+        // 6. UI thread transitions TvFocused -> TvStandby, moving held Ctrl/Alt into swallowed.
+        st.simulate_leave_tv_to_standby();
+        assert_eq!(st.held_mods, 0);
+
+        // 7. Releasing S, Alt, Ctrl in TvStandby swallows all 3 KEYUPs so nothing leaks to Windows.
+        for (msg, vk) in [
+            (WM_SYSKEYUP, b'S' as u16),
+            (WM_SYSKEYUP, VK_LMENU),
+            (WM_KEYUP, VK_LCONTROL),
+        ] {
+            assert_eq!(
+                process_keyboard_event(
+                    &mut st,
+                    key_ev(TakeoverMode::TvStandby, msg, vk, 0, true),
+                    Some(&km),
+                ),
+                KeyHookOutcome::swallow(KeyHookEffect::None, None)
+            );
+        }
+        assert!(st.is_swallowed_empty());
+
+        // 8. Next normal PC keystroke passes cleanly through in TvStandby.
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvStandby, WM_KEYDOWN, b'A' as u16, 0, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::pass(KeyHookEffect::None)
+        );
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvStandby, WM_KEYUP, b'A' as u16, 0, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::pass(KeyHookEffect::None)
+        );
+    }
+
+    #[test]
+    fn held_repeat_and_stale_swallowed_bit_recovery_sequences() {
+        let km = KeyMap::default();
+        let mut st = FakeKeyState::default();
+
+        // Repeatable VolUp (PgUp) fires repeatedly while held, then swallows its KEYUP cleanly.
+        for _ in 0..3 {
+            assert_eq!(
+                process_keyboard_event(
+                    &mut st,
+                    key_ev(TakeoverMode::TvFocused, WM_KEYDOWN, VK_PRIOR, 0, true),
+                    Some(&km),
+                ),
+                KeyHookOutcome::swallow(KeyHookEffect::DispatchAction(KeyAction::VolUp), None)
+            );
+        }
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvFocused, WM_KEYUP, VK_PRIOR, 0, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::None, None)
+        );
+        assert!(st.is_swallowed_empty());
+
+        // Repeatable BrightnessUp (Ctrl+Alt+Up) repeats while Ctrl+Alt stay in held_mods.
+        let _ = process_keyboard_event(
+            &mut st,
+            key_ev(TakeoverMode::TvFocused, WM_KEYDOWN, VK_LCONTROL, 0, true),
+            Some(&km),
+        );
+        let _ = process_keyboard_event(
+            &mut st,
+            key_ev(TakeoverMode::TvFocused, WM_SYSKEYDOWN, VK_LMENU, 0, true),
+            Some(&km),
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                process_keyboard_event(
+                    &mut st,
+                    key_ev(TakeoverMode::TvFocused, WM_SYSKEYDOWN, VK_UP, 0, true),
+                    Some(&km),
+                ),
+                KeyHookOutcome::swallow(KeyHookEffect::DispatchAction(KeyAction::BrightnessUp), None)
+            );
+        }
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvFocused, WM_SYSKEYUP, VK_UP, 0, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::None, None)
+        );
+
+        // Non-repeatable Menu (F12) fires once then swallows repeats until released.
+        st = FakeKeyState::default();
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvFocused, WM_KEYDOWN, VK_F12, 0, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::DispatchAction(KeyAction::Menu), None)
+        );
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvFocused, WM_KEYDOWN, VK_F12, 0, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::None, None)
+        );
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvFocused, WM_KEYUP, VK_F12, 0, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::None, None)
+        );
+        assert!(st.is_swallowed_empty());
+
+        // Stale swallowed bit recovery in TvStandby: if an unmatched KEYDOWN passes to Windows,
+        // its stale swallowed bit MUST be cleared so the subsequent KEYUP also passes to Windows.
+        st.swallowed_test_and_set(VK_LCONTROL);
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvStandby, WM_KEYDOWN, VK_LCONTROL, MOD_CTRL, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::pass(KeyHookEffect::None)
+        );
+        assert!(!st.swallowed_is_set(VK_LCONTROL));
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvStandby, WM_KEYUP, VK_LCONTROL, 0, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::pass(KeyHookEffect::None)
+        );
+    }
+
+    #[test]
+    fn dead_channel_bails_and_passes_input_through_for_keyboard_and_mouse() {
+        let km = KeyMap::default();
+        let mut ks = FakeKeyState::default();
+
+        // Hold Shift while channel is live.
+        let _ = process_keyboard_event(
+            &mut ks,
+            key_ev(TakeoverMode::TvFocused, WM_KEYDOWN, VK_LSHIFT, 0, true),
+            Some(&km),
+        );
+        ks.swallowed_test_and_set(b'S' as u16);
+        assert_eq!(ks.held_mods, HMOD_LSHIFT);
+
+        // Channel drops: KEYDOWN must NOT be swallowed and triggers BailDeadChannel.
+        assert_eq!(
+            process_keyboard_event(
+                &mut ks,
+                key_ev(TakeoverMode::TvFocused, WM_KEYDOWN, b'A' as u16, 0, false),
+                Some(&km),
+            ),
+            KeyHookOutcome::pass(KeyHookEffect::BailDeadChannel)
+        );
+        // Releasing Shift & S while dead clears held_mods & swallowed bits while passing through.
+        assert_eq!(
+            process_keyboard_event(
+                &mut ks,
+                key_ev(TakeoverMode::TvFocused, WM_KEYUP, VK_LSHIFT, 0, false),
+                Some(&km),
+            ),
+            KeyHookOutcome::pass(KeyHookEffect::BailDeadChannel)
+        );
+        assert_eq!(
+            process_keyboard_event(
+                &mut ks,
+                key_ev(TakeoverMode::TvFocused, WM_KEYUP, b'S' as u16, 0, false),
+                Some(&km),
+            ),
+            KeyHookOutcome::pass(KeyHookEffect::BailDeadChannel)
+        );
+        assert_eq!(ks.held_mods, 0);
+        assert!(ks.is_swallowed_empty());
+
+        // Mouse hook: left button held while live, then channel dies -> clears lbutton_down & passes through.
+        let mut ms = FakeMouseState::default();
+        assert_eq!(
+            process_mouse_event(
+                &mut ms,
+                MouseHookInput {
+                    code: 0,
+                    msg: WM_LBUTTONDOWN,
+                    flags: 0,
+                    mouse_data: 0,
+                    mode: TakeoverMode::TvFocused,
+                    channel_live: true,
+                    now_ms: 100,
+                }
+            ),
+            MouseHookOutcome {
+                disposition: HookDisposition::Swallow,
+                effect: MouseHookEffect::MouseButton {
+                    button: MOUSE_BTN_LEFT,
+                    down: true,
+                },
+            }
+        );
+        assert!(ms.lbutton_down);
+        assert_eq!(
+            process_mouse_event(
+                &mut ms,
+                MouseHookInput {
+                    code: 0,
+                    msg: WM_MOUSEMOVE,
+                    flags: 0,
+                    mouse_data: 0,
+                    mode: TakeoverMode::TvFocused,
+                    channel_live: false,
+                    now_ms: 120,
+                }
+            ),
+            MouseHookOutcome {
+                disposition: HookDisposition::PassThrough,
+                effect: MouseHookEffect::BailDeadChannel,
+            }
+        );
+        assert!(!ms.lbutton_down);
+    }
+
+    #[test]
+    fn mod_win_never_hijacks_hotkeys_and_mouse_events_map_cleanly() {
+        let km = KeyMap::default();
+        let mut ks = FakeKeyState::default();
+
+        // In TvStandby, Win+Ctrl+Alt+D / Win+Ctrl+Alt+S / Win+Shift+S must NEVER hijack ReturnDp/ToggleFocus.
+        for (vk, mods) in [
+            (b'D' as u16, MOD_WIN | MOD_CTRL | MOD_ALT),
+            (b'S' as u16, MOD_WIN | MOD_CTRL | MOD_ALT),
+            (b'S' as u16, MOD_WIN | MOD_SHIFT),
+            (b'D' as u16, MOD_WIN),
+        ] {
+            assert_eq!(
+                process_keyboard_event(
+                    &mut ks,
+                    key_ev(TakeoverMode::TvStandby, WM_KEYDOWN, vk, mods, true),
+                    Some(&km),
+                ),
+                KeyHookOutcome::pass(KeyHookEffect::None)
+            );
+        }
+
+        // In TvFocused, holding LWIN sets MOD_WIN so Win+Ctrl+Alt+D does NOT trigger ReturnDp
+        // and forwards Android KEYCODE_D with META_META_ON | META_CTRL_ON | META_ALT_ON.
+        for vk in [VK_LWIN, VK_LCONTROL, VK_LMENU] {
+            let _ = process_keyboard_event(
+                &mut ks,
+                key_ev(TakeoverMode::TvFocused, WM_KEYDOWN, vk, 0, true),
+                Some(&km),
+            );
+        }
+        let win_d = process_keyboard_event(
+            &mut ks,
+            key_ev(TakeoverMode::TvFocused, WM_KEYDOWN, b'D' as u16, 0, true),
+            Some(&km),
+        );
+        assert_eq!(win_d.disposition, HookDisposition::Swallow);
+        assert_eq!(
+            win_d.effect,
+            KeyHookEffect::SendAndroidKey {
+                action: ACTION_DOWN,
+                keycode: 32, // KEYCODE_D
+                metastate: AMETA_META_ON
+                    | AMETA_META_LEFT_ON
+                    | AMETA_CTRL_ON
+                    | AMETA_CTRL_LEFT_ON
+                    | AMETA_ALT_ON
+                    | AMETA_ALT_LEFT_ON,
+            }
+        );
+
+        // Injected keyboard and mouse events always pass through untouched.
+        assert_eq!(
+            process_keyboard_event(
+                &mut ks,
+                KeyHookInput {
+                    flags: LLKHF_INJECTED_FLAG,
+                    ..key_ev(TakeoverMode::TvFocused, WM_KEYDOWN, b'A' as u16, 0, true)
+                },
+                Some(&km),
+            ),
+            KeyHookOutcome::pass(KeyHookEffect::None)
+        );
+
+        // Mouse wheel 50ms debounce & button mappings.
+        let mut ms = FakeMouseState {
+            lbutton_down: false,
+            last_wheel_ms: 1000,
+        };
+        let wheel_up = (120i16 as u16 as u32) << 16;
+        let wheel_down = (-120i16 as u16 as u32) << 16;
+        // Too soon (< 50ms): swallowed with no tap
+        assert_eq!(
+            process_mouse_event(
+                &mut ms,
+                MouseHookInput {
+                    code: 0,
+                    msg: WM_MOUSEWHEEL,
+                    flags: 0,
+                    mouse_data: wheel_up,
+                    mode: TakeoverMode::TvFocused,
+                    channel_live: true,
+                    now_ms: 1030,
+                }
+            ),
+            MouseHookOutcome {
+                disposition: HookDisposition::Swallow,
+                effect: MouseHookEffect::None,
+            }
+        );
+        // After 50ms: emits DPAD_UP (19), then 60ms later horizontal wheel left emits DPAD_LEFT (21).
+        assert_eq!(
+            process_mouse_event(
+                &mut ms,
+                MouseHookInput {
+                    code: 0,
+                    msg: WM_MOUSEWHEEL,
+                    flags: 0,
+                    mouse_data: wheel_up,
+                    mode: TakeoverMode::TvFocused,
+                    channel_live: true,
+                    now_ms: 1050,
+                }
+            ),
+            MouseHookOutcome {
+                disposition: HookDisposition::Swallow,
+                effect: MouseHookEffect::TapKeycode(19),
+            }
+        );
+        assert_eq!(
+            process_mouse_event(
+                &mut ms,
+                MouseHookInput {
+                    code: 0,
+                    msg: WM_MOUSEHWHEEL,
+                    flags: 0,
+                    mouse_data: wheel_down,
+                    mode: TakeoverMode::TvFocused,
+                    channel_live: true,
+                    now_ms: 1110,
+                }
+            ),
+            MouseHookOutcome {
+                disposition: HookDisposition::Swallow,
+                effect: MouseHookEffect::TapKeycode(21),
+            }
+        );
+        // XBUTTON1 -> BACK (4), XBUTTON2 -> HOME (3), MBUTTON -> HOME (3)
+        assert_eq!(
+            process_mouse_event(
+                &mut ms,
+                MouseHookInput {
+                    code: 0,
+                    msg: WM_XBUTTONDOWN,
+                    flags: 0,
+                    mouse_data: 1u32 << 16,
+                    mode: TakeoverMode::TvFocused,
+                    channel_live: true,
+                    now_ms: 1120,
+                }
+            )
+            .effect,
+            MouseHookEffect::TapKeycode(4)
+        );
+        assert_eq!(
+            process_mouse_event(
+                &mut ms,
+                MouseHookInput {
+                    code: 0,
+                    msg: WM_MBUTTONDOWN,
+                    flags: 0,
+                    mouse_data: 0,
+                    mode: TakeoverMode::TvFocused,
+                    channel_live: true,
+                    now_ms: 1130,
+                }
+            )
+            .effect,
+            MouseHookEffect::TapKeycode(3)
+        );
     }
 }
