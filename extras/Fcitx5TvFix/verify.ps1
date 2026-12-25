@@ -329,8 +329,9 @@ if (Test-Path -LiteralPath $work) {
 New-Item -ItemType Directory -Path "$work\res_flat", "$work\classes", "$work\dex" -Force | Out-Null
 
 try {
-    # 5. Full cryptographic signature & certificate fingerprint verification via apksigner (v1 + v2 + v3)
-    $signOut = Invoke-CheckedCapture $apksigner @("verify", "--verbose", "--print-certs", $resolvedApk)
+    # 5. Full cryptographic signature & certificate fingerprint verification via apksigner (v1 + v2 + v3).
+    #    Pass --min-sdk-version 23 so apksigner also verifies the v1 JAR signature even though the APK targets minSdk 26.
+    $signOut = Invoke-CheckedCapture $apksigner @("verify", "--min-sdk-version", "23", "--verbose", "--print-certs", $resolvedApk)
     if ($signOut -notmatch '(?m)^Verified using v1 scheme \(JAR signing\): true\s*$') {
         throw "APK failed v1 signature verification:`n$signOut"
     }
