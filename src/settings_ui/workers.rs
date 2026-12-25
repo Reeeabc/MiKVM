@@ -38,7 +38,7 @@ pub(super) struct ApplyUpdatePayload {
 }
 
 impl ApplyUpdatePayload {
-    pub(super) fn cleanup_staging(self) {
+    fn cleanup_staging(self) {
         if let Ok(prep) = self.result {
             prep.cleanup();
         }

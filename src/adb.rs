@@ -160,7 +160,7 @@ impl DeviceController {
         self.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default()
     }
 
-    pub(super) fn tv_monitor_hint(&self) -> String {
+    fn tv_monitor_hint(&self) -> String {
         self.cfg
             .lock()
             .map(|c| c.tv_monitor_hint.clone())
@@ -419,7 +419,7 @@ impl DeviceController {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
     use transport::FakeAdbTransport;
 

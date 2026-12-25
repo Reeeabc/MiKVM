@@ -31,7 +31,7 @@ impl DeviceState {
     }
 }
 
-pub(super) fn parse_device_state(out: &str, err: &str) -> DeviceState {
+fn parse_device_state(out: &str, err: &str) -> DeviceState {
     let out_trim = out.trim().to_ascii_lowercase();
     if out_trim == "device" {
         return DeviceState::Device;

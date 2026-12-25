@@ -13,12 +13,12 @@ pub use install::{
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub(super) const GITHUB_WEB_HOST: &str = "github.com";
+const GITHUB_WEB_HOST: &str = "github.com";
 const GITHUB_WEB_LATEST_PATH: &str = "/Reeeabc/MiKVM/releases/latest";
 const GITHUB_WEB_ATOM_PATH: &str = "/Reeeabc/MiKVM/releases.atom";
 const GITHUB_API_HOST: &str = "api.github.com";
 const GITHUB_API_LATEST_PATH: &str = "/repos/Reeeabc/MiKVM/releases/latest";
-pub(super) const FALLBACK_RELEASE_URL: &str = "https://github.com/Reeeabc/MiKVM/releases/latest";
+const FALLBACK_RELEASE_URL: &str = "https://github.com/Reeeabc/MiKVM/releases/latest";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheckResult {
