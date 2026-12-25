@@ -17,7 +17,7 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | `src/lan_scan.rs` | 动态调用 `iphlpapi.dll` 枚举在线私网 `/24` 网段、32 线程并发扫描 5555 端口并校验完整 24 字节 ADB `CNXN` 握手头过滤代理/TUN 假连通（失败/非目标主机自动断开），内置单飞 `REDISCOVER_IN_PROGRESS` 守卫与 `expected_old_addr` CAS 更新，再通过 `getprop` 优先识别小米/红米电视机型 | 平台层（Windows） |
 | `src/adb_proto.rs` | 纯 Rust 直连本地 ADB Server（`127.0.0.1:5037`）TCP 协议客户端（`get-state` / `connect` / `disconnect` / `shell,v2`，带累积输出上限校验），免频繁拉起 `adb.exe` 子进程 | **100% 跨平台** |
 | `src/adb.rs` / `src/adb/{deploy,source}.rs` | ADB 命令执行（优先走 `adb_proto.rs` 5037 直连，冷启动以 `Stdio::null()` 拉起服务，超时/字节有界防句柄继承挂起；内置私有 `AdbTransport` 测试接缝与类型化 `DeviceState`）、单次切源与实时焦点核验、3 活跃 JAR 与 `scrcpy-server` 原子部署、按代次隔离且带 1.2s 写超时看门狗与 one-shot 回退的常驻按键 shell、`MiTVDaemon` 单队列合并与超时读线程（背光内置最低下限 `1` 防黑屏） | 主体跨平台（仅隐藏窗口标记与 DDC 回退为 Win32） |
-| `src/update.rs` | 按需检查更新与一键自更新模块：动态加载系统 `winhttp.dll`（仅信任 GitHub 主机 HTTPS 重定向），通过 `302 Location` + `releases.atom` 探测新版与精简说明；便携可写目录下支持拉取 `lite.zip`、纯 Rust SHA-256 强制校验、暂存区防重解析点校验、严格 `GetSystemDirectoryW` System32 工具解析，并按重试前初始快照分类优先重命名交换 `MiKVM.exe`（`.upd.bak` 失败自动回滚且不误备新增文件、必拉起原程序，保留 `config.ini` 与 `scrcpy/`） | 平台层（Windows） |
+| `src/update.rs` | 按需检查更新与一键自更新模块：动态加载系统 `winhttp.dll`（仅信任 GitHub 主机 HTTPS 重定向），通过 `302 Location` + `releases.atom` 探测新版与精简说明；便携可写目录下支持拉取 `lite.zip`、纯 Rust SHA-256 强制校验、暂存区防重解析点校验、严格 `GetSystemDirectoryW` System32 工具解析，并按重试前初始快照分类优先重命名交换 `MiKVM.exe`（通过 `MIKVM_UPDATE_READY_FILE` 就绪握手确认新版完成初始化并稳定运行后再清 `.upd.bak`，提前退出/超时未就绪自动终止并回滚拉起原程序，保留 `config.ini` 与 `scrcpy/`） | 平台层（Windows） |
 | `src/scrcpy_proto.rs` / `src/scrcpy_proto/server_log.rs` | 纯 Rust 直连 `scrcpy-server` 异步非阻塞控制通道（独立写线程 + 鼠标增量合并队列 + `1.2s` TCP 写超时 + 单次精确 `DisconnectNotifier` + `close_sync()`/`Drop` 兜底）、UHID 67 字节虚拟相对鼠标、VelocityControl 预激发单帧突发、按键注入与双向剪贴板；附按 PID 关联的服务器日志解析器 | 核心协议跨平台（`server_log.rs` 100% 跨平台，仅 `adb` 隐藏窗口标记为 Win32） |
 | `src/display.rs` | `QueryDisplayConfig` 多屏拓扑（按 `source_key` + 桌面 `RECT` 跨 GPU 复制去重，排除内屏并优先尊重显式 `TvMonitorHint`）与实际重叠接缝区间（`seam_span`）检测、小米/红米 EDID（`0xA961`）识别、合盖与系统休眠/唤醒事件（`WM_POWERBROADCAST`）、多屏防幽灵弹窗定位、可选临时切「仅电脑屏幕」与合盖延迟开盖自动还原 | 平台层（Windows） |
 | `src/clipboard.rs` | Win32 `CF_UNICODETEXT` 读写（带归属窗口与 `OpenClipboard` 重试）与密码管理器隐私剪贴板格式过滤（`ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory`） | 平台层（Windows） |
@@ -27,7 +27,7 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | `src/settings_ui.rs` / `src/keymap_ui.rs` | 原生 Win32 ComCtl32 v6 多屏设置窗口（含电脑回切信号源、深色标题栏、版本号、按代次归属 CAS 防重开卡灰的扫描/更新状态管理、诊断日志动态开关与「打开日志」按钮）与快捷键录制窗口，均支持 `WM_DPICHANGED` 动态缩放重排、实时合盖定位与 `IsDialogMessageW` 键盘导航（`Tab`/`Enter`/`Esc`） | 平台层（Windows） |
 | `src/main.rs` | 单实例互斥锁与二次启动唤起、系统托盘消息循环（`TaskbarCreated` 图标自愈 / `IsDialogMessageW` / `WM_INPUT` / `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST` / `WM_SETTINGCHANGE`）与主线程无死锁调度中枢 | 平台层（Windows） |
 | `assets/MiTVDaemon.java` | 电视端 ~3.4 KB 极轻常驻桥接进程，消除 `app_process` ART 虚拟机反复冷启动开销（异常自动解包 `InvocationTargetException`，`finally` 保证退出） | Android / MT9655 电视端 |
-| `assets/MiTVEdge.java` | 电视端 ~9.5 KB 完全自包含免 Root 3px 透明边沿悬浮传感器（内置 `SafeContentResolver` / `ShellContext` + 按需反射加载的 `ShellContextApi31`，零 `scrcpy-server` 类依赖，单调时钟节流），实现电视 → 电脑双向滑边与精确 `y` 坐标回传 | Android TV（免 Root） |
+| `assets/MiTVEdge.java` | 电视端 ~10.0 KB 完全自包含免 Root 3px 透明边沿悬浮传感器（内置 `SafeContentResolver` / `ShellContext` + 按需反射加载的 `ShellContextApi31`，零 `scrcpy-server` 类依赖，单调时钟节流 + 可取消延迟尾帧补发），实现电视 → 电脑双向滑边与精确 `y` 坐标回传 | Android TV（免 Root） |
 | `extras/Fcitx5TvFix/` | 可选 Xposed / Vector 模块源码（Modern Xposed API 101 清单 + 逐 Hook 异常隔离 + `build.ps1` / `verify.ps1`）及预编译签名 `Fcitx5TvFix-v1.0.1.apk`（16.6 KB，CI 强制校验固定 SHA-256、v2/v3 签名证书指纹与源码重建一致，打标签发布时附带 SLSA 溯源证明），修复 Fcitx5 在 HyperOS TV 非输入框界面的焦点与方向键拦截 | Android TV（仅 Root + Fcitx5） |
 
 ---
@@ -113,7 +113,7 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
 | 方向 | 报文 | 说明 |
 | :--- | :--- | :--- |
 | stdout | `READY <w> <h>` | 3px 透明悬浮边条已挂接，回报逻辑屏幕宽高（如 `1920 1080`） |
-| stdout | `H <0..10000>` | 指针悬停在边条上，附归一化位置万分比；`HOVER_ENTER` 或变化 `≥ 0.6%` 立即上报不丢尾帧 |
+| stdout | `H <0..10000>` | 指针悬停在边条上，附归一化位置万分比；`HOVER_ENTER` 或变化 `≥ 0.6%` 立即上报，16ms 节流窗内小位移延迟补发尾帧（`HOVER_EXIT`/换边/隐藏时取消） |
 | stdout | `L` | 指针离开边条 |
 | stdin | `S LEFT\|RIGHT\|TOP\|BOTTOM\|HIDE` | 动态调整边条位置或隐藏（相同方向幂等跳过，避免冗余重排） |
 | stdin | `Q` | 立即移除悬浮窗并 `System.exit(0)` 退出 |
@@ -189,7 +189,7 @@ Key.Power=Ctrl+Alt+P
 
 ## 5. 发布检查清单
 
-1. 在 Windows 上运行 `cargo test`，确认全部通过（共 105 项）。运行 `cargo build --release`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，验证 ComCtl32 v6 和 PerMonitorV2 清单，校验标签与 `Cargo.toml`/`assets/app.manifest`/`extras/scoop/mikvm.json` 版本一致，对锁定版本的 `scrcpy` 压缩包校验 SHA-256，并通过 `extras/Fcitx5TvFix/verify.ps1` 强制核验预编译 APK 的固定 SHA-256、v2/v3 签名证书指纹、ZIP 条目白名单及源码重建一致性。
+1. 在 Windows 上运行 `cargo test`，确认全部通过（共 106 项）。运行 `cargo build --release`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，验证 ComCtl32 v6 和 PerMonitorV2 清单，校验标签与 `Cargo.toml`/`assets/app.manifest`/`extras/scoop/mikvm.json` 版本一致，对锁定版本的 `scrcpy` 压缩包校验 SHA-256，并通过 `extras/Fcitx5TvFix/verify.ps1` 强制核验预编译 APK 的固定 SHA-256、v2/v3 签名证书指纹、ZIP 条目白名单及源码重建一致性。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`*.log.old`、`HANDOFF.md`、`.handoffs/`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
 4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将在独立受控的 `release` job 中自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，生成 SLSA 构建溯源证明（`actions/attest-build-provenance`），并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.1.apk` 与 `SHA256SUMS.txt`。

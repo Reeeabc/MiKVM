@@ -1153,6 +1153,8 @@ fn main() {
             );
         }
 
+        update::signal_update_ready();
+
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             let km_dlg = crate::keymap_ui::active_dialog_hwnd_when_not_recording();

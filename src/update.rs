@@ -1159,6 +1159,33 @@ pub fn prepare_self_update(tag: &str) -> Result<PreparedUpdate, String> {
     })
 }
 
+pub const UPDATE_READY_FILE_ENV: &str = "MIKVM_UPDATE_READY_FILE";
+
+fn write_update_ready_marker(path: &Path) -> Result<(), String> {
+    let payload = format!("READY pid={} ver={}\n", std::process::id(), CURRENT_VERSION);
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, payload.as_bytes()).is_ok() && fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(&tmp);
+    fs::write(path, payload.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Signals `apply_update.ps1` that the newly launched `MiKVM.exe` acquired the single-instance
+/// mutex, created its tray/host window, and is ready to enter its Win32 message loop.
+pub fn signal_update_ready() {
+    let Some(raw) = std::env::var_os(UPDATE_READY_FILE_ENV) else {
+        return;
+    };
+    if raw.is_empty() {
+        return;
+    }
+    let path = PathBuf::from(raw);
+    if let Err(e) = write_update_ready_marker(&path) {
+        diag_log!("UPD", "failed to write update ready marker {}: {}", path.display(), e);
+    }
+}
+
 const APPLY_UPDATE_SCRIPT: &str = "\u{FEFF}param(\r\n\
     [int]$OldPid,\r\n\
     [string]$StagingDir,\r\n\
@@ -1168,6 +1195,7 @@ const APPLY_UPDATE_SCRIPT: &str = "\u{FEFF}param(\r\n\
     [string]$LogPath,\r\n\
     [int]$MaxRetries = 24,\r\n\
     [int]$RetryDelayMs = 250,\r\n\
+    [int]$LaunchReadyTimeoutMs = 8000,\r\n\
     [switch]$NoLaunch\r\n\
 )\r\n\
 $ErrorActionPreference = 'Stop'\r\n\
@@ -1199,11 +1227,16 @@ $createdFileSet = @{}\r\n\
 $createdDirs = New-Object System.Collections.Generic.List[string]\r\n\
 $createdDirSet = @{}\r\n\
 $lastErr = ''\r\n\
-function Start-TargetApp([string]$exe, [string]$workDir) {\r\n\
+function Start-TargetApp([string]$exe, [string]$workDir, [string]$readyFilePath = '') {\r\n\
     $psi = New-Object System.Diagnostics.ProcessStartInfo\r\n\
     $psi.FileName = $exe\r\n\
     $psi.WorkingDirectory = $workDir\r\n\
     $psi.UseShellExecute = $false\r\n\
+    if ($readyFilePath) {\r\n\
+        $psi.EnvironmentVariables['MIKVM_UPDATE_READY_FILE'] = $readyFilePath\r\n\
+    } else {\r\n\
+        $psi.EnvironmentVariables.Remove('MIKVM_UPDATE_READY_FILE')\r\n\
+    }\r\n\
     return [System.Diagnostics.Process]::Start($psi)\r\n\
 }\r\n\
 function Invoke-UpdateRollback {\r\n\
@@ -1360,15 +1393,46 @@ if ($copiedAll) {\r\n\
         Remove-UpdateBackups\r\n\
     } else {\r\n\
         $launchOk = $false\r\n\
+        $readyFile = Join-Path $TempRoot 'launch_ready.txt'\r\n\
+        if (Test-Path -LiteralPath $readyFile) {\r\n\
+            Remove-Item -LiteralPath $readyFile -Force -ErrorAction SilentlyContinue\r\n\
+        }\r\n\
         if (Test-Path -LiteralPath $TargetExe) {\r\n\
             try {\r\n\
-                $procNew = Start-TargetApp $TargetExe $InstallDir\r\n\
-                Start-Sleep -Milliseconds 600\r\n\
-                if ($procNew -and (-not $procNew.HasExited -or $procNew.ExitCode -eq 0)) {\r\n\
-                    $launchOk = $true\r\n\
-                } else {\r\n\
-                    $code = if ($procNew) { $procNew.ExitCode } else { -1 }\r\n\
-                    Write-UpdLog \"New MiKVM.exe exited immediately with code=$code; rolling back\"\r\n\
+                $procNew = Start-TargetApp $TargetExe $InstallDir $readyFile\r\n\
+                if ($procNew) {\r\n\
+                    $expectedPrefix = \"READY pid=$($procNew.Id) \"\r\n\
+                    $sw = [System.Diagnostics.Stopwatch]::StartNew()\r\n\
+                    while ($sw.ElapsedMilliseconds -lt $LaunchReadyTimeoutMs) {\r\n\
+                        if ($procNew.HasExited) {\r\n\
+                            Write-UpdLog \"New MiKVM.exe exited before signaling ready (code=$($procNew.ExitCode)); rolling back\"\r\n\
+                            break\r\n\
+                        }\r\n\
+                        if (Test-Path -LiteralPath $readyFile -PathType Leaf) {\r\n\
+                            try {\r\n\
+                                $readyText = [System.IO.File]::ReadAllText($readyFile)\r\n\
+                                if ($readyText.StartsWith($expectedPrefix, [System.StringComparison]::Ordinal)) {\r\n\
+                                    Start-Sleep -Milliseconds 150\r\n\
+                                    if (-not $procNew.HasExited) {\r\n\
+                                        $launchOk = $true\r\n\
+                                    } else {\r\n\
+                                        Write-UpdLog \"New MiKVM.exe exited immediately after ready signal (code=$($procNew.ExitCode)); rolling back\"\r\n\
+                                    }\r\n\
+                                    break\r\n\
+                                }\r\n\
+                            } catch {}\r\n\
+                        }\r\n\
+                        Start-Sleep -Milliseconds 50\r\n\
+                    }\r\n\
+                    if (-not $launchOk -and (-not $procNew.HasExited)) {\r\n\
+                        Write-UpdLog \"New MiKVM.exe did not signal ready within ${LaunchReadyTimeoutMs}ms; terminating and rolling back\"\r\n\
+                        try {\r\n\
+                            $procNew.Kill()\r\n\
+                            $procNew.WaitForExit(3000) | Out-Null\r\n\
+                        } catch {\r\n\
+                            Write-UpdLog \"Failed to terminate unresponsive new MiKVM.exe: $($_.Exception.Message)\"\r\n\
+                        }\r\n\
+                    }\r\n\
                 }\r\n\
             } catch {\r\n\
                 Write-UpdLog \"New MiKVM.exe launch failed ($($_.Exception.Message)); rolling back\"\r\n\
@@ -1893,5 +1957,177 @@ mod tests {
         let log_b = fs::read_to_string(&cb_log).unwrap();
         assert!(log_b.contains("Update failed after retries"));
         assert!(log_b.contains("Rolled back MiKVM.exe"));
+    }
+
+    #[test]
+    fn apply_update_script_requires_ready_handshake_and_rolls_back_early_exit0_or_hang() {
+        // 1. Direct unit check of Rust-side ready marker writer.
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "mikvm_upd_ready_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        fs::create_dir_all(&base).unwrap();
+
+        let marker = base.join("ready.txt");
+        write_update_ready_marker(&marker).expect("write ready marker");
+        let text = fs::read_to_string(&marker).unwrap();
+        assert!(text.starts_with(&format!("READY pid={} ver={}", std::process::id(), CURRENT_VERSION)));
+        assert!(!marker.with_extension("tmp").exists());
+
+        let Some(ps_exe) = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe") else {
+            return;
+        };
+
+        let run_launch_case = |case_dir: &Path, staging: &Path, install: &Path, temp_root: &Path, log: &Path, ready_timeout_ms: u32| {
+            let script = case_dir.join("apply_update.ps1");
+            fs::write(&script, APPLY_UPDATE_SCRIPT.as_bytes()).unwrap();
+            let out = Command::new(&ps_exe)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script)
+                .args(["-OldPid", "-1"])
+                .arg("-StagingDir")
+                .arg(staging)
+                .arg("-InstallDir")
+                .arg(install)
+                .arg("-TargetExe")
+                .arg(install.join("MiKVM.exe"))
+                .arg("-TempRoot")
+                .arg(temp_root)
+                .arg("-LogPath")
+                .arg(log)
+                .args([
+                    "-MaxRetries",
+                    "2",
+                    "-RetryDelayMs",
+                    "10",
+                    "-LaunchReadyTimeoutMs",
+                    &ready_timeout_ms.to_string(),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "apply_update.ps1 failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 2. Early exit with code 0 (simulating single-instance mutex collision or CreateWindowExW failure)
+        //    WITHOUT writing MIKVM_UPDATE_READY_FILE MUST roll back instead of deleting backups!
+        if let Some(exit0_exe) = system32_exe("hostname.exe") {
+            let ce = base.join("case_early_exit0");
+            let ce_stage = ce.join("tmp\\stage");
+            let ce_inst = ce.join("install");
+            let ce_log = ce.join("mikvm.log");
+            fs::create_dir_all(ce_stage.join("assets")).unwrap();
+            fs::create_dir_all(ce_inst.join("assets")).unwrap();
+            fs::write(ce_inst.join("MiKVM.exe"), b"OLD_EXE_EXIT0").unwrap();
+            fs::write(ce_inst.join("assets\\a.jar"), b"OLD_JAR_EXIT0").unwrap();
+            fs::copy(&exit0_exe, ce_stage.join("MiKVM.exe")).unwrap();
+            fs::write(ce_stage.join("assets\\a.jar"), b"NEW_JAR_EXIT0").unwrap();
+            run_launch_case(&ce, &ce_stage, &ce_inst, &ce.join("tmp"), &ce_log, 1500);
+            assert_eq!(fs::read(ce_inst.join("MiKVM.exe")).unwrap(), b"OLD_EXE_EXIT0");
+            assert_eq!(fs::read(ce_inst.join("assets\\a.jar")).unwrap(), b"OLD_JAR_EXIT0");
+            assert!(!ce_inst.join("MiKVM.exe.upd.bak").exists());
+            let log_e = fs::read_to_string(&ce_log).unwrap();
+            assert!(log_e.contains("exited before signaling ready (code=0)"));
+            assert!(log_e.contains("Rolled back MiKVM.exe"));
+        }
+
+        // 3 & 4. Use built-in .NET csc.exe (present on Windows 10/11 & CI) to build tiny real stub
+        //        EXEs testing BOTH startup hang timeout rollback AND full ready-handshake success.
+        let csc = Path::new(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe");
+        if csc.exists() {
+            let compile_stub = |name: &str, body: &str| -> PathBuf {
+                let cs_path = base.join(format!("{}.cs", name));
+                let exe_path = base.join(format!("{}.exe", name));
+                let src = format!(
+                    "using System; using System.Diagnostics; using System.IO; using System.Threading;\n\
+                     class Stub {{ static int Main() {{ {} }} }}\n",
+                    body
+                );
+                fs::write(&cs_path, src).unwrap();
+                let out = Command::new(csc)
+                    .args(["/nologo", "/optimize+", "/target:exe"])
+                    .arg(format!("/out:{}", exe_path.display()))
+                    .arg(&cs_path)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "csc failed for {}: {}",
+                    name,
+                    String::from_utf8_lossy(&out.stdout)
+                );
+                exe_path
+            };
+
+            // 3. Hung startup (stays alive without signaling ready) -> helper terminates it,
+            //    releases exe lock, rolls back to OLD_EXE, and logs timeout.
+            let hang_exe = compile_stub("hang_stub", "Thread.Sleep(15000); return 0;");
+            let ch = base.join("case_hang_timeout");
+            let ch_stage = ch.join("tmp\\stage");
+            let ch_inst = ch.join("install");
+            let ch_log = ch.join("mikvm.log");
+            fs::create_dir_all(ch_stage.join("assets")).unwrap();
+            fs::create_dir_all(ch_inst.join("assets")).unwrap();
+            fs::write(ch_inst.join("MiKVM.exe"), b"OLD_EXE_HANG").unwrap();
+            fs::write(ch_inst.join("assets\\a.jar"), b"OLD_JAR_HANG").unwrap();
+            fs::copy(&hang_exe, ch_stage.join("MiKVM.exe")).unwrap();
+            fs::write(ch_stage.join("assets\\a.jar"), b"NEW_JAR_HANG").unwrap();
+            run_launch_case(&ch, &ch_stage, &ch_inst, &ch.join("tmp"), &ch_log, 350);
+            assert_eq!(fs::read(ch_inst.join("MiKVM.exe")).unwrap(), b"OLD_EXE_HANG");
+            assert_eq!(fs::read(ch_inst.join("assets\\a.jar")).unwrap(), b"OLD_JAR_HANG");
+            assert!(!ch_inst.join("MiKVM.exe.upd.bak").exists());
+            let log_h = fs::read_to_string(&ch_log).unwrap();
+            assert!(log_h.contains("did not signal ready within 350ms"));
+            assert!(log_h.contains("Rolled back MiKVM.exe"));
+
+            // 4. Genuine ready handshake (writes READY pid=<pid> ver=test and stays alive > 150ms)
+            //    -> helper accepts launch, keeps NEW_EXE & NEW_JAR, and removes all .upd.bak files.
+            let ok_exe = compile_stub(
+                "ready_stub",
+                "var f = Environment.GetEnvironmentVariable(\"MIKVM_UPDATE_READY_FILE\"); \
+                 if (!string.IsNullOrEmpty(f)) File.WriteAllText(f, \"READY pid=\" + Process.GetCurrentProcess().Id + \" ver=test\\n\"); \
+                 Thread.Sleep(600); return 0;",
+            );
+            let ok_bytes = fs::read(&ok_exe).unwrap();
+            let cok = base.join("case_ready_ok");
+            let cok_stage = cok.join("tmp\\stage");
+            let cok_inst = cok.join("install");
+            let cok_log = cok.join("mikvm.log");
+            fs::create_dir_all(cok_stage.join("assets")).unwrap();
+            fs::create_dir_all(cok_inst.join("assets")).unwrap();
+            fs::write(cok_inst.join("MiKVM.exe"), b"OLD_EXE_OK").unwrap();
+            fs::write(cok_inst.join("assets\\a.jar"), b"OLD_JAR_OK").unwrap();
+            fs::copy(&ok_exe, cok_stage.join("MiKVM.exe")).unwrap();
+            fs::write(cok_stage.join("assets\\a.jar"), b"NEW_JAR_OK").unwrap();
+            run_launch_case(&cok, &cok_stage, &cok_inst, &cok.join("tmp"), &cok_log, 3000);
+            assert_eq!(fs::read(cok_inst.join("MiKVM.exe")).unwrap(), ok_bytes);
+            assert_eq!(fs::read(cok_inst.join("assets\\a.jar")).unwrap(), b"NEW_JAR_OK");
+            assert!(!cok_inst.join("MiKVM.exe.upd.bak").exists());
+            assert!(!cok_inst.join("assets\\a.jar.upd.bak").exists());
+            assert!(!cok_log.exists());
+        }
     }
 }

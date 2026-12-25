@@ -216,16 +216,36 @@ public class MiTVEdge {
     private static volatile int screenH = 1080;
     private static volatile long lastEmitNs = 0L;
     private static volatile int lastEmittedR10k = -1;
+    private static int pendingTrailingR10k = -1;
+    private static boolean trailingScheduled = false;
 
     private static Object windowMgr;
     private static Object edgeView;
     private static Object layoutParams;
+    private static Object mainHandler;
+    private static Method handlerPostDelayed;
+    private static Method handlerRemoveCallbacks;
     private static Method wmUpdateView;
     private static Method wmRemoveView;
     private static Method viewSetVisibility;
     private static Method evGetActionMasked;
     private static Method evGetRawX;
     private static Method evGetRawY;
+
+    private static final Runnable TRAILING_EMIT_RUNNABLE = new Runnable() {
+        @Override
+        public void run() {
+            trailingScheduled = false;
+            int r10k = pendingTrailingR10k;
+            pendingTrailingR10k = -1;
+            if (r10k < 0 || "HIDE".equals(currentSide) || r10k == lastEmittedR10k) {
+                return;
+            }
+            lastEmitNs = System.nanoTime();
+            lastEmittedR10k = r10k;
+            emitHover(r10k);
+        }
+    };
 
     private static String normalizeSide(String raw) {
         if (raw == null) return "RIGHT";
@@ -339,6 +359,12 @@ public class MiTVEdge {
                 viewSetVisibility.invoke(edgeView, VIEW_GONE);
             }
 
+            Class<?> handlerCls = Class.forName("android.os.Handler");
+            mainHandler = handlerCls.getConstructor(looperCls).newInstance(mainLooper);
+            final Method handlerPost = handlerCls.getMethod("post", Runnable.class);
+            handlerPostDelayed = handlerCls.getMethod("postDelayed", Runnable.class, long.class);
+            handlerRemoveCallbacks = handlerCls.getMethod("removeCallbacks", Runnable.class);
+
             Method wmAddView = windowMgr.getClass().getMethod("addView", viewCls, vgLpCls);
             wmUpdateView = windowMgr.getClass().getMethod("updateViewLayout", viewCls, vgLpCls);
             try {
@@ -347,10 +373,6 @@ public class MiTVEdge {
                 wmRemoveView = windowMgr.getClass().getMethod("removeView", viewCls);
             }
             wmAddView.invoke(windowMgr, edgeView, layoutParams);
-
-            Class<?> handlerCls = Class.forName("android.os.Handler");
-            final Object mainHandler = handlerCls.getConstructor(looperCls).newInstance(mainLooper);
-            final Method handlerPost = handlerCls.getMethod("post", Runnable.class);
 
             synchronized (System.out) {
                 System.out.println("READY " + screenW + " " + screenH);
@@ -580,11 +602,32 @@ public class MiTVEdge {
         lpCls.getField("y").setInt(layoutParams, 0);
     }
 
+    private static void emitHover(int r10k) {
+        synchronized (System.out) {
+            System.out.println("H " + r10k);
+            System.out.flush();
+        }
+    }
+
+    private static void cancelTrailingEmit() {
+        pendingTrailingR10k = -1;
+        if (trailingScheduled) {
+            trailingScheduled = false;
+            try {
+                if (mainHandler != null && handlerRemoveCallbacks != null) {
+                    handlerRemoveCallbacks.invoke(mainHandler, TRAILING_EMIT_RUNNABLE);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private static void updateSideOnMain(String side) {
         try {
             if (side.equals(currentSide)) {
                 return;
             }
+            cancelTrailingEmit();
             Class<?> lpCls = layoutParams.getClass();
             if ("HIDE".equals(side)) {
                 lpCls.getField("flags").setInt(layoutParams, BASE_OVERLAY_FLAGS | FLAG_NOT_TOUCHABLE);
@@ -613,6 +656,7 @@ public class MiTVEdge {
             }
             int action = (Integer) evGetActionMasked.invoke(ev);
             if (action == ACTION_HOVER_EXIT) {
+                cancelTrailingEmit();
                 lastEmittedR10k = -1;
                 synchronized (System.out) {
                     System.out.println("L");
@@ -632,23 +676,40 @@ public class MiTVEdge {
                 int r10k = Math.max(0, Math.min(10000, Math.round(ratio * 10000.0f)));
                 long nowNs = System.nanoTime();
                 // Always emit immediately on HOVER_ENTER or any meaningful position shift (>= 0.6%),
-                // so multi-packet bursts NEVER lose their final landed coordinate to throttling!
+                // so multi-packet bursts NEVER lose their final landed coordinate to throttling;
+                // for sub-threshold HOVER_MOVE inside the 16ms window, schedule a trailing flush
+                // so small final nudges (< 0.6%) are still delivered once the throttle window ends.
                 boolean jumped = (lastEmittedR10k < 0) || Math.abs(r10k - lastEmittedR10k) >= 60;
-                if (action == ACTION_HOVER_MOVE && !jumped && (nowNs - lastEmitNs) < HOVER_THROTTLE_NS) {
+                long elapsedNs = nowNs - lastEmitNs;
+                if (action == ACTION_HOVER_MOVE && !jumped && elapsedNs < HOVER_THROTTLE_NS) {
+                    if (r10k == lastEmittedR10k) {
+                        cancelTrailingEmit();
+                    } else {
+                        pendingTrailingR10k = r10k;
+                        if (!trailingScheduled && mainHandler != null && handlerPostDelayed != null) {
+                            long remainingNs = HOVER_THROTTLE_NS - elapsedNs;
+                            if (remainingNs < 0L) remainingNs = 0L;
+                            long delayMs = Math.max(1L, (remainingNs + 999_999L) / 1_000_000L);
+                            try {
+                                handlerPostDelayed.invoke(mainHandler, TRAILING_EMIT_RUNNABLE, delayMs);
+                                trailingScheduled = true;
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
                     return;
                 }
+                cancelTrailingEmit();
                 lastEmitNs = nowNs;
                 lastEmittedR10k = r10k;
-                synchronized (System.out) {
-                    System.out.println("H " + r10k);
-                    System.out.flush();
-                }
+                emitHover(r10k);
             }
         } catch (Throwable ignored) {
         }
     }
 
     private static void cleanupAndExit() {
+        cancelTrailingEmit();
         try {
             if (windowMgr != null && edgeView != null && wmRemoveView != null) {
                 wmRemoveView.invoke(windowMgr, edgeView);

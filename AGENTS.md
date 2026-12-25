@@ -58,7 +58,7 @@ MiKVM/
 ├── assets/
 │   ├── app.manifest               # Win11 visual styles + PerMonitorV2 DPI manifest
 │   ├── MiTVDaemon.java / .jar     # ~3.4 KB on-demand stdin/stdout TV daemon (6–9ms backlight/volume)
-│   ├── MiTVEdge.java / .jar       # ~9.5 KB self-contained rootless 3px TV edge hover sensor (Phase 2, Android 10–15+)
+│   ├── MiTVEdge.java / .jar       # ~10.0 KB self-contained rootless 3px TV edge hover sensor (Phase 2, Android 10–15+, trailing flush)
 │   ├── MtkDirectTool.jar          # Fallback MTK hardware backlight tool (MIT, Mimonitor_Toolbox)
 │   └── VolDirectTool.jar          # Legacy archived volume tool (MIT; no longer deployed or packaged, replaced by `cmd media_session volume`)
 ├── docs/
@@ -69,7 +69,7 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows tests (105), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
+│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows tests (106), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
 └── src/
     ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, IsDialogMessageW, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
     ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + OnceLock lock-free panic hook
@@ -81,7 +81,7 @@ MiKVM/
     ├── adb.rs                     # ADB runner (5037 direct first + Stdio::null start-server + bounded adb.exe fallback), internal AdbTransport seam, MiTVDaemon, MIN_BACKLIGHT=1 guard
     ├── adb/deploy.rs              # Bounded, size-checked staging for the 3 active helper JARs and scrcpy-server
     ├── adb/source.rs              # One-shot input switch and bounded live focus verification (`parse_focus`)
-    ├── update.rs                  # On-demand update checker & atomic `.upd.bak` rollback self-updater via dynamic winhttp.dll + strict System32 + SHA-256
+    ├── update.rs                  # On-demand update checker & atomic `.upd.bak` rollback self-updater (`MIKVM_UPDATE_READY_FILE` launch handshake) via dynamic winhttp.dll + strict System32 + SHA-256
     ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier + close_sync/Drop), UHID mouse
     ├── scrcpy_proto/server_log.rs # Bounded PID-correlated scrcpy-server & Android exception log analyzer (max 4 lines / 200 chars)
     ├── display.rs                 # QueryDisplayConfig topology (cross-GPU RECT dedup), overlap seam_span, Xiaomi EDID 0xA961, lid/sleep/resume & deferred Extend restore
@@ -134,7 +134,7 @@ MiKVM/
 
 6. **`MiTVEdge.jar` Self-Contained Rootless Overlay & Anti-Drop Hover Protocol**
    - Under both rootless `uid 2000` (`adb shell` + `appops set com.android.shell SYSTEM_ALERT_WINDOW allow`) and system/root sessions, `MiTVEdge.jar` runs **100% standalone** via `CLASSPATH=/data/local/tmp/MiTVEdge.jar /system/bin/app_process /data/local/tmp MiTVEdge <side>` with zero dependency on `scrcpy-server.jar` internal classes (it ships its own `SafeContentResolver` with a dynamic `IContentProvider` proxy, `ShellContext` with API 31+ `ShellContextApi31` loaded reflectively only when `AttributionSource` exists for Android 10–15+ compatibility, and `ActivityThread` `mBoundApplication` / `mConfigurationController` bootstrap).
-   - NEVER throttle away large hover jumps in `MiTVEdge.java`: always emit immediately on `ACTION_HOVER_ENTER` or `|r10k - lastEmittedR10k| >= 60` (using monotonic `System.nanoTime()` for the 16ms sub-threshold throttle), otherwise multi-packet bursts lose their final landed coordinate!
+   - NEVER throttle away large hover jumps in `MiTVEdge.java`: always emit immediately on `ACTION_HOVER_ENTER` or `|r10k - lastEmittedR10k| >= 60` (using monotonic `System.nanoTime()` for the 16ms sub-threshold throttle, plus a cancellable `Handler.postDelayed` trailing flush so final `< 0.6%` nudges are still delivered and cancelled cleanly on `HOVER_EXIT` / side change / `HIDE`).
    - Cache `last_side` in both Rust `TvEdgeSensor` (using an async non-blocking writer thread and bounded 3.5s `READY` timeout) and Java `updateSideOnMain` (updating `currentSide` only after `wmUpdateView` succeeds) so PC ↔ TV switches never trigger redundant `wmUpdateView` relayouts.
 
 7. **Multi-Monitor Ghost-Screen Handling, Overlap Seam Mapping & `TvEdgeSide` Persistence (`QueryDisplayConfig`)**
