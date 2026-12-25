@@ -12,6 +12,25 @@
 3. 作用域仅勾选 **`小企鹅输入法 (org.fcitx.fcitx5.android)`**，无需勾选系统框架。
 4. 强行停止一次小企鹅输入法（或重启电视）即可生效。
 
+## 签名校验与来源验证
+- **官方签名证书 SHA-256 指纹**（`CN=Fcitx5TvFix, O=MiTV, C=CN`，RSA 2048，APK Signature Scheme v1/v2/v3）：
+  ```text
+  d822e2ff8f62fc7c71b16e019a746b71f81b8300f7bbdb275d6a08fa37291aad
+  ```
+- **当前版本文件 SHA-256**（`Fcitx5TvFix-v1.0.1.apk`）：
+  ```text
+  128a3105a2bea6a24e9d4268aa1ed34290cf4409c0593437b495b22d844517a7
+  ```
+- 安装前可用 Android SDK `apksigner` 或同目录 [verify.ps1](verify.ps1)（CI 每次构建均强制执行）独立核验签名证书、条目白名单与源码重建一致性：
+  ```powershell
+  apksigner verify --verbose --print-certs Fcitx5TvFix-v1.0.1.apk
+  .\verify.ps1 -ExpectedApkSha256 "128a3105a2bea6a24e9d4268aa1ed34290cf4409c0593437b495b22d844517a7" -ExpectedCertSha256 "d822e2ff8f62fc7c71b16e019a746b71f81b8300f7bbdb275d6a08fa37291aad"
+  ```
+- 从 GitHub Releases 下载的产物还附带 SLSA 构建溯源证明，可通过 GitHub CLI 核验：
+  ```powershell
+  gh attestation verify Fcitx5TvFix-v1.0.1.apk --repo Reeeabc/MiKVM
+  ```
+
 ## 自行编译（Windows PowerShell）
 ```powershell
 .\build.ps1 `

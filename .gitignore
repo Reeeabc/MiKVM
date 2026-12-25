@@ -14,6 +14,7 @@ dist/
 target/
 Cargo.lock
 extras/Fcitx5TvFix/_build_tmp/
+extras/Fcitx5TvFix/_verify_tmp/
 
 # Signing keys (never commit)
 *.jks
