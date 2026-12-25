@@ -1,0 +1,6 @@
+# Keep Android Xposed module metadata & sources strictly LF across OSes so
+# Windows core.autocrlf=true never alters byte-for-byte APK rebuild/verification.
+extras/Fcitx5TvFix/META-INF/xposed/* text eol=lf
+extras/Fcitx5TvFix/AndroidManifest.xml text eol=lf
+extras/Fcitx5TvFix/res/** text eol=lf
+extras/Fcitx5TvFix/src/** text eol=lf
