@@ -73,13 +73,42 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const HOST_CLASS: &str = "MiKVMTrayHost";
+const DEFAULT_INSTANCE_MUTEX: &str = "Local\\MiKVM_SingleInstance";
+const TEST_MUTEX_PREFIX: &str = "Local\\MiKVM_Test_";
+const INSTANCE_MUTEX_ENV: &str = "MIKVM_MUTEX_NAME";
+const TEST_EXIT_AFTER_READY_MS_ENV: &str = "MIKVM_EXIT_AFTER_READY_MS";
 const TRAY_UID: u32 = 1;
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_STATUS_UPDATED: u32 = WM_APP + 2;
 const WM_SOURCE_CONFIRMED: u32 = WM_APP + 3;
 const WM_SHOW_BALLOON: u32 = WM_APP + 4;
 const TIMER_TRAY_RETRY: usize = 2;
+const TIMER_TEST_AUTO_EXIT: usize = 3;
 const MAX_TRAY_RETRIES: u32 = 10;
+
+fn resolve_instance_mutex_name(env_val: Option<&str>) -> (String, bool) {
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if trimmed.starts_with(TEST_MUTEX_PREFIX)
+            && trimmed.len() > TEST_MUTEX_PREFIX.len()
+            && trimmed.len() <= 128
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'\\' | b'_' | b'-' | b'.'))
+        {
+            return (trimmed.to_string(), true);
+        }
+    }
+    (DEFAULT_INSTANCE_MUTEX.to_string(), false)
+}
+
+fn parse_test_exit_delay_ms(is_test_instance: bool, env_val: Option<&str>) -> Option<u32> {
+    if !is_test_instance {
+        return None;
+    }
+    let ms = env_val?.trim().parse::<u32>().ok()?;
+    Some(ms.min(10_000))
+}
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static EXITING: AtomicBool = AtomicBool::new(false);
@@ -769,6 +798,12 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
                 return 0;
             }
+            if wp == TIMER_TEST_AUTO_EXIT {
+                KillTimer(hwnd, TIMER_TEST_AUTO_EXIT);
+                diag_log!("APP", "test auto-exit timer fired; shutting down cleanly");
+                exit_app();
+                return 0;
+            }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_POWERBROADCAST => {
@@ -978,21 +1013,26 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 }
 
 fn main() {
+    let mutex_env = std::env::var(INSTANCE_MUTEX_ENV).ok();
+    let (mutex_name, is_test_instance) = resolve_instance_mutex_name(mutex_env.as_deref());
+
     unsafe {
-        let act_msg = RegisterWindowMessageW(to_wide("MiKVM_ActivateExisting").as_ptr());
+        let act_msg = if is_test_instance {
+            0
+        } else {
+            RegisterWindowMessageW(to_wide("MiKVM_ActivateExisting").as_ptr())
+        };
         ACTIVATE_EXISTING_MSG.store(act_msg, Ordering::Relaxed);
         let tb_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
         TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Relaxed);
 
-        let mutex = CreateMutexW(
-            ptr::null(),
-            1,
-            to_wide("Local\\MiKVM_SingleInstance").as_ptr(),
-        );
+        let mutex = CreateMutexW(ptr::null(), 1, to_wide(&mutex_name).as_ptr());
         if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
-            let existing = FindWindowW(to_wide(HOST_CLASS).as_ptr(), ptr::null());
-            if !existing.is_null() && act_msg != 0 {
-                PostMessageW(existing, act_msg, 0, 0);
+            if !is_test_instance {
+                let existing = FindWindowW(to_wide(HOST_CLASS).as_ptr(), ptr::null());
+                if !existing.is_null() && act_msg != 0 {
+                    PostMessageW(existing, act_msg, 0, 0);
+                }
             }
             return;
         }
@@ -1155,6 +1195,15 @@ fn main() {
 
         update::signal_update_ready();
 
+        let exit_env = std::env::var(TEST_EXIT_AFTER_READY_MS_ENV).ok();
+        if let Some(delay_ms) = parse_test_exit_delay_ms(is_test_instance, exit_env.as_deref()) {
+            if delay_ms == 0 {
+                PostMessageW(host_hwnd, WM_CLOSE, 0, 0);
+            } else {
+                SetTimer(host_hwnd, TIMER_TEST_AUTO_EXIT, delay_ms, None);
+            }
+        }
+
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             let km_dlg = crate::keymap_ui::active_dialog_hwnd_when_not_recording();
@@ -1174,5 +1223,48 @@ fn main() {
             exit_app();
         }
         CoUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_isolation_mutex_and_auto_exit_guards_never_affect_production() {
+        assert_eq!(
+            resolve_instance_mutex_name(None),
+            (DEFAULT_INSTANCE_MUTEX.to_string(), false)
+        );
+        assert_eq!(
+            resolve_instance_mutex_name(Some("")),
+            (DEFAULT_INSTANCE_MUTEX.to_string(), false)
+        );
+        // Arbitrary or production mutex overrides are rejected
+        assert_eq!(
+            resolve_instance_mutex_name(Some("Local\\MiKVM_SingleInstance")),
+            (DEFAULT_INSTANCE_MUTEX.to_string(), false)
+        );
+        assert_eq!(
+            resolve_instance_mutex_name(Some("Global\\MiKVM_Test_1")),
+            (DEFAULT_INSTANCE_MUTEX.to_string(), false)
+        );
+        assert_eq!(
+            resolve_instance_mutex_name(Some("Local\\MiKVM_Test_")),
+            (DEFAULT_INSTANCE_MUTEX.to_string(), false)
+        );
+        // Valid isolated test mutex accepted
+        assert_eq!(
+            resolve_instance_mutex_name(Some("Local\\MiKVM_Test_E2E_123")),
+            ("Local\\MiKVM_Test_E2E_123".to_string(), true)
+        );
+
+        // Auto-exit hook is strictly ignored unless isolated test mutex is active
+        assert_eq!(parse_test_exit_delay_ms(false, Some("500")), None);
+        assert_eq!(parse_test_exit_delay_ms(true, None), None);
+        assert_eq!(parse_test_exit_delay_ms(true, Some("not-a-num")), None);
+        assert_eq!(parse_test_exit_delay_ms(true, Some("0")), Some(0));
+        assert_eq!(parse_test_exit_delay_ms(true, Some("600")), Some(600));
+        assert_eq!(parse_test_exit_delay_ms(true, Some("99999")), Some(10_000));
     }
 }

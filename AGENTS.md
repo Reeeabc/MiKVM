@@ -22,8 +22,9 @@
 
 ### Build & Test `MiKVM.exe` (Windows — MSVC or MinGW/GNU)
 ```powershell
-cargo test
-cargo build --release
+cargo test --locked --bin MiKVM
+cargo test --locked --test win32_integration -- --test-threads=1
+cargo build --release --locked
 Copy-Item "target\release\MiKVM.exe" ".\MiKVM.exe" -Force
 # Verify zero non-system DLL dependencies (MinGW objdump or MSVC dumpbin /dependents):
 objdump -p ".\MiKVM.exe" | Select-String "DLL Name"
@@ -69,9 +70,11 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows tests (106), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
+│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows unit tests (116) + serial Win32 desktop integration tests (3), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
+├── tests/
+│   └── win32_integration.rs       # Independent serial Win32 desktop integration suite (--test-threads=1): real clipboard privacy filtering, real MiKVM.exe apply_update.ps1 ready-handshake E2E, and WH_KEYBOARD_LL + SendInput smoke test
 └── src/
-    ├── main.rs                    # Single-instance + re-activate, TaskbarCreated tray recovery, IsDialogMessageW, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
+    ├── main.rs                    # Single-instance (+ Local\MiKVM_Test_* test-only isolation & auto-exit hook), TaskbarCreated tray recovery, IsDialogMessageW, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
     ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + OnceLock lock-free panic hook
     ├── config.rs                  # config.ini atomic/hardlink-safe loader/saver, portable or %LOCALAPPDATA%\MiKVM fallback, theme query, autostart
     ├── sys_dll.rs                 # Shared System32-only dynamic DLL loader (`LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)` + RAII `FreeLibrary`)
@@ -81,15 +84,15 @@ MiKVM/
     ├── adb.rs                     # ADB runner (5037 direct first + Stdio::null start-server + bounded adb.exe fallback), internal AdbTransport seam, MiTVDaemon, MIN_BACKLIGHT=1 guard
     ├── adb/deploy.rs              # Bounded, size-checked staging for the 3 active helper JARs and scrcpy-server
     ├── adb/source.rs              # One-shot input switch and bounded live focus verification (`parse_focus`)
-    ├── update.rs                  # On-demand update checker & atomic `.upd.bak` rollback self-updater (`MIKVM_UPDATE_READY_FILE` launch handshake) via dynamic winhttp.dll + strict System32 + SHA-256
+    ├── update.rs / update_script.rs # On-demand update checker & atomic `.upd.bak` rollback self-updater (`MIKVM_UPDATE_READY_FILE` launch handshake) via dynamic winhttp.dll + strict System32 + SHA-256
     ├── scrcpy_proto.rs            # Non-blocking async TCP client (WriteQueue + 1.2s write timeout + DisconnectNotifier + close_sync/Drop), UHID mouse
     ├── scrcpy_proto/server_log.rs # Bounded PID-correlated scrcpy-server & Android exception log analyzer (max 4 lines / 200 chars)
-    ├── display.rs                 # QueryDisplayConfig topology (cross-GPU RECT dedup), overlap seam_span, Xiaomi EDID 0xA961, lid/sleep/resume & deferred Extend restore
-    ├── clipboard.rs               # Win32 CF_UNICODETEXT sync (owner HWND + retry) with password-manager privacy format filtering
+    ├── display.rs                 # QueryDisplayConfig topology (cross-GPU RECT dedup), overlap seam_span, Xiaomi EDID 0xA961, private DisplayBackend seam, lid/sleep/resume & deferred Extend restore
+    ├── clipboard.rs / clipboard/win32.rs # Win32 CF_UNICODETEXT sync (owner HWND + retry), pure ClipboardPrivacyFlags filtering & ClipboardSyncGuard PC<->TV loopback debounce
     ├── takeover/                  # Modular 4-state multi-screen KVM subsystem
-    │   ├── mod.rs                 # UI-thread TakeoverSession (`TAKEOVER_UI` + re-entrant queue), lock-free ControlStarter, decoupled watch_gen, auto-recovery
+    │   ├── mod.rs                 # UI-thread TakeoverSession (`TAKEOVER_UI` + re-entrant queue), DisplayLifecycle state machine (DisplayBackend seam), lock-free ControlStarter, decoupled watch_gen, auto-recovery
     │   ├── state.rs               # Shared lock-free atomics, TakeoverMode, TvStripSide, HELD_MODS (incl. MOD_WIN), SWALLOWED_VKS bitset
-    │   ├── hooks.rs               # WH_KEYBOARD_LL, WH_MOUSE_LL (zero-I/O dead-channel bailout), Win32 VK->Android mapping, WM_INPUT, SendInput flush, StickyKeysGuard
+    │   ├── hooks.rs               # Thin WH_KEYBOARD_LL / WH_MOUSE_LL shells over pure keyboard/mouse hook state machines (zero-I/O dead-channel bailout), Win32 VK->Android mapping, WM_INPUT, SendInput flush, StickyKeysGuard
     │   ├── edge.rs                # PC elastic edge trigger (with ghost overlap guard), async TvEdgeSensor (MiTVEdge), 3.0x primed alignment
     │   └── dp_watcher.rs          # Killable persistent adb shell watcher (3s per-probe timeout) for DP / HDMI input changes
     ├── keymap.rs                  # KeyChord, KeyAction (12 actions incl. ToggleFocus), parser/formatter, presets 1/2

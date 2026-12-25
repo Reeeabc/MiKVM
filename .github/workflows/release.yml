@@ -64,7 +64,10 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Run unit tests
-        run: cargo test --locked
+        run: cargo test --locked --bin MiKVM
+
+      - name: Run Win32 desktop integration tests (serial)
+        run: cargo test --locked --test win32_integration -- --test-threads=1
 
       - name: Build release binary
         run: cargo build --release --locked
