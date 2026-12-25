@@ -1,7 +1,30 @@
 use super::DeviceController;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+pub(super) struct JarDeployer {
+    assets_dir: PathBuf,
+    verified: Mutex<Option<String>>,
+    lock: Mutex<()>,
+}
+
+impl JarDeployer {
+    pub(super) fn new(assets_dir: PathBuf) -> Self {
+        Self {
+            assets_dir,
+            verified: Mutex::new(None),
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub(super) fn reset(&self) {
+        if let Ok(mut g) = self.verified.lock() {
+            *g = None;
+        }
+    }
+}
 
 const JARS: [&str; 3] = [
     "MiTVDaemon.jar",
@@ -120,9 +143,9 @@ impl DeviceController {
     pub fn ensure_jars_deployed(&self) {
         // Only background workers take this lock. Settings can invalidate the
         // cache without waiting for sync, and verification is scoped to one TV.
-        let Ok(_guard) = self.deploying_jars.lock() else { return };
+        let Ok(_guard) = self.jars.lock.lock() else { return };
         let addr = self.tv_address();
-        if self.jars_verified.lock().is_ok_and(|v| v.as_deref() == Some(&addr)) {
+        if self.jars.verified.lock().is_ok_and(|v| v.as_deref() == Some(&addr)) {
             return;
         }
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -138,7 +161,7 @@ impl DeviceController {
         let (rc, out, _) = self.shell_at(&addr, &probe, 2500);
         let mut verified = true;
         for name in JARS {
-            let file = self.assets_dir.join(name);
+            let file = self.jars.assets_dir.join(name);
             let result = local_size(&file).and_then(|size| {
                 if rc == 0 && remote_matches(&out, name, size) {
                     return Ok(());
@@ -155,7 +178,7 @@ impl DeviceController {
             }
         }
         if verified && self.tv_address() == addr {
-            if let Ok(mut cached) = self.jars_verified.lock() {
+            if let Ok(mut cached) = self.jars.verified.lock() {
                 *cached = Some(addr);
             }
         }
