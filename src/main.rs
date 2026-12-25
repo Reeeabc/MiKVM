@@ -112,6 +112,7 @@ fn parse_test_exit_delay_ms(is_test_instance: bool, env_val: Option<&str>) -> Op
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static EXITING: AtomicBool = AtomicBool::new(false);
+static IS_TEST_INSTANCE: AtomicBool = AtomicBool::new(false);
 
 fn post_boxed_msg<T>(hwnd: HWND, msg: u32, wp: WPARAM, val: T) {
     let raw = Box::into_raw(Box::new(val));
@@ -798,7 +799,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
                 return 0;
             }
-            if wp == TIMER_TEST_AUTO_EXIT {
+            if wp == TIMER_TEST_AUTO_EXIT && IS_TEST_INSTANCE.load(Ordering::Acquire) {
                 KillTimer(hwnd, TIMER_TEST_AUTO_EXIT);
                 diag_log!("APP", "test auto-exit timer fired; shutting down cleanly");
                 exit_app();
@@ -1015,6 +1016,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 fn main() {
     let mutex_env = std::env::var(INSTANCE_MUTEX_ENV).ok();
     let (mutex_name, is_test_instance) = resolve_instance_mutex_name(mutex_env.as_deref());
+    IS_TEST_INSTANCE.store(is_test_instance, Ordering::Release);
 
     unsafe {
         let act_msg = if is_test_instance {

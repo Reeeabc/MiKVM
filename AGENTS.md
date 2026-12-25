@@ -22,8 +22,8 @@
 
 ### Build & Test `MiKVM.exe` (Windows — MSVC or MinGW/GNU)
 ```powershell
-cargo test --locked --bin MiKVM
-cargo test --locked --test win32_integration -- --test-threads=1
+cargo test --locked
+cargo test --locked --test win32_integration -- --ignored --test-threads=1
 cargo build --release --locked
 Copy-Item "target\release\MiKVM.exe" ".\MiKVM.exe" -Force
 # Verify zero non-system DLL dependencies (MinGW objdump or MSVC dumpbin /dependents):
@@ -72,7 +72,7 @@ MiKVM/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
 │   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows unit tests (116) + serial Win32 desktop integration tests (3), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
 ├── tests/
-│   └── win32_integration.rs       # Independent serial Win32 desktop integration suite (--test-threads=1): real clipboard privacy filtering, real MiKVM.exe apply_update.ps1 ready-handshake E2E, and WH_KEYBOARD_LL + SendInput smoke test
+│   └── win32_integration.rs       # Independent serial opt-in (#[ignore]) Win32 desktop integration suite (--ignored --test-threads=1): real clipboard privacy filtering (with non-plain clipboard clobber guard), real MiKVM.exe apply_update.ps1 ready-handshake E2E (25s bounded timeout), and WH_KEYBOARD_LL + SendInput smoke test
 └── src/
     ├── main.rs                    # Single-instance (+ Local\MiKVM_Test_* test-only isolation & auto-exit hook), TaskbarCreated tray recovery, IsDialogMessageW, WM_INPUT/DISPLAY/TIMER/POWER/SETTING hub
     ├── diag.rs                    # Default-on rotating diagnostic logger (DebugLog=True / --debug-log -> mikvm.log) + OnceLock lock-free panic hook

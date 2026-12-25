@@ -1249,6 +1249,7 @@ mod tests {
         extended: std::sync::atomic::AtomicBool,
         switch_calls: std::sync::atomic::AtomicU32,
         restore_calls: std::sync::atomic::AtomicU32,
+        saved_token: std::sync::atomic::AtomicU32,
         restore_ok: std::sync::atomic::AtomicBool,
     }
 
@@ -1258,6 +1259,7 @@ mod tests {
                 extended: std::sync::atomic::AtomicBool::new(true),
                 switch_calls: std::sync::atomic::AtomicU32::new(0),
                 restore_calls: std::sync::atomic::AtomicU32::new(0),
+                saved_token: std::sync::atomic::AtomicU32::new(0),
                 restore_ok: std::sync::atomic::AtomicBool::new(true),
             })
         }
@@ -1291,13 +1293,19 @@ mod tests {
 
         fn switch_internal_only(&self) -> Option<DisplayConfigSnapshot> {
             let n = self.switch_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            self.saved_token.store(n, std::sync::atomic::Ordering::Release);
             self.extended.store(false, std::sync::atomic::Ordering::Release);
             Some(DisplayConfigSnapshot::Fake(n))
         }
 
-        fn restore_config(&self, _snapshot: &DisplayConfigSnapshot) -> bool {
+        fn restore_config(&self, snapshot: &DisplayConfigSnapshot) -> bool {
             self.restore_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let expected = self.saved_token.load(std::sync::atomic::Ordering::Acquire);
+            if !matches!(snapshot, DisplayConfigSnapshot::Fake(t) if *t != 0 && *t == expected) {
+                return false;
+            }
             if self.restore_ok.load(std::sync::atomic::Ordering::Acquire) {
+                self.saved_token.store(0, std::sync::atomic::Ordering::Release);
                 self.extended.store(true, std::sync::atomic::Ordering::Release);
                 true
             } else {

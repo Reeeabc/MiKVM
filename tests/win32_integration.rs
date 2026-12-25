@@ -1,5 +1,5 @@
-//! Independent serial Win32 desktop integration tests.
-//! Run with: `cargo test --locked --test win32_integration -- --test-threads=1`
+//! Independent serial Win32 desktop integration tests (opt-in via `--ignored`).
+//! Run with: `cargo test --locked --test win32_integration -- --ignored --test-threads=1`
 #![cfg(windows)]
 
 mod config {
@@ -21,11 +21,11 @@ mod clipboard;
 #[path = "../src/update_script.rs"]
 mod update_script;
 
-use std::ffi::c_void;
-use std::fs;
+use std::ffi::{c_void, OsStr};
+use std::fs::{self, File};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, Once};
@@ -35,7 +35,8 @@ use windows_sys::Win32::Foundation::{
     WPARAM,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -45,9 +46,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL,
-    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    GetClassNameW, GetForegroundWindow, MsgWaitForMultipleObjects, PeekMessageW, RegisterClassW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WNDCLASSW,
 };
 
 #[link(name = "kernel32")]
@@ -62,8 +64,12 @@ extern "system" {
 }
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
+const CF_TEXT_FMT: u32 = 1;
+const CF_OEMTEXT_FMT: u32 = 7;
 const CF_UNICODETEXT_FMT: u32 = 13;
+const CF_LOCALE_FMT: u32 = 16;
 const LLKHF_INJECTED_FLAG: u32 = 0x0000_0010;
+const PS_SCRIPT_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Defense-in-depth process-wide serialization guard so Win32 clipboard / global hooks never race
 /// even if a caller invokes `cargo test` without `--test-threads=1`.
@@ -188,29 +194,91 @@ fn empty_clipboard_best_effort(owner: HWND) {
     }
 }
 
+enum ClipboardPriorState {
+    Empty,
+    PlainTextOnly(String),
+    NonPlainOrSensitive(Vec<u32>),
+}
+
+fn inspect_existing_clipboard(owner: HWND) -> ClipboardPriorState {
+    let count = unsafe { CountClipboardFormats() };
+    if count <= 0 {
+        return ClipboardPriorState::Empty;
+    }
+    let mut formats = Vec::new();
+    let opened = unsafe {
+        if open_clipboard_retry(owner) {
+            let mut fmt = 0u32;
+            loop {
+                fmt = EnumClipboardFormats(fmt);
+                if fmt == 0 {
+                    break;
+                }
+                formats.push(fmt);
+            }
+            CloseClipboard();
+            true
+        } else {
+            false
+        }
+    };
+    if !opened || formats.is_empty() {
+        return ClipboardPriorState::NonPlainOrSensitive(formats);
+    }
+    let plain_only = formats.iter().all(|&f| {
+        matches!(
+            f,
+            CF_TEXT_FMT | CF_OEMTEXT_FMT | CF_UNICODETEXT_FMT | CF_LOCALE_FMT
+        )
+    });
+    if plain_only {
+        if let Some(text) = clipboard::read_pc_clipboard_text() {
+            return ClipboardPriorState::PlainTextOnly(text);
+        }
+    }
+    ClipboardPriorState::NonPlainOrSensitive(formats)
+}
+
 #[test]
+#[ignore = "mutates live Win32 clipboard; run explicitly with --test win32_integration -- --ignored --test-threads=1"]
 fn real_win32_clipboard_read_write_and_privacy_format_filtering() {
     let _serial = DESKTOP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let owner = create_hidden_owner_window();
 
-    // Preserve any existing non-sensitive text on developer machines and restore on Drop.
-    let prior_text = clipboard::read_pc_clipboard_text();
+    // Never silently wipe/downgrade images, files, HTML/RTF, or password-manager clipboard entries
+    // on a developer workstation unless running under CI or explicit MIKVM_ALLOW_CLIPBOARD_CLOBBER=1.
+    let prior = inspect_existing_clipboard(owner.0);
+    let allow_clobber = std::env::var_os("CI").is_some()
+        || std::env::var("MIKVM_ALLOW_CLIPBOARD_CLOBBER")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if let ClipboardPriorState::NonPlainOrSensitive(ref fmts) = prior {
+        assert!(
+            allow_clobber,
+            "Refusing to clobber non-plain or sensitive clipboard contents (formats={:?}). \
+             Clear clipboard first or set MIKVM_ALLOW_CLIPBOARD_CLOBBER=1.",
+            fmts
+        );
+    }
+
     struct ClipboardCleanup {
         owner: HWND,
-        prior: Option<String>,
+        prior: ClipboardPriorState,
     }
     impl Drop for ClipboardCleanup {
         fn drop(&mut self) {
-            if let Some(ref text) = self.prior {
-                let _ = clipboard::write_pc_clipboard_text(self.owner, text);
-            } else {
-                empty_clipboard_best_effort(self.owner);
+            match &self.prior {
+                ClipboardPriorState::PlainTextOnly(text) => {
+                    let _ = clipboard::write_pc_clipboard_text(self.owner, text);
+                }
+                ClipboardPriorState::Empty | ClipboardPriorState::NonPlainOrSensitive(_) => {
+                    empty_clipboard_best_effort(self.owner);
+                }
             }
         }
     }
     let _restore = ClipboardCleanup {
         owner: owner.0,
-        prior: prior_text,
+        prior,
     };
 
     // 1. Plain CF_UNICODETEXT roundtrip via real src/clipboard.rs
@@ -282,7 +350,55 @@ fn is_mutex_alive(name: &str) -> bool {
     }
 }
 
+fn run_ps_script_bounded(
+    ps_exe: &Path,
+    args: &[&OsStr],
+    envs: &[(&str, &str)],
+    log_dir: &Path,
+    timeout: Duration,
+) -> (ExitStatus, String, String) {
+    // Redirect stdout/stderr to files (not pipes) so a misbehaving grandchild process inheriting
+    // handles can never deadlock `.output()` waiting for EOF.
+    let stdout_path = log_dir.join("ps_stdout.log");
+    let stderr_path = log_dir.join("ps_stderr.log");
+    let stdout_file = File::create(&stdout_path).expect("create ps_stdout.log");
+    let stderr_file = File::create(&stderr_path).expect("create ps_stderr.log");
+
+    let mut cmd = Command::new(ps_exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .creation_flags(CREATE_NO_WINDOW);
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().expect("spawn apply_update.ps1");
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().expect("try_wait apply_update.ps1") {
+            Some(st) => break st,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let out = fs::read_to_string(&stdout_path).unwrap_or_default();
+                let err = fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!(
+                    "apply_update.ps1 timed out after {:?}; killed child.\nstdout={}\nstderr={}",
+                    timeout, out, err
+                );
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let out = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let err = fs::read_to_string(&stderr_path).unwrap_or_default();
+    (status, out, err)
+}
+
 #[test]
+#[ignore = "launches real MiKVM.exe in isolated test mode; run explicitly with --test win32_integration -- --ignored --test-threads=1"]
 fn real_mikvm_exe_self_update_ready_handshake_and_backup_cleanup() {
     let _serial = DESKTOP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let ps_exe = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe")
@@ -341,45 +457,48 @@ fn real_mikvm_exe_self_update_ready_handshake_and_backup_cleanup() {
         fs::write(staging.join("assets\\MiTVDaemon.jar"), b"NEW_DAEMON_JAR").unwrap();
         fs::write(&script_path, update_script::APPLY_UPDATE_SCRIPT.as_bytes()).unwrap();
 
-        let out = Command::new(&ps_exe)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&script_path)
-            .args(["-OldPid", "-1"])
-            .arg("-StagingDir")
-            .arg(&staging)
-            .arg("-InstallDir")
-            .arg(&install)
-            .arg("-TargetExe")
-            .arg(install.join("MiKVM.exe"))
-            .arg("-TempRoot")
-            .arg(&temp_root)
-            .arg("-LogPath")
-            .arg(&log_path)
-            .args([
-                "-MaxRetries",
-                "3",
-                "-RetryDelayMs",
-                "20",
-                "-LaunchReadyTimeoutMs",
-                "8000",
-            ])
-            .env("MIKVM_MUTEX_NAME", &test_mutex)
-            .env("MIKVM_EXIT_AFTER_READY_MS", "1200")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .expect("spawn apply_update.ps1");
+        let target_exe = install.join("MiKVM.exe");
+        let (status, stdout, stderr) = run_ps_script_bounded(
+            &ps_exe,
+            &[
+                OsStr::new("-NoProfile"),
+                OsStr::new("-NonInteractive"),
+                OsStr::new("-ExecutionPolicy"),
+                OsStr::new("Bypass"),
+                OsStr::new("-File"),
+                script_path.as_os_str(),
+                OsStr::new("-OldPid"),
+                OsStr::new("-1"),
+                OsStr::new("-StagingDir"),
+                staging.as_os_str(),
+                OsStr::new("-InstallDir"),
+                install.as_os_str(),
+                OsStr::new("-TargetExe"),
+                target_exe.as_os_str(),
+                OsStr::new("-TempRoot"),
+                temp_root.as_os_str(),
+                OsStr::new("-LogPath"),
+                log_path.as_os_str(),
+                OsStr::new("-MaxRetries"),
+                OsStr::new("3"),
+                OsStr::new("-RetryDelayMs"),
+                OsStr::new("20"),
+                OsStr::new("-LaunchReadyTimeoutMs"),
+                OsStr::new("8000"),
+            ],
+            &[
+                ("MIKVM_MUTEX_NAME", &test_mutex),
+                ("MIKVM_EXIT_AFTER_READY_MS", "1200"),
+            ],
+            &case_dir,
+            PS_SCRIPT_TIMEOUT,
+        );
 
         assert!(
-            out.status.success(),
+            status.success(),
             "apply_update.ps1 failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            stdout,
+            stderr
         );
 
         let log_content = fs::read_to_string(&log_path).unwrap_or_default();
@@ -444,44 +563,48 @@ fn real_mikvm_exe_self_update_ready_handshake_and_backup_cleanup() {
         fs::write(staging.join("assets\\MiTVDaemon.jar"), b"NEW_JAR_SHOULD_ROLLBACK").unwrap();
         fs::write(&script_path, update_script::APPLY_UPDATE_SCRIPT.as_bytes()).unwrap();
 
-        let out = Command::new(&ps_exe)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&script_path)
-            .args(["-OldPid", "-1"])
-            .arg("-StagingDir")
-            .arg(&staging)
-            .arg("-InstallDir")
-            .arg(&install)
-            .arg("-TargetExe")
-            .arg(install.join("MiKVM.exe"))
-            .arg("-TempRoot")
-            .arg(&temp_root)
-            .arg("-LogPath")
-            .arg(&log_path)
-            .args([
-                "-MaxRetries",
-                "2",
-                "-RetryDelayMs",
-                "20",
-                "-LaunchReadyTimeoutMs",
-                "4000",
-            ])
-            .env("MIKVM_MUTEX_NAME", &test_mutex)
-            .env("MIKVM_EXIT_AFTER_READY_MS", "1200")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .expect("spawn apply_update.ps1 rollback case");
+        let target_exe = install.join("MiKVM.exe");
+        let (status, stdout, stderr) = run_ps_script_bounded(
+            &ps_exe,
+            &[
+                OsStr::new("-NoProfile"),
+                OsStr::new("-NonInteractive"),
+                OsStr::new("-ExecutionPolicy"),
+                OsStr::new("Bypass"),
+                OsStr::new("-File"),
+                script_path.as_os_str(),
+                OsStr::new("-OldPid"),
+                OsStr::new("-1"),
+                OsStr::new("-StagingDir"),
+                staging.as_os_str(),
+                OsStr::new("-InstallDir"),
+                install.as_os_str(),
+                OsStr::new("-TargetExe"),
+                target_exe.as_os_str(),
+                OsStr::new("-TempRoot"),
+                temp_root.as_os_str(),
+                OsStr::new("-LogPath"),
+                log_path.as_os_str(),
+                OsStr::new("-MaxRetries"),
+                OsStr::new("2"),
+                OsStr::new("-RetryDelayMs"),
+                OsStr::new("20"),
+                OsStr::new("-LaunchReadyTimeoutMs"),
+                OsStr::new("4000"),
+            ],
+            &[
+                ("MIKVM_MUTEX_NAME", &test_mutex),
+                ("MIKVM_EXIT_AFTER_READY_MS", "1200"),
+            ],
+            &case_dir,
+            PS_SCRIPT_TIMEOUT,
+        );
 
         assert!(
-            out.status.success(),
-            "apply_update.ps1 rollback run failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            status.success(),
+            "apply_update.ps1 rollback run failed: stdout={} stderr={}",
+            stdout,
+            stderr
         );
         assert_eq!(
             fs::read(install.join("MiKVM.exe")).unwrap(),
@@ -573,7 +696,24 @@ fn make_kb_input(vk: u16, key_up: bool) -> INPUT {
     }
 }
 
+fn foreground_class_diag() -> String {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return "<null>".to_string();
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+        if n > 0 {
+            config::from_wide(&buf[..n as usize])
+        } else {
+            "<unknown>".to_string()
+        }
+    }
+}
+
 #[test]
+#[ignore = "installs global WH_KEYBOARD_LL hook and injects SendInput; run explicitly with --test win32_integration -- --ignored --test-threads=1"]
 fn real_wh_keyboard_ll_sendinput_swallow_and_passthrough_smoke() {
     let _serial = DESKTOP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     FILTER_EVENTS.lock().unwrap().clear();
@@ -650,6 +790,7 @@ fn real_wh_keyboard_ll_sendinput_swallow_and_passthrough_smoke() {
     let filter_seen = FILTER_EVENTS.lock().unwrap().clone();
     let observer_seen = OBSERVER_EVENTS.lock().unwrap().clone();
 
+    let fg_cls = foreground_class_diag();
     assert_eq!(
         filter_seen,
         vec![
@@ -658,13 +799,20 @@ fn real_wh_keyboard_ll_sendinput_swallow_and_passthrough_smoke() {
             (WM_KEYDOWN, VK_F24, true),
             (WM_KEYUP, VK_F24, true),
         ],
-        "filter WH_KEYBOARD_LL did not receive all injected events cleanly (elapsed={:?})",
-        elapsed
+        "filter WH_KEYBOARD_LL did not receive all injected events cleanly \
+         (elapsed={:?}, fg_cls={}, observer_seen={:?})",
+        elapsed,
+        fg_cls,
+        observer_seen
     );
     assert_eq!(
         observer_seen,
         vec![(WM_KEYDOWN, VK_F24, true), (WM_KEYUP, VK_F24, true)],
-        "observer WH_KEYBOARD_LL must see passed-through VK_F24 only and NEVER swallowed VK_F23"
+        "observer WH_KEYBOARD_LL must see passed-through VK_F24 only and NEVER swallowed VK_F23 \
+         (elapsed={:?}, fg_cls={}, filter_seen={:?})",
+        elapsed,
+        fg_cls,
+        filter_seen
     );
     assert!(
         elapsed < Duration::from_millis(1500),

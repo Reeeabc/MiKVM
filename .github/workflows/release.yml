@@ -66,8 +66,8 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked --bin MiKVM
 
-      - name: Run Win32 desktop integration tests (serial)
-        run: cargo test --locked --test win32_integration -- --test-threads=1
+      - name: Run Win32 desktop integration tests (serial, opt-in)
+        run: cargo test --locked --test win32_integration -- --ignored --test-threads=1
 
       - name: Build release binary
         run: cargo build --release --locked
