@@ -227,10 +227,15 @@ where
 }
 
 unsafe fn open_release_url(hwnd: HWND, url: &str) {
+    let owner = if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+        hwnd
+    } else {
+        ptr::null_mut()
+    };
     let op_w = to_wide("open");
     let url_w = to_wide(url);
     ShellExecuteW(
-        hwnd,
+        owner,
         op_w.as_ptr(),
         url_w.as_ptr(),
         ptr::null(),
@@ -527,7 +532,7 @@ unsafe fn handle_update_done(hwnd: HWND, wp: WPARAM) -> LRESULT {
                     if IsWindow(hwnd) != 0 {
                         spawn_apply_update(hwnd, latest, url);
                     }
-                } else if ans == IDNO {
+                } else if ans == IDNO && IsWindow(hwnd) != 0 {
                     open_release_url(hwnd, &url);
                 }
             } else {
@@ -541,7 +546,7 @@ unsafe fn handle_update_done(hwnd: HWND, wp: WPARAM) -> LRESULT {
                     to_wide("MiKVM 检查更新").as_ptr(),
                     MB_YESNO | MB_ICONINFORMATION,
                 );
-                if ans == IDYES {
+                if ans == IDYES && IsWindow(hwnd) != 0 {
                     open_release_url(hwnd, &url);
                 }
             }
@@ -570,7 +575,7 @@ unsafe fn report_apply_update_error(
         to_wide("MiKVM 自动更新").as_ptr(),
         MB_YESNO | MB_ICONWARNING,
     );
-    if ans == IDYES {
+    if ans == IDYES && IsWindow(hwnd) != 0 {
         open_release_url(hwnd, fallback_url);
     }
 }
