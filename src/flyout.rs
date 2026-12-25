@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const FLYOUT_CLASS: &str = "MiKVMFluentFlyout";
+pub(crate) const FLYOUT_CLASS: &str = "MiKVMFluentFlyout";
 const SLIDER_THROTTLE_MS: u128 = 35;
 const DWMWCP_ROUND: i32 = 2;
 const TIMER_ANIM: usize = 109;

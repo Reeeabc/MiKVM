@@ -850,6 +850,10 @@ impl DeviceController {
         self.cv.notify_one();
     }
 
+    pub(crate) fn adb_path(&self) -> &Path {
+        &self.adb_path
+    }
+
     pub(crate) fn tv_address(&self) -> String {
         self.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default()
     }
@@ -873,24 +877,12 @@ impl DeviceController {
         self.transport.shell_at(addr, cmd, timeout_ms)
     }
 
-    fn query_device_state(&self, addr: &str, timeout_ms: u64) -> DeviceState {
-        self.transport.query_state(addr, timeout_ms)
-    }
-
-    fn adb_connect_raw(&self, addr: &str, timeout_ms: u64) -> (String, String) {
-        self.transport.connect_raw(addr, timeout_ms)
-    }
-
-    fn adb_disconnect_raw(&self, addr: &str, timeout_ms: u64) {
-        self.transport.disconnect_raw(addr, timeout_ms);
-    }
-
     pub(crate) fn disconnect_addr(&self, addr: &str) {
-        self.adb_disconnect_raw(addr, 1000);
+        self.transport.disconnect_raw(addr, 1000);
     }
 
     pub(crate) fn is_device_online(&self, addr: &str) -> bool {
-        !addr.trim().is_empty() && self.query_device_state(addr, 600) == DeviceState::Device
+        !addr.trim().is_empty() && self.transport.query_state(addr, 600) == DeviceState::Device
     }
 
     /// Polls `get-state` briefly after `adb connect` so wireless ADB has time to finish
@@ -899,7 +891,7 @@ impl DeviceController {
         let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
         loop {
             let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
-            let st = self.query_device_state(addr, rem_ms.clamp(250, 1000));
+            let st = self.transport.query_state(addr, rem_ms.clamp(250, 1000));
             if matches!(st, DeviceState::Device | DeviceState::Unauthorized)
                 || Instant::now() >= deadline
             {
@@ -912,31 +904,31 @@ impl DeviceController {
     /// Lightweight one-shot ADB probe used by LAN scanning: disconnects failed/unauthorized
     /// candidates so unreachable or proxy-intercepted IPs never accumulate as zombies in ADB server.
     pub(crate) fn probe_adb_addr(&self, addr: &str) -> bool {
-        if self.query_device_state(addr, 800) == DeviceState::Device {
+        if self.transport.query_state(addr, 800) == DeviceState::Device {
             return true;
         }
-        let (out, err) = self.adb_connect_raw(addr, 2000);
+        let (out, err) = self.transport.connect_raw(addr, 2000);
         if connect_succeeded_text(&out, &err) {
             let st = self.wait_until_device(addr, 450);
             if st == DeviceState::Device {
                 return true;
             }
-            self.adb_disconnect_raw(addr, 800);
+            self.transport.disconnect_raw(addr, 800);
             diag_log!("ADB", "probe {} post-state={} (disconnected)", addr, st.as_str());
             return false;
         }
         let combined = format!("{} {}", out, err).to_ascii_lowercase();
         if combined.contains("authenticate") || combined.contains("timeout") {
-            self.adb_disconnect_raw(addr, 800);
+            self.transport.disconnect_raw(addr, 800);
         }
         false
     }
 
     pub fn test_connect(&self, addr: &str) -> bool {
-        if self.query_device_state(addr, 1500) == DeviceState::Device {
+        if self.transport.query_state(addr, 1500) == DeviceState::Device {
             return true;
         }
-        let (out, err) = self.adb_connect_raw(addr, 3500);
+        let (out, err) = self.transport.connect_raw(addr, 3500);
         if connect_succeeded_text(&out, &err) {
             let st2 = self.wait_until_device(addr, 800);
             if st2 == DeviceState::Device {
@@ -951,8 +943,8 @@ impl DeviceController {
                     addr,
                     st2.as_str()
                 );
-                self.adb_disconnect_raw(addr, 1200);
-                let (out2, err2) = self.adb_connect_raw(addr, 3000);
+                self.transport.disconnect_raw(addr, 1200);
+                let (out2, err2) = self.transport.connect_raw(addr, 3000);
                 if connect_succeeded_text(&out2, &err2) {
                     let st3 = self.wait_until_device(addr, 800);
                     if st3 == DeviceState::Device {
@@ -994,14 +986,14 @@ impl DeviceController {
         if addr.is_empty() {
             return false;
         }
-        if self.query_device_state(&addr, 1500) == DeviceState::Device {
+        if self.transport.query_state(&addr, 1500) == DeviceState::Device {
             let (rc, echo_out, _) = self.shell_at(&addr, "echo ok", 2000);
             if rc == 0 && echo_out.trim() == "ok" {
                 return true;
             }
         }
-        self.adb_disconnect_raw(&addr, 1500);
-        let (out, err) = self.adb_connect_raw(&addr, 3500);
+        self.transport.disconnect_raw(&addr, 1500);
+        let (out, err) = self.transport.connect_raw(&addr, 3500);
         if connect_succeeded_text(&out, &err) {
             return self.wait_until_device(&addr, 800) == DeviceState::Device;
         }
@@ -1035,7 +1027,7 @@ impl DeviceController {
         if self.is_daemon_backed_off(&addr, Instant::now()) {
             return false;
         }
-        if self.query_device_state(&addr, 600) != DeviceState::Device {
+        if self.transport.query_state(&addr, 600) != DeviceState::Device {
             return false;
         }
         self.ensure_jars_deployed();
@@ -1556,7 +1548,7 @@ impl DeviceController {
         // Flip lifecycle state synchronously on the caller thread so stop/start ordering is total
         // and pre-warm the fast-cmd worker thread off the low-level hook path.
         self.shell_enabled.store(true, Ordering::Release);
-        let gen = self.shell_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let gen = crate::next_nonzero_u64(&self.shell_gen, 0);
         let _ = self.ensure_fast_cmd_worker();
         let dev = Arc::clone(self);
         std::thread::spawn(move || {
@@ -1570,7 +1562,7 @@ impl DeviceController {
         // Mark disabled & bump generation FIRST, then kill only older generations WITHOUT waiting
         // for `self.shell` so a blocked `stdin.write_all` unblocks immediately!
         self.shell_enabled.store(false, Ordering::Release);
-        let stop_gen = self.shell_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let stop_gen = crate::next_nonzero_u64(&self.shell_gen, 0);
         let _ = kill_shared_child_before_gen(&self.shell_child, stop_gen);
         if let Ok(mut guard) = self.shell.lock() {
             if guard.as_ref().is_some_and(|ps| ps.gen < stop_gen) {
@@ -1584,7 +1576,7 @@ impl DeviceController {
         // commands or a racing start thread can NEVER respawn an idle `adb.exe shell`, and carry
         // `stop_gen` so a delayed stop thread NEVER kills a newly started next-generation child.
         self.shell_enabled.store(false, Ordering::Release);
-        let stop_gen = self.shell_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let stop_gen = crate::next_nonzero_u64(&self.shell_gen, 0);
         let dev = Arc::clone(self);
         std::thread::spawn(move || {
             let _ = kill_shared_child_before_gen(&dev.shell_child, stop_gen);

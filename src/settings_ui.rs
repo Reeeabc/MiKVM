@@ -72,15 +72,6 @@ static SCAN_GEN: AtomicU64 = AtomicU64::new(0);
 static UPDATE_GEN: AtomicU64 = AtomicU64::new(0);
 static TEST_GEN: AtomicU64 = AtomicU64::new(0);
 
-fn next_nonzero_gen(counter: &AtomicU64) -> u64 {
-    loop {
-        let next = counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        if next != 0 && next != BUSY_CLAIMING {
-            return next;
-        }
-    }
-}
-
 fn is_busy(busy_gen: &AtomicU64) -> bool {
     busy_gen.load(Ordering::SeqCst) != 0
 }
@@ -92,7 +83,7 @@ fn try_acquire_busy_gen(busy_gen: &AtomicU64, gen_counter: &AtomicU64) -> Option
     {
         return None;
     }
-    let gen = next_nonzero_gen(gen_counter);
+    let gen = crate::next_nonzero_u64(gen_counter, BUSY_CLAIMING);
     busy_gen.store(gen, Ordering::SeqCst);
     Some(gen)
 }
@@ -719,7 +710,7 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
                     SetWindowTextW(lbl, to_wide(&format!("正在测试连接 {}...", addr)).as_ptr());
                     let dev = SETTINGS_STATE.with(|c| c.borrow().as_ref().map(|s| Arc::clone(&s.dev)));
                     if let Some(dev) = dev {
-                        let gen = TEST_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                        let gen = crate::next_nonzero_u64(&TEST_GEN, BUSY_CLAIMING);
                         std::thread::spawn(move || {
                             let ok = dev.test_connect(&addr);
                             let _ = post_to_active_settings(
@@ -1231,9 +1222,9 @@ unsafe extern "system" fn settings_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp
             );
             // Bump all async operation generations so in-flight workers started by this closed
             // window instance can NEVER inject stale results into a newly reopened Settings window.
-            let _ = next_nonzero_gen(&SCAN_GEN);
-            let _ = next_nonzero_gen(&UPDATE_GEN);
-            let _ = next_nonzero_gen(&TEST_GEN);
+            let _ = crate::next_nonzero_u64(&SCAN_GEN, BUSY_CLAIMING);
+            let _ = crate::next_nonzero_u64(&UPDATE_GEN, BUSY_CLAIMING);
+            let _ = crate::next_nonzero_u64(&TEST_GEN, BUSY_CLAIMING);
             // Reclaim any posted-but-undispatched background results so closing Settings mid-flight
             // never leaks downloaded update staging dirs.
             if let Ok(mut slot) = SCAN_RESULT.lock() {
@@ -1285,7 +1276,7 @@ mod tests {
         assert_eq!(gen_counter.load(Ordering::Acquire), 1);
 
         // Window A closes -> generation bumps to 2, but worker gen1 is still running.
-        let win_b_gen = next_nonzero_gen(&gen_counter);
+        let win_b_gen = crate::next_nonzero_u64(&gen_counter, BUSY_CLAIMING);
         assert_eq!(win_b_gen, 2);
         assert!(is_busy(&busy));
         assert_eq!(busy_status_text(true, false), STATUS_SCAN_BUSY);

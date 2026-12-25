@@ -312,7 +312,7 @@ impl DisconnectNotifier {
 }
 
 pub struct ScrcpyControlClient {
-    adb_path: PathBuf,
+    dev: Arc<DeviceController>,
     tv_addr: String,
     local_port: u16,
     server_child: Arc<Mutex<Option<Child>>>,
@@ -326,7 +326,6 @@ pub struct ScrcpyControlClient {
 impl ScrcpyControlClient {
     pub fn connect<FClip, FExit>(
         dev: &Arc<DeviceController>,
-        adb_path: PathBuf,
         server_jar_path: PathBuf,
         tv_addr: String,
         on_clipboard: FClip,
@@ -336,6 +335,7 @@ impl ScrcpyControlClient {
         FClip: Fn(String) + Send + 'static,
         FExit: Fn() + Send + Sync + 'static,
     {
+        let adb_path = dev.adb_path();
         if !server_jar_path.exists() {
             return Err(
                 "未找到 scrcpy-server：请确保同级 scrcpy/ 目录下存在 scrcpy-server 文件"
@@ -382,7 +382,7 @@ impl ScrcpyControlClient {
                 "CLASSPATH={} app_process / com.genymobile.scrcpy.Server {} scid={} log_level=warn video=false audio=false control=true tunnel_forward=true send_device_meta=false send_dummy_byte=true cleanup=false clipboard_autosync=true",
                 REMOTE_SERVER_PATH, server_ver, scid_hex
             );
-            let mut child = Command::new(&adb_path)
+            let mut child = Command::new(adb_path)
                 .args(["-s", &tv_addr, "shell", &shell_cmd])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -489,7 +489,7 @@ impl ScrcpyControlClient {
         let writer_done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let client = Arc::new(Self {
-            adb_path,
+            dev: Arc::clone(dev),
             tv_addr,
             local_port,
             server_child,
@@ -626,7 +626,7 @@ impl ScrcpyControlClient {
         socket: Arc<TcpStream>,
         child_slot: Arc<Mutex<Option<Child>>>,
         writer_done: Arc<(Mutex<bool>, Condvar)>,
-        adb_path: PathBuf,
+        dev: Arc<DeviceController>,
         tv_addr: String,
         local_port: u16,
         forward_timeout_ms: u64,
@@ -658,7 +658,7 @@ impl ScrcpyControlClient {
         }
 
         let local_spec = format!("tcp:{}", local_port);
-        if let Ok(mut fwd) = Command::new(&adb_path)
+        if let Ok(mut fwd) = Command::new(dev.adb_path())
             .args(["-s", &tv_addr, "forward", "--remove", &local_spec])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -696,7 +696,7 @@ impl ScrcpyControlClient {
         let socket = Arc::clone(&self.socket);
         let child_slot = Arc::clone(&self.server_child);
         let writer_done = Arc::clone(&self.writer_done);
-        let adb_path = self.adb_path.clone();
+        let dev = Arc::clone(&self.dev);
         let tv_addr = self.tv_addr.clone();
         let local_port = self.local_port;
 
@@ -706,7 +706,7 @@ impl ScrcpyControlClient {
                 socket,
                 child_slot,
                 writer_done,
-                adb_path,
+                dev,
                 tv_addr,
                 local_port,
                 2000,
@@ -727,7 +727,7 @@ impl ScrcpyControlClient {
             Arc::clone(&self.socket),
             Arc::clone(&self.server_child),
             Arc::clone(&self.writer_done),
-            self.adb_path.clone(),
+            Arc::clone(&self.dev),
             self.tv_addr.clone(),
             self.local_port,
             600,
@@ -1294,8 +1294,17 @@ mod tests {
             }
         });
 
+        let cfg = crate::config::AppConfig::load(
+            std::env::temp_dir().join("mikvm_scrcpy_unit_nonexistent.ini"),
+        );
+        let _ = std::fs::remove_file(&cfg.path);
+        let dummy_dev = Arc::new(DeviceController::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            Arc::new(Mutex::new(cfg)),
+        ));
         let client = Arc::new(ScrcpyControlClient {
-            adb_path: PathBuf::new(),
+            dev: dummy_dev,
             tv_addr: "127.0.0.1:5555".to_string(),
             local_port: 0,
             server_child: Arc::new(Mutex::new(None)),

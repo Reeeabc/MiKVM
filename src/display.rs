@@ -302,7 +302,7 @@ fn rect_key(r: RECT) -> (i32, i32, i32, i32) {
     (r.left, r.top, r.right, r.bottom)
 }
 
-fn rects_overlap(a: RECT, b: RECT) -> bool {
+pub fn rects_overlap(a: RECT, b: RECT) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
@@ -331,7 +331,6 @@ fn classify_tv_targets(raw: &[RawTarget], tv_hint: &str) -> Vec<bool> {
 
     // Pass 2: Xiaomi/Redmi EDID or friendly-name heuristics (external displays only —
     // never misclassify a Xiaomi/Redmi laptop's built-in eDP panel as the external TV).
-    let mut matched_brand = false;
     for (i, t) in raw.iter().enumerate() {
         if t.is_internal {
             continue;
@@ -344,14 +343,12 @@ fn classify_tv_targets(raw: &[RawTarget], tv_hint: &str) -> Vec<bool> {
             || fname_lower.contains("mitv")
         {
             flags[i] = true;
-            matched_brand = true;
         }
     }
     // Do NOT guess an unmatched sole external display as the TV: on a laptop + ordinary
     // non-Xiaomi external monitor using MiKVM over Wi-Fi ADB with a separate TV, guessing would
     // classify the real PC monitor as an invisible ghost TV screen and cover it with a topmost
     // edge-trigger window. Non-Xiaomi wired smart monitors remain supported via explicit `TvMonitorHint`.
-    let _ = matched_brand;
     flags
 }
 
@@ -709,9 +706,9 @@ fn is_shell_or_internal_class(name: &str) -> bool {
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
             | "Windows.UI.Core.CoreWindow"
-            | "MiKVMFluentFlyout"
-            | "MiKVMEdgeTriggerWnd"
-            | "MiKVMTrayHost"
+            | crate::flyout::FLYOUT_CLASS
+            | crate::takeover::EDGE_CLASS
+            | crate::HOST_CLASS
     )
 }
 

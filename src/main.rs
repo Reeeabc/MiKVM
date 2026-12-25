@@ -46,7 +46,7 @@ use crate::takeover::{
 };
 use std::cell::RefCell;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -72,7 +72,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const HOST_CLASS: &str = "MiKVMTrayHost";
+pub(crate) const HOST_CLASS: &str = "MiKVMTrayHost";
 const DEFAULT_INSTANCE_MUTEX: &str = "Local\\MiKVM_SingleInstance";
 const TEST_MUTEX_PREFIX: &str = "Local\\MiKVM_Test_";
 const INSTANCE_MUTEX_ENV: &str = "MIKVM_MUTEX_NAME";
@@ -114,11 +114,29 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static EXITING: AtomicBool = AtomicBool::new(false);
 static IS_TEST_INSTANCE: AtomicBool = AtomicBool::new(false);
 
-fn post_boxed_msg<T>(hwnd: HWND, msg: u32, wp: WPARAM, val: T) {
+pub(crate) fn post_boxed_msg<T>(hwnd: HWND, msg: u32, wp: WPARAM, val: T) {
     let raw = Box::into_raw(Box::new(val));
     unsafe {
         if PostMessageW(hwnd, msg, wp, raw as LPARAM) == 0 {
             let _ = Box::from_raw(raw);
+        }
+    }
+}
+
+pub(crate) fn next_nonzero_u32(counter: &AtomicU32) -> u32 {
+    loop {
+        let next = counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if next != 0 {
+            return next;
+        }
+    }
+}
+
+pub(crate) fn next_nonzero_u64(counter: &AtomicU64, reserved: u64) -> u64 {
+    loop {
+        let next = counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if next != 0 && next != reserved {
+            return next;
         }
     }
 }
@@ -325,7 +343,7 @@ fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
         }
 
         if post_update_tray {
-            update_tray_visual();
+            sync_tray_visual(false);
         }
         if post_recovery_balloon {
             if let Some(hwnd) = with_host(|h| h.hwnd) {
@@ -438,7 +456,7 @@ fn trigger_refresh(silent_if_connected: bool) {
     }) else {
         return;
     };
-    let revision = STATUS_REVISION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let revision = next_nonzero_u32(&STATUS_REVISION);
     set_flyout_refreshing(&addr, silent_if_connected);
     std::thread::spawn(move || {
         let mut st = dev.query_status();
@@ -467,15 +485,7 @@ fn trigger_refresh(silent_if_connected: bool) {
     });
 }
 
-fn handle_source_click(src: SignalSource) {
-    handle_source_switch_inner(Some(src));
-}
-
-fn handle_return_pc_click() {
-    handle_source_switch_inner(None);
-}
-
-fn handle_source_switch_inner(explicit_src: Option<SignalSource>) {
+fn handle_source_switch(explicit_src: Option<SignalSource>) {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -587,14 +597,6 @@ fn start_control_only() {
         }
         BUSY.store(false, Ordering::Release);
     });
-}
-
-fn update_tray_visual() {
-    sync_tray_visual(false);
-}
-
-fn ensure_tray_icon_added() -> bool {
-    sync_tray_visual(true)
 }
 
 fn sync_tray_visual(force_add: bool) -> bool {
@@ -759,7 +761,7 @@ fn source_from_wparam(wp: WPARAM) -> SignalSource {
 unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if tb_msg != 0 && msg == tb_msg {
-        let ok = ensure_tray_icon_added();
+        let ok = sync_tray_visual(true);
         diag_log!("TRAY", "TaskbarCreated received; re-added tray icon ok={}", ok);
         if !ok {
             TRAY_RETRY_COUNT.store(0, Ordering::Relaxed);
@@ -770,7 +772,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     let act_msg = ACTIVATE_EXISTING_MSG.load(Ordering::Relaxed);
     if act_msg != 0 && msg == act_msg {
         diag_log!("APP", "second instance activation received; ensuring tray & showing flyout");
-        let _ = ensure_tray_icon_added();
+        let _ = sync_tray_visual(true);
         if !is_flyout_visible() {
             toggle_flyout_panel();
         }
@@ -791,7 +793,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 return 0;
             }
             if wp == TIMER_TRAY_RETRY {
-                let ok = ensure_tray_icon_added();
+                let ok = sync_tray_visual(true);
                 let tries = TRAY_RETRY_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
                 if ok || tries >= MAX_TRAY_RETRIES {
                     KillTimer(hwnd, TIMER_TRAY_RETRY);
@@ -835,7 +837,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     (old_idle, old_active)
                 });
                 if let Some((old_idle, old_active)) = swapped {
-                    update_tray_visual();
+                    sync_tray_visual(false);
                     DestroyIcon(old_idle);
                     DestroyIcon(old_active);
                 } else {
@@ -862,8 +864,8 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let id = (wp & 0xFFFF) as usize;
             match id {
                 IDM_OPEN => toggle_flyout_panel(),
-                IDM_TV => handle_source_click(SignalSource::TvSystem),
-                IDM_DP => handle_return_pc_click(),
+                IDM_TV => handle_source_switch(Some(SignalSource::TvSystem)),
+                IDM_DP => handle_source_switch(None),
                 IDM_TOGGLE_FOCUS => {
                     dispatch_takeover_event(DeferredTakeoverEvent::ToggleFocus);
                 }
@@ -881,7 +883,7 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_TRIGGER_RETURN_DP => {
-            handle_return_pc_click();
+            handle_source_switch(None);
             0
         }
         WM_TRIGGER_TOGGLE_FOCUS => {
@@ -1152,7 +1154,7 @@ fn main() {
     let cfg_for_flyout = Arc::clone(&cfg);
     let dev_for_flyout = Arc::clone(&dev);
     create_flyout(initial_block_edge_fs, move |act| match act {
-        FlyoutAction::SwitchSource(src) => handle_source_click(src),
+        FlyoutAction::SwitchSource(src) => handle_source_switch(Some(src)),
         FlyoutAction::SetBacklight(v, commit) => dev_for_flyout.queue_backlight(v, commit),
         FlyoutAction::SetVolume(v) => dev_for_flyout.queue_volume(v),
         FlyoutAction::ToggleBlockEdgeFullscreen(enabled) => {

@@ -1,11 +1,11 @@
 use super::state::*;
 use crate::adb::DeviceController;
 use crate::config::to_wide;
-use crate::display::{foreground_fullscreen_reason, DisplayTopology, EdgeSide};
+use crate::display::{foreground_fullscreen_reason, rects_overlap, DisplayTopology, EdgeSide};
 use crate::scrcpy_proto::ScrcpyControlClient;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const EDGE_CLASS: &str = "MiKVMEdgeTriggerWnd";
+pub(crate) const EDGE_CLASS: &str = "MiKVMEdgeTriggerWnd";
 const TIMER_EDGE_DWELL: usize = 601;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const EDGE_READY_TIMEOUT_MS: u64 = 3500;
@@ -37,7 +37,7 @@ pub(super) struct TvEdgeSensor {
 
 impl TvEdgeSensor {
     fn spawn_attempt(
-        adb_path: &PathBuf,
+        adb_path: &Path,
         addr: &str,
         shell_cmd: &str,
     ) -> Option<(Child, std::process::ChildStdin, mpsc::Receiver<String>)> {
@@ -94,7 +94,6 @@ impl TvEdgeSensor {
 
     pub(super) fn start<FExit>(
         dev: &Arc<DeviceController>,
-        adb_path: &PathBuf,
         addr: &str,
         initial_side: &'static str,
         on_unexpected_exit: FExit,
@@ -102,6 +101,7 @@ impl TvEdgeSensor {
     where
         FExit: FnOnce() + Send + 'static,
     {
+        let adb_path = dev.adb_path();
         dev.ensure_jars_deployed();
         // 1. Try rootless com.android.shell overlay first (100% self-contained MiTVEdge.jar,
         //    zero dependency on scrcpy-server.jar internal classes)
@@ -298,7 +298,7 @@ pub(super) fn spawn_tv_cursor_edge_align(client: Arc<ScrcpyControlClient>, targe
         return;
     }
     let target = target_r10k.min(10000) as i32;
-    let gen = TV_ALIGN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let gen = crate::next_nonzero_u32(&TV_ALIGN_GEN);
     ALIGN_USER_DX.store(0, Ordering::Relaxed);
     ALIGN_USER_DY.store(0, Ordering::Relaxed);
     TV_ALIGNING.store(true, Ordering::Release);
@@ -504,10 +504,6 @@ pub(super) fn create_edge_trigger_window() -> HWND {
     }
 }
 
-fn rects_overlap(a: &RECT, b: &RECT) -> bool {
-    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
-}
-
 pub(super) fn show_edge_trigger_window(hwnd: HWND, topo: &DisplayTopology) {
     if hwnd.is_null() {
         return;
@@ -526,7 +522,7 @@ pub(super) fn show_edge_trigger_window(hwnd: HWND, topo: &DisplayTopology) {
         && topo
             .visible_pc_monitors
             .iter()
-            .any(|m| rects_overlap(&rect, &m.rect))
+            .any(|m| rects_overlap(rect, m.rect))
     {
         diag_log!(
             "EDGE",
@@ -846,9 +842,9 @@ mod tests {
         let adjacent_pc = RECT { left: 3840, top: 560, right: 6400, bottom: 2160 };
         let single_screen_pc = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
         // Touching strictly on the seam edge is NOT an overlap
-        assert!(!rects_overlap(&tv, &adjacent_pc));
+        assert!(!rects_overlap(tv, adjacent_pc));
         // Sharing interior desktop space (e.g. during AutoInternalOnTv transition) IS an overlap
-        assert!(rects_overlap(&tv, &single_screen_pc));
+        assert!(rects_overlap(tv, single_screen_pc));
     }
 
     #[test]

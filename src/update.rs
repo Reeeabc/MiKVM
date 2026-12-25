@@ -414,10 +414,6 @@ unsafe fn open_winhttp_session_with_timeout(
     Ok(session)
 }
 
-unsafe fn open_winhttp_session(api: &'static WinHttpApi) -> Result<HttpHandle<'static>, String> {
-    open_winhttp_session_with_timeout(api, 6000)
-}
-
 unsafe fn query_status_code(api: &'static WinHttpApi, req: HInternet) -> Result<u32, String> {
     let mut status: u32 = 0;
     let mut status_len = std::mem::size_of::<u32>() as u32;
@@ -538,7 +534,7 @@ unsafe fn open_and_send_https<'a>(
 fn fetch_latest_via_web_redirect() -> Result<(String, String), String> {
     let api = load_winhttp().ok_or_else(|| "无法加载系统 WinHTTP 组件".to_string())?;
     unsafe {
-        let session = open_winhttp_session(api)?;
+        let session = open_winhttp_session_with_timeout(api, 6000)?;
         let (_conn, req, status) = open_and_send_https(
             api,
             &session,
@@ -683,10 +679,6 @@ fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Option<String> {
     format_notes_summary(&plain)
 }
 
-fn clean_markdown_notes(md: &str) -> Option<String> {
-    format_notes_summary(md)
-}
-
 fn fetch_https_bytes(
     host: &str,
     path: &str,
@@ -803,7 +795,7 @@ pub fn check_latest_release() -> UpdateCheckResult {
                     .filter(|u| u.starts_with("https://github.com/"))
                     .unwrap_or_else(|| FALLBACK_RELEASE_URL.to_string());
                 if let Some(md) = extract_json_string(&body, "body") {
-                    preloaded_notes = clean_markdown_notes(&md);
+                    preloaded_notes = format_notes_summary(&md);
                 }
                 Ok((tag, url))
             })
@@ -1291,7 +1283,7 @@ mod tests {
     #[test]
     fn markdown_notes_cleaner_formats_headings_and_bullets() {
         let md = "### 修复项\n- **托盘恢复**：支持 `TaskbarCreated`\n### 下载与升级说明\n- skip";
-        let notes = clean_markdown_notes(md).expect("cleaned");
+        let notes = format_notes_summary(md).expect("cleaned");
         assert!(notes.contains("【修复项】"));
         assert!(notes.contains("• 托盘恢复：支持 TaskbarCreated"));
         assert!(!notes.contains("skip"));

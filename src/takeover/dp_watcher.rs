@@ -2,7 +2,6 @@ use super::state::{current_mode, WM_DP_RETURNED};
 use crate::adb::{parse_focus, DeviceController, Focus, FOCUS_PROBE};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -69,7 +68,6 @@ fn kill_watch_child(slot: &Arc<Mutex<Option<Child>>>) {
 /// bounded per-probe read timeouts and immediate external child termination on stop.
 pub(super) fn spawn_dp_return_watcher(
     dev: Arc<DeviceController>,
-    adb_path: PathBuf,
     addr: String,
     host_hwnd: usize,
     watch_gen: u32,
@@ -99,7 +97,7 @@ pub(super) fn spawn_dp_return_watcher(
             if stop.load(Ordering::Acquire) {
                 return None;
             }
-            let mut ch = Command::new(&adb_path)
+            let mut ch = Command::new(dev.adb_path())
                 .args(["-s", &addr, "shell"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
