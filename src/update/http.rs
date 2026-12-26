@@ -46,7 +46,6 @@ type FnWinHttpQueryHeaders = unsafe extern "system" fn(
     *mut u32,
     *mut u32,
 ) -> BOOL;
-type FnWinHttpQueryDataAvailable = unsafe extern "system" fn(HInternet, *mut u32) -> BOOL;
 type FnWinHttpReadData = unsafe extern "system" fn(HInternet, *mut c_void, u32, *mut u32) -> BOOL;
 type FnWinHttpCloseHandle = unsafe extern "system" fn(HInternet) -> BOOL;
 
@@ -59,7 +58,6 @@ struct WinHttpApi {
     send_request: FnWinHttpSendRequest,
     receive_response: FnWinHttpReceiveResponse,
     query_headers: FnWinHttpQueryHeaders,
-    query_data_available: FnWinHttpQueryDataAvailable,
     read_data: FnWinHttpReadData,
     close_handle: FnWinHttpCloseHandle,
 }
@@ -86,10 +84,6 @@ fn load_winhttp() -> Option<&'static WinHttpApi> {
                 send_request: sym!("WinHttpSendRequest", FnWinHttpSendRequest),
                 receive_response: sym!("WinHttpReceiveResponse", FnWinHttpReceiveResponse),
                 query_headers: sym!("WinHttpQueryHeaders", FnWinHttpQueryHeaders),
-                query_data_available: sym!(
-                    "WinHttpQueryDataAvailable",
-                    FnWinHttpQueryDataAvailable
-                ),
                 read_data: sym!("WinHttpReadData", FnWinHttpReadData),
                 close_handle: sym!("WinHttpCloseHandle", FnWinHttpCloseHandle),
             };
@@ -368,38 +362,46 @@ pub(super) fn fetch_https_bytes(
             }
         };
 
-        let mut body = Vec::new();
-        loop {
-            let mut avail: u32 = 0;
-            if (api.query_data_available)(req.raw, &mut avail) == 0 {
-                return Err("下载中断，无法查询剩余数据".to_string());
-            }
-            if avail == 0 {
-                break;
-            }
-            let remaining = max_bytes.saturating_sub(body.len());
-            if remaining == 0 {
-                return Err("下载文件体积超出预期上限".to_string());
-            }
-            let to_read = (avail as usize).min(remaining).min(16384);
-            let mut chunk = vec![0u8; to_read];
+        read_bounded_stream(max_bytes, |dst| {
             let mut read: u32 = 0;
             if (api.read_data)(
                 req.raw,
-                chunk.as_mut_ptr() as *mut c_void,
-                to_read as u32,
+                dst.as_mut_ptr() as *mut c_void,
+                dst.len() as u32,
                 &mut read,
             ) == 0
             {
                 return Err("下载中断，读取响应数据失败".to_string());
             }
-            if read == 0 {
+            Ok((read as usize).min(dst.len()))
+        })
+    }
+}
+
+fn read_bounded_stream<F>(max_bytes: usize, mut read_chunk: F) -> Result<Vec<u8>, String>
+where
+    F: FnMut(&mut [u8]) -> Result<usize, String>,
+{
+    let mut body = Vec::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        let remaining = max_bytes.saturating_sub(body.len());
+        if remaining == 0 {
+            // Probe 1 more byte so an exact-limit payload succeeds while an oversized body errors.
+            let extra = read_chunk(&mut buf[..1])?;
+            if extra == 0 {
                 break;
             }
-            body.extend_from_slice(&chunk[..read as usize]);
+            return Err("下载文件体积超出预期上限".to_string());
         }
-        Ok(body)
+        let to_read = remaining.min(buf.len());
+        let read = read_chunk(&mut buf[..to_read])?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..read]);
     }
+    Ok(body)
 }
 
 pub(super) fn fetch_https_get(
@@ -441,5 +443,50 @@ mod tests {
         // Non-ASCII bytes crossing index 8 must never panic on UTF-8 char boundary slicing
         assert!(parse_https_redirect("https://中文路径", "github.com").is_none());
         assert!(parse_https_redirect("测试中文字符重定", "github.com").is_none());
+    }
+
+    #[test]
+    fn bounded_stream_handles_empty_exact_limit_oversize_and_disconnect() {
+        // Empty response
+        let empty = read_bounded_stream(64, |_| Ok(0)).unwrap();
+        assert!(empty.is_empty());
+
+        // Exact limit across multiple chunks
+        let payload = vec![0x5Au8; 20_000];
+        let mut off = 0usize;
+        let exact = read_bounded_stream(payload.len(), |dst| {
+            let n = (payload.len() - off).min(dst.len()).min(7000);
+            dst[..n].copy_from_slice(&payload[off..off + n]);
+            off += n;
+            Ok(n)
+        })
+        .unwrap();
+        assert_eq!(exact, payload);
+
+        // One byte over limit must error instead of silently truncating
+        let over_payload = vec![0xA5u8; 65];
+        let mut off2 = 0usize;
+        let over_err = read_bounded_stream(64, |dst| {
+            let n = (over_payload.len() - off2).min(dst.len());
+            dst[..n].copy_from_slice(&over_payload[off2..off2 + n]);
+            off2 += n;
+            Ok(n)
+        })
+        .unwrap_err();
+        assert!(over_err.contains("上限"));
+
+        // Mid-stream read error propagates cleanly
+        let mut calls = 0usize;
+        let err = read_bounded_stream(128, |dst| {
+            calls += 1;
+            if calls == 1 {
+                dst[..4].copy_from_slice(b"part");
+                Ok(4)
+            } else {
+                Err("下载中断，读取响应数据失败".to_string())
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("中断"));
     }
 }

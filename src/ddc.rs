@@ -84,8 +84,11 @@ fn vcp_to_percent(cur: u32, max: u32) -> Option<i32> {
 
 fn percent_to_vcp(pct: i32, max: u32) -> u32 {
     let p = pct.clamp(0, 100) as u64;
+    if p == 0 {
+        return 0;
+    }
     let m = if max == 0 { 100 } else { max as u64 };
-    ((p * m + 50) / 100).min(m) as u32
+    ((p * m + 50) / 100).clamp(1, m) as u32
 }
 
 struct PhysGuard<'a> {
@@ -220,6 +223,10 @@ mod tests {
         assert_eq!(percent_to_vcp(50, 255), 128);
         assert_eq!(percent_to_vcp(100, 255), 255);
         assert_eq!(percent_to_vcp(-10, 100), 0);
+        assert_eq!(percent_to_vcp(0, 49), 0);
+        assert_eq!(percent_to_vcp(1, 49), 1);
+        assert_eq!(percent_to_vcp(1, 10), 1);
+        assert_eq!(vcp_to_percent(0, 49), Some(0));
         assert_eq!(percent_to_vcp(150, 100), 100);
         assert_eq!(percent_to_vcp(42, 0), 42);
 

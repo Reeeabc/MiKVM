@@ -1,5 +1,7 @@
 use super::state::*;
-use crate::keymap::{KeyAction, KeyMap, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
+use crate::keymap::{query_win32_mod_mask, KeyAction, KeyMap, MOD_CTRL, MOD_SHIFT};
+#[cfg(test)]
+use crate::keymap::{MOD_ALT, MOD_WIN};
 use crate::scrcpy_proto::{ACTION_DOWN, ACTION_UP, MOUSE_BTN_LEFT, MOUSE_BTN_RIGHT};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -393,22 +395,7 @@ pub fn handle_raw_input(lp: LPARAM) {
 /// Used ONLY in TvStandby (where Windows handles modifiers natively).
 /// Includes `MOD_WIN` so `Win+Shift+S`, `Win+D`, `Win+Ctrl+D` never falsely match non-Win hotkeys.
 unsafe fn standby_mod_mask() -> u8 {
-    let mut m = 0u8;
-    if (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 {
-        m |= MOD_CTRL;
-    }
-    if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
-        m |= MOD_ALT;
-    }
-    if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
-        m |= MOD_SHIFT;
-    }
-    if (GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0
-        || (GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0
-    {
-        m |= MOD_WIN;
-    }
-    m
+    query_win32_mod_mask()
 }
 
 /// Converts a Win32 Virtual-Key code + extended flag to Android KeyEvent keycode.

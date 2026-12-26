@@ -291,10 +291,41 @@ fn html_to_plain_lines(html: &str) -> String {
     decode_xml_entities(&out)
 }
 
+fn has_exact_tag_href(header: &str, target_tag: &str) -> bool {
+    let needle = format!("/releases/tag/{}", target_tag);
+    let mut rest = header;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos + needle.len()..];
+        match after.as_bytes().first().copied() {
+            Some(b'"' | b'\'' | b'?' | b'#' | b'<') | None => return true,
+            _ => rest = after,
+        }
+    }
+    false
+}
+
+fn has_exact_title_tag(header: &str, target_tag: &str) -> bool {
+    let mut rest = header;
+    while let Some(start) = rest.find("<title") {
+        let after = &rest[start + "<title".len()..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let body = &after[gt + 1..];
+        let Some(end) = body.find("</title>") else {
+            break;
+        };
+        if body[..end].trim() == target_tag {
+            return true;
+        }
+        rest = &body[end + "</title>".len()..];
+    }
+    false
+}
+
 /// Extracts concise plain-text release notes for `target_tag` from GitHub's `releases.atom` feed
 /// (served from `github.com` frontend, unaffected by `api.github.com` anonymous rate limits).
 pub(super) fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Option<String> {
-    let needle_tag = format!("/releases/tag/{}", target_tag);
     let mut matched_entry: Option<&str> = None;
 
     let mut rest = atom_xml;
@@ -304,7 +335,8 @@ pub(super) fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Optio
             break;
         };
         let entry = &after_start[..end];
-        if entry.contains(&needle_tag) || entry.contains(&format!(">{}</title>", target_tag)) {
+        let header = entry.split_once("<content").map(|(h, _)| h).unwrap_or(entry);
+        if has_exact_tag_href(header, target_tag) || has_exact_title_tag(header, target_tag) {
             matched_entry = Some(entry);
             break;
         }
@@ -391,6 +423,28 @@ mod tests {
         // Must NOT fall back to an older release's notes if target tag is missing
         let old_atom = r#"<feed><entry><link href="https://github.com/Reeeabc/MiKVM/releases/tag/v2.3.0"/><content>old notes</content></entry></feed>"#;
         assert_eq!(extract_notes_from_atom(old_atom, "v2.4.0"), None);
+
+        // Prefix-identical tags (v2.3.10 vs v2.3.1) must match exact tag regardless of order,
+        // and decoy links inside <content> must never hijack matching.
+        let newer_first = r#"<feed><entry><link href="https://github.com/Reeeabc/MiKVM/releases/tag/v2.3.10"/><title>v2.3.10</title><content type="html">&lt;p&gt;see /releases/tag/v2.3.1&lt;/p&gt;&lt;p&gt;notes-2.3.10&lt;/p&gt;</content></entry><entry><link href="https://github.com/Reeeabc/MiKVM/releases/tag/v2.3.1"/><title>v2.3.1</title><content type="html">&lt;p&gt;notes-2.3.1&lt;/p&gt;</content></entry></feed>"#;
+        assert_eq!(
+            extract_notes_from_atom(newer_first, "v2.3.1").as_deref(),
+            Some("notes-2.3.1")
+        );
+        assert_eq!(
+            extract_notes_from_atom(newer_first, "v2.3.10").as_deref(),
+            Some("see /releases/tag/v2.3.1\r\nnotes-2.3.10")
+        );
+
+        let older_first = r#"<feed><entry><link href="https://github.com/Reeeabc/MiKVM/releases/tag/v2.3.1"/><title>v2.3.1</title><content type="html">&lt;p&gt;notes-2.3.1&lt;/p&gt;</content></entry><entry><link href="https://github.com/Reeeabc/MiKVM/releases/tag/v2.3.10"/><title>v2.3.10</title><content type="html">&lt;p&gt;notes-2.3.10&lt;/p&gt;</content></entry></feed>"#;
+        assert_eq!(
+            extract_notes_from_atom(older_first, "v2.3.1").as_deref(),
+            Some("notes-2.3.1")
+        );
+        assert_eq!(
+            extract_notes_from_atom(older_first, "v2.3.10").as_deref(),
+            Some("notes-2.3.10")
+        );
     }
 
     #[test]

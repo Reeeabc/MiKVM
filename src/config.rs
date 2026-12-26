@@ -1,5 +1,5 @@
 use crate::display::EdgeSide;
-use crate::keymap::{KeyChord, KeyMap, ALL_ACTIONS};
+use crate::keymap::{KeyChord, KeyMap, ACTION_COUNT, ALL_ACTIONS};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -85,6 +85,13 @@ pub enum PcSource {
 }
 
 impl PcSource {
+    pub const ALL_COMBO: [(Self, &'static str); 4] = [
+        (Self::Auto, "自动识别（跟随电视最近外接输入）"),
+        (Self::Dp, "DP"),
+        (Self::Hdmi1, "HDMI 1"),
+        (Self::Hdmi2, "HDMI 2"),
+    ];
+
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
@@ -104,22 +111,19 @@ impl PcSource {
         }
     }
 
-    pub const fn combo_index(self) -> i32 {
-        match self {
-            Self::Auto => 0,
-            Self::Dp => 1,
-            Self::Hdmi1 => 2,
-            Self::Hdmi2 => 3,
-        }
+    pub fn combo_index(self) -> i32 {
+        Self::ALL_COMBO
+            .iter()
+            .position(|(src, _)| *src == self)
+            .unwrap_or(0) as i32
     }
 
-    pub const fn from_combo_index(idx: i32) -> Self {
-        match idx {
-            1 => Self::Dp,
-            2 => Self::Hdmi1,
-            3 => Self::Hdmi2,
-            _ => Self::Auto,
-        }
+    pub fn from_combo_index(idx: i32) -> Self {
+        usize::try_from(idx)
+            .ok()
+            .and_then(|i| Self::ALL_COMBO.get(i))
+            .map(|(src, _)| *src)
+            .unwrap_or(Self::Auto)
     }
 
     pub const fn resolve(self, last_external: Option<SignalSource>) -> SignalSource {
@@ -218,6 +222,7 @@ impl AppConfig {
                 return cfg;
             }
         };
+        let mut explicit_keys = [false; ACTION_COUNT];
         for raw in text.lines() {
                 let line = raw.trim_start_matches('\u{FEFF}').trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -290,6 +295,7 @@ impl AppConfig {
                                 let parsed = KeyChord::parse(v);
                                 if parsed.is_some() || !act.is_required() {
                                     cfg.keymap.set(act, parsed);
+                                    explicit_keys[act.index()] = true;
                                 }
                                 break;
                             }
@@ -297,6 +303,7 @@ impl AppConfig {
                     }
                 }
         }
+        cfg.keymap.deduplicate_loaded(&explicit_keys);
         cfg
     }
 
@@ -420,21 +427,42 @@ impl AppConfig {
         if s.is_empty() {
             return String::new();
         }
-        if let Some((host, port)) = s.rsplit_once(':') {
+        let (h, port_num) = if let Some((host, port)) = s.rsplit_once(':') {
             let h = host.trim();
             let p = port.trim();
-            if h.is_empty() {
-                return String::new();
-            }
-            if p.is_empty() {
-                format!("{}:5555", h)
+            let port_num = if p.is_empty() {
+                5555u16
+            } else if p.bytes().all(|b| b.is_ascii_digit()) {
+                match p.parse::<u16>() {
+                    Ok(n) if n > 0 => n,
+                    _ => return String::new(),
+                }
             } else {
-                format!("{}:{}", h, p)
-            }
+                return String::new();
+            };
+            (h, port_num)
         } else {
-            format!("{}:5555", s)
+            (s, 5555u16)
+        };
+        if !is_valid_tv_host(h) {
+            return String::new();
         }
+        format!("{}:{}", h, port_num)
     }
+}
+
+fn is_valid_tv_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.contains("..")
+    {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 fn classify_backup_source(meta_res: io::Result<()>) -> Result<bool, String> {
@@ -683,28 +711,56 @@ pub fn resolve_asset_dir(base: &Path) -> PathBuf {
     direct
 }
 
-pub fn resolve_scrcpy_dir(base: &Path) -> PathBuf {
+fn is_complete_scrcpy_dir(dir: &Path) -> bool {
+    dir.join("adb.exe").exists() && dir.join("scrcpy-server").exists()
+}
+
+fn resolve_scrcpy_dir_with_paths(base: &Path, path_dirs: &[PathBuf]) -> PathBuf {
     let direct = base.join("scrcpy");
-    if direct.join("scrcpy.exe").exists() || direct.join("adb.exe").exists() {
+    let dev_parent = base
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p2| p2.join("scrcpy"));
+
+    // 1. Prefer a complete directory containing BOTH `adb.exe` and `scrcpy-server`
+    //    (local -> dev parent -> system PATH), so a partial local `adb.exe`-only folder
+    //    never shadows a complete Scoop/Winget scrcpy suite in PATH.
+    if is_complete_scrcpy_dir(&direct) {
         return direct;
     }
-    if let Some(p2) = base.parent().and_then(|p| p.parent()) {
-        let candidate = p2.join("scrcpy");
-        if candidate.join("scrcpy.exe").exists() || candidate.join("adb.exe").exists() {
-            return candidate;
+    if let Some(ref candidate) = dev_parent {
+        if is_complete_scrcpy_dir(candidate) {
+            return candidate.clone();
         }
     }
-    // Fallback: auto-discover scrcpy-server / adb.exe from system PATH (e.g. winget / scoop)
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            if (dir.join("scrcpy-server").exists() || dir.join("scrcpy.exe").exists())
-                && dir.join("adb.exe").exists()
-            {
-                return dir;
-            }
+    for dir in path_dirs {
+        if is_complete_scrcpy_dir(dir) {
+            return dir.clone();
+        }
+    }
+
+    // 2. Fallback for ADB-only installations (source switching without scrcpy-server)
+    if direct.join("adb.exe").exists() || direct.join("scrcpy.exe").exists() {
+        return direct;
+    }
+    if let Some(ref candidate) = dev_parent {
+        if candidate.join("adb.exe").exists() || candidate.join("scrcpy.exe").exists() {
+            return candidate.clone();
+        }
+    }
+    for dir in path_dirs {
+        if dir.join("adb.exe").exists() {
+            return dir.clone();
         }
     }
     direct
+}
+
+pub fn resolve_scrcpy_dir(base: &Path) -> PathBuf {
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    resolve_scrcpy_dir_with_paths(base, &path_dirs)
 }
 
 pub fn is_autostart_enabled() -> bool {
@@ -901,8 +957,76 @@ mod tests {
         assert_eq!(AppConfig::normalize_address("192.168.1.200"), "192.168.1.200:5555");
         assert_eq!(AppConfig::normalize_address("192.168.1.200:"), "192.168.1.200:5555");
         assert_eq!(AppConfig::normalize_address("192.168.1.200:5556"), "192.168.1.200:5556");
+        assert_eq!(AppConfig::normalize_address("my-tv.local"), "my-tv.local:5555");
         assert_eq!(AppConfig::normalize_address("  "), "");
         assert_eq!(AppConfig::normalize_address(":"), "");
+        assert_eq!(AppConfig::normalize_address("192.168.1.200:0"), "");
+        assert_eq!(AppConfig::normalize_address("192.168.1.200:70000"), "");
+        assert_eq!(AppConfig::normalize_address("192.168.1.200:abc"), "");
+        assert_eq!(AppConfig::normalize_address("192.168.1.200:5555:6666"), "");
+        assert_eq!(AppConfig::normalize_address("bad host:5555"), "");
+    }
+
+    #[test]
+    fn partial_local_scrcpy_dir_does_not_shadow_complete_path_suite() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "mikvm_scrcpy_dir_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let base = root.join("app");
+        let local_scrcpy = base.join("scrcpy");
+        let path_suite = root.join("path_scrcpy");
+        fs::create_dir_all(&local_scrcpy).unwrap();
+        fs::create_dir_all(&path_suite).unwrap();
+
+        // Local has only adb.exe; PATH has complete adb.exe + scrcpy-server
+        fs::write(local_scrcpy.join("adb.exe"), b"adb").unwrap();
+        fs::write(path_suite.join("adb.exe"), b"adb").unwrap();
+        fs::write(path_suite.join("scrcpy-server"), b"srv").unwrap();
+
+        assert_eq!(
+            resolve_scrcpy_dir_with_paths(&base, std::slice::from_ref(&path_suite)),
+            path_suite
+        );
+        // Without a complete PATH suite, ADB-only local directory still works
+        assert_eq!(resolve_scrcpy_dir_with_paths(&base, &[]), local_scrcpy);
+
+        // Once local also has scrcpy-server, local takes precedence over PATH
+        fs::write(local_scrcpy.join("scrcpy-server"), b"srv").unwrap();
+        assert_eq!(
+            resolve_scrcpy_dir_with_paths(&base, std::slice::from_ref(&path_suite)),
+            local_scrcpy
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_config_deduplicates_conflicting_default_hotkeys_and_protects_required() {
+        let path = temp_ini("dedupe_keys");
+        // User binds Back to F11 (default Voice), disables Home, and tries binding Menu to ReturnDp's default
+        let content = "Key.Back=F11\r\nKey.Home=\r\nKey.Menu=Ctrl+Alt+D\r\n";
+        fs::write(&path, content).unwrap();
+
+        let cfg = AppConfig::load(path.clone());
+        assert_eq!(cfg.keymap.get(KeyAction::Back).map(|c| c.format()).as_deref(), Some("F11"));
+        // Default Voice=F11 must be cleared instead of silently shadowed
+        assert_eq!(cfg.keymap.get(KeyAction::Voice), None);
+        // User-disabled Home stays None
+        assert_eq!(cfg.keymap.get(KeyAction::Home), None);
+        // Required ReturnDp stays bound; conflicting Menu is cleared
+        assert_eq!(
+            cfg.keymap.get(KeyAction::ReturnDp).map(|c| c.format()).as_deref(),
+            Some("Ctrl+Alt+D")
+        );
+        assert_eq!(cfg.keymap.get(KeyAction::Menu), None);
+
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

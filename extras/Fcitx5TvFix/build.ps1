@@ -88,18 +88,27 @@ if (Test-Path -LiteralPath $work) {
 New-Item -ItemType Directory -Path "$work\res_flat", "$work\classes", "$work\dex", "$work\apk_stage" -Force | Out-Null
 
 try {
+    $manifestPath = Join-Path $root "AndroidManifest.xml"
+    [xml]$manifestXml = Get-Content -LiteralPath $manifestPath -Raw
+    $androidNs = "http://schemas.android.com/apk/res/android"
+    $usesSdk = $manifestXml.manifest.'uses-sdk'
+    $minSdk = if ($usesSdk) { $usesSdk.GetAttribute("minSdkVersion", $androidNs) } else { "" }
+    if (-not $minSdk) {
+        $minSdk = "26"
+    }
+
     # 1. Compile resources & link manifest
     Invoke-Checked $aapt2 @("compile", "--dir", (Join-Path $root "res"), "-o", (Join-Path $work "res_flat\resources.zip"))
     $unsignedApk = Join-Path $work "unsigned.apk"
     Invoke-Checked $aapt2 @(
         "link",
         "-I", $androidJar,
-        "--manifest", (Join-Path $root "AndroidManifest.xml"),
+        "--manifest", $manifestPath,
         "-o", $unsignedApk,
         (Join-Path $work "res_flat\resources.zip")
     )
 
-    # 2. Compile Java source to Java 8 bytecode and desugar to DEX with D8 (minSdk 26)
+    # 2. Compile Java source to Java 8 bytecode and desugar to DEX with D8 (minSdk from AndroidManifest.xml)
     #    Accepts either an official io.github.libxposed:api .aar or an extracted classes.jar.
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $apiClasspath = (Resolve-Path -LiteralPath $LibXposedApiJar).Path
@@ -121,7 +130,7 @@ try {
     Invoke-Checked "javac" @("--release", "8", "-cp", "$androidJar;$apiClasspath", "-d", (Join-Path $work "classes"), $javaSrc)
     $classFiles = @(Get-ChildItem -LiteralPath (Join-Path $work "classes") -Recurse -Filter "*.class" | ForEach-Object { $_.FullName })
     if ($classFiles.Count -eq 0) { throw "javac produced no .class files" }
-    Invoke-Checked $d8 (@("--min-api", "26", "--lib", $androidJar, "--lib", $apiClasspath, "--output", (Join-Path $work "dex")) + $classFiles)
+    Invoke-Checked $d8 (@("--min-api", $minSdk, "--lib", $androidJar, "--lib", $apiClasspath, "--output", (Join-Path $work "dex")) + $classFiles)
 
     # 3. Merge classes.dex and META-INF/xposed/* into unsigned APK
     $zip = [System.IO.Compression.ZipFile]::Open($unsignedApk, [System.IO.Compression.ZipArchiveMode]::Update)

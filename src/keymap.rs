@@ -281,6 +281,56 @@ impl KeyMap {
         msg
     }
 
+    pub fn deduplicate_loaded(&mut self, explicit: &[bool; ACTION_COUNT]) {
+        let mut claimed: Vec<KeyChord> = Vec::with_capacity(ACTION_COUNT);
+        // Priority 1: required action (`ReturnDp`) always keeps its binding.
+        for act in ALL_ACTIONS {
+            if act.is_required() {
+                if let Some(chord) = self.bindings[act.index()] {
+                    claimed.push(chord);
+                }
+            }
+        }
+        // Priority 2: user-explicitly configured non-required actions win over defaults.
+        for act in ALL_ACTIONS {
+            if act.is_required() || !explicit[act.index()] {
+                continue;
+            }
+            if let Some(chord) = self.bindings[act.index()] {
+                if claimed.contains(&chord) {
+                    diag_log!(
+                        "CFG",
+                        "clearing duplicate explicit hotkey {}={} (already bound)",
+                        act.ini_key(),
+                        chord.format()
+                    );
+                    self.bindings[act.index()] = None;
+                } else {
+                    claimed.push(chord);
+                }
+            }
+        }
+        // Priority 3: default bindings yield to any explicit or required binding using the same chord.
+        for act in ALL_ACTIONS {
+            if act.is_required() || explicit[act.index()] {
+                continue;
+            }
+            if let Some(chord) = self.bindings[act.index()] {
+                if claimed.contains(&chord) {
+                    diag_log!(
+                        "CFG",
+                        "clearing conflicting default hotkey {}={} (overridden by config)",
+                        act.ini_key(),
+                        chord.format()
+                    );
+                    self.bindings[act.index()] = None;
+                } else {
+                    claimed.push(chord);
+                }
+            }
+        }
+    }
+
     pub fn match_event(&self, mods: u8, vk: u16) -> Option<KeyAction> {
         let target = KeyChord { mods, vk };
         for act in ALL_ACTIONS {
@@ -330,6 +380,28 @@ impl KeyMap {
             f(KeyAction::Power),
         )
     }
+}
+
+/// Reads live Win32 modifier key state via `GetAsyncKeyState`.
+/// Used ONLY in hotkey recording (`keymap_ui`) and `TvStandby` (where Windows handles modifiers
+/// natively); active TV capture (`TvFocused`/`TvLocked`) tracks modifiers strictly via `HELD_MODS`.
+pub unsafe fn query_win32_mod_mask() -> u8 {
+    let mut m = 0u8;
+    if (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 {
+        m |= MOD_CTRL;
+    }
+    if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
+        m |= MOD_ALT;
+    }
+    if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
+        m |= MOD_SHIFT;
+    }
+    if (GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0
+        || (GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0
+    {
+        m |= MOD_WIN;
+    }
+    m
 }
 
 pub fn is_modifier_vk(vk: u16) -> bool {

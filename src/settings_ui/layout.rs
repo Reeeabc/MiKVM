@@ -176,8 +176,8 @@ pub(super) unsafe fn populate_controls(
         150.0,
         ID_CMB_PC_SOURCE,
     );
-    for item in ["自动识别（跟随当前电脑接口）", "DP", "HDMI 1", "HDMI 2"] {
-        let item_w = to_wide(item);
+    for (_, label) in PcSource::ALL_COMBO {
+        let item_w = to_wide(label);
         SendMessageW(cmb_src, CB_ADDSTRING, 0, item_w.as_ptr() as LPARAM);
     }
     SendMessageW(cmb_src, CB_SETCURSEL, init.pc_source.combo_index() as WPARAM, 0);
@@ -331,6 +331,18 @@ mod tests {
         );
         assert_eq!(
             parse_save_inputs("   ", "120", "180"),
+            Err("请输入有效的电视无线 ADB 地址")
+        );
+        assert_eq!(
+            parse_save_inputs("192.168.1.50:70000", "120", "180"),
+            Err("请输入有效的电视无线 ADB 地址")
+        );
+        assert_eq!(
+            parse_save_inputs("192.168.1.50:0", "120", "180"),
+            Err("请输入有效的电视无线 ADB 地址")
+        );
+        assert_eq!(
+            parse_save_inputs("192.168.1.50:abc", "120", "180"),
             Err("请输入有效的电视无线 ADB 地址")
         );
         assert_eq!(

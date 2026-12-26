@@ -5,8 +5,7 @@ use crate::gdi::{
     DpiControl, ThemePalette, WM_DPICHANGED_MSG,
 };
 use crate::keymap::{
-    is_modifier_vk, KeyAction, KeyChord, KeyMap, ACTION_COUNT, ALL_ACTIONS,
-    MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN,
+    is_modifier_vk, query_win32_mod_mask, KeyAction, KeyChord, KeyMap, ACTION_COUNT, ALL_ACTIONS,
 };
 use crate::takeover::current_mode;
 use std::cell::RefCell;
@@ -20,9 +19,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const KEYMAP_CLASS: &str = "MiKVMKeymapWnd";
@@ -84,23 +81,6 @@ fn uninstall_recorder_hook() {
     }
 }
 
-unsafe fn current_mod_mask() -> u8 {
-    let mut m = 0u8;
-    if (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 {
-        m |= MOD_CTRL;
-    }
-    if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
-        m |= MOD_ALT;
-    }
-    if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
-        m |= MOD_SHIFT;
-    }
-    if GetAsyncKeyState(VK_LWIN as i32) < 0 || GetAsyncKeyState(VK_RWIN as i32) < 0 {
-        m |= MOD_WIN;
-    }
-    m
-}
-
 unsafe extern "system" fn record_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let target = REC_HWND.load(Ordering::Acquire);
     if code >= 0 && target != 0 && GetForegroundWindow() == target as HWND {
@@ -110,7 +90,7 @@ unsafe extern "system" fn record_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
             let vk = kb.vkCode as u16;
             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                 if !is_modifier_vk(vk) {
-                    let mods = current_mod_mask();
+                    let mods = query_win32_mod_mask();
                     PostMessageW(target as HWND, WM_KEY_RECORDED, vk as WPARAM, mods as LPARAM);
                     return 1;
                 }
