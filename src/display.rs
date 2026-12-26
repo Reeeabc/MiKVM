@@ -84,12 +84,71 @@ pub struct DisplayTopology {
     pub edge_trigger_rect: Option<RECT>,
     pub edge_trigger_is_ghost: bool,
     pub seam_coord: i32,
-    /// Shared overlap interval `(start, end)` along the axis parallel to the seam
-    /// (`Y` for Left/Right, `X` for Top/Bottom). Used for accurate PC <-> TV mapping on
-    /// staggered dual-monitor and 3-screen layouts.
+    /// Shared overlap interval `(start, end)` bounding box along the axis parallel to the seam
+    /// (`Y` for Left/Right, `X` for Top/Bottom).
     pub seam_span: (i32, i32),
+    /// Disjoint, sorted, non-empty overlap segments `(start, end)` along the seam axis.
+    /// Contiguous monitors merge into one segment; separated monitors keep their gap excluded.
+    pub seam_segments: Vec<(i32, i32)>,
     pub return_cursor_pt: POINT,
     pub pc_fence_rect: Option<RECT>,
+}
+
+pub fn merge_seam_segments(mut segs: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+    segs.retain(|&(s, e)| e > s);
+    segs.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut merged: Vec<(i32, i32)> = Vec::with_capacity(segs.len());
+    for (s, e) in segs {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+/// Snaps `coord` onto the nearest valid integer point inside `segments` (each half-open `[s, e)`).
+pub fn snap_coord_to_segments(segments: &[(i32, i32)], coord: i32) -> i32 {
+    let mut best: Option<(i64, i32)> = None;
+    for &(s, e) in segments {
+        if e <= s {
+            continue;
+        }
+        let clamped = coord.clamp(s, e - 1);
+        let dist = (coord as i64 - clamped as i64).abs();
+        if best.map(|(d, _)| dist < d).unwrap_or(true) {
+            best = Some((dist, clamped));
+        }
+    }
+    best.map(|(_, c)| c).unwrap_or(coord)
+}
+
+fn map_ratio_to_segments(segments: &[(i32, i32)], ratio_10k: usize) -> i32 {
+    let ratio = (ratio_10k.min(10000) as f32) / 10000.0;
+    let first_start = segments.first().map(|&(s, _)| s).unwrap_or(0);
+    let last_end = segments.last().map(|&(_, e)| e).unwrap_or(first_start + 1);
+    let total_len = (last_end - first_start).max(1);
+    let raw_pos = first_start + (total_len as f32 * ratio).round() as i32;
+
+    let mut best: Option<(i64, i32)> = None;
+    for &(s, e) in segments {
+        if e <= s {
+            continue;
+        }
+        let seg_len = (e - s).max(1);
+        let margin = (seg_len / 4).min(8);
+        let lo = s + margin;
+        let hi = (e - margin).min(e - 1).max(lo);
+        let clamped = raw_pos.clamp(lo, hi);
+        let dist = (raw_pos as i64 - clamped as i64).abs();
+        if best.map(|(d, _)| dist < d).unwrap_or(true) {
+            best = Some((dist, clamped));
+        }
+    }
+    best.map(|(_, c)| c).unwrap_or(raw_pos)
 }
 
 impl DisplayTopology {
@@ -98,9 +157,8 @@ impl DisplayTopology {
     }
 
     /// Maps a normalized TV-edge ratio (`0..=10000`) back onto a visible PC monitor point
-    /// along the actual shared overlap seam (`seam_span`).
+    /// along the actual shared overlap segments (`seam_segments`), never landing in a gap.
     pub fn point_on_pc_edge(&self, ratio_10k: usize) -> POINT {
-        let ratio = (ratio_10k.min(10000) as f32) / 10000.0;
         let fallback_rect = self
             .pc_fence_rect
             .or_else(|| self.visible_pc_monitors.first().map(|m| m.rect));
@@ -108,7 +166,7 @@ impl DisplayTopology {
             return self.return_cursor_pt;
         };
         let side = self.edge_side.unwrap_or(EdgeSide::Left);
-        let (span_start, span_end) = if self.seam_span.1 > self.seam_span.0 {
+        let fallback_seg = if self.seam_span.1 > self.seam_span.0 {
             self.seam_span
         } else {
             match side {
@@ -116,11 +174,11 @@ impl DisplayTopology {
                 EdgeSide::Top | EdgeSide::Bottom => (def_r.left, def_r.right),
             }
         };
-        let len = (span_end - span_start).max(1);
-        let margin = (len / 4).min(8);
-        let lo = span_start + margin;
-        let hi = (span_end - margin).max(lo);
-        let pos = (span_start + (len as f32 * ratio).round() as i32).clamp(lo, hi);
+        let pos = if self.seam_segments.is_empty() {
+            map_ratio_to_segments(&[fallback_seg], ratio_10k)
+        } else {
+            map_ratio_to_segments(&self.seam_segments, ratio_10k)
+        };
 
         let target_rect = self
             .visible_pc_monitors
@@ -151,10 +209,22 @@ impl DisplayTopology {
             .unwrap_or(def_r);
 
         match side {
-            EdgeSide::Left => POINT { x: target_rect.left + 14, y: pos },
-            EdgeSide::Right => POINT { x: target_rect.right - 15, y: pos },
-            EdgeSide::Top => POINT { x: pos, y: target_rect.top + 14 },
-            EdgeSide::Bottom => POINT { x: pos, y: target_rect.bottom - 15 },
+            EdgeSide::Left => POINT {
+                x: (target_rect.left + 14).min(target_rect.right - 1).max(target_rect.left),
+                y: pos.clamp(target_rect.top, (target_rect.bottom - 1).max(target_rect.top)),
+            },
+            EdgeSide::Right => POINT {
+                x: (target_rect.right - 15).max(target_rect.left).min(target_rect.right - 1),
+                y: pos.clamp(target_rect.top, (target_rect.bottom - 1).max(target_rect.top)),
+            },
+            EdgeSide::Top => POINT {
+                x: pos.clamp(target_rect.left, (target_rect.right - 1).max(target_rect.left)),
+                y: (target_rect.top + 14).min(target_rect.bottom - 1).max(target_rect.top),
+            },
+            EdgeSide::Bottom => POINT {
+                x: pos.clamp(target_rect.left, (target_rect.right - 1).max(target_rect.left)),
+                y: (target_rect.bottom - 15).max(target_rect.top).min(target_rect.bottom - 1),
+            },
         }
     }
 }
@@ -448,6 +518,7 @@ fn build_display_topology(
     let mut edge_trigger_is_ghost = false;
     let mut seam_coord = 0;
     let mut seam_span = (0, 0);
+    let mut seam_segments: Vec<(i32, i32)> = Vec::new();
     let mut return_cursor_pt = POINT { x: 100, y: 100 };
     let mut pc_fence_rect = None;
 
@@ -489,8 +560,8 @@ fn build_display_topology(
                 (pc, s)
             };
 
-            // Compute exact overlap interval along the seam (union across all touching PC monitors on this edge)
-            let mut union_span: Option<(i32, i32)> = None;
+            // Compute exact overlap intervals along the seam, preserving gaps between disjoint monitors.
+            let mut raw_segs: Vec<(i32, i32)> = Vec::new();
             if had_touching_seam {
                 for pc in &visible_pc_monitors {
                     let touches = match side {
@@ -511,18 +582,23 @@ fn build_display_topology(
                         }
                     };
                     if ov_end > ov_start {
-                        union_span = Some(match union_span {
-                            Some((s, e)) => (s.min(ov_start), e.max(ov_end)),
-                            None => (ov_start, ov_end),
-                        });
+                        raw_segs.push((ov_start, ov_end));
                     }
                 }
             }
 
-            seam_span = union_span.unwrap_or_else(|| match side {
-                EdgeSide::Left | EdgeSide::Right => (adj_pc.rect.top, adj_pc.rect.bottom),
-                EdgeSide::Top | EdgeSide::Bottom => (adj_pc.rect.left, adj_pc.rect.right),
-            });
+            seam_segments = merge_seam_segments(raw_segs);
+            if seam_segments.is_empty() {
+                let fallback_seg = match side {
+                    EdgeSide::Left | EdgeSide::Right => (adj_pc.rect.top, adj_pc.rect.bottom),
+                    EdgeSide::Top | EdgeSide::Bottom => (adj_pc.rect.left, adj_pc.rect.right),
+                };
+                seam_segments.push(fallback_seg);
+            }
+            seam_span = (
+                seam_segments.first().map(|&(s, _)| s).unwrap_or(0),
+                seam_segments.last().map(|&(_, e)| e).unwrap_or(0),
+            );
 
             edge_side = Some(side);
             // Cover the ENTIRE invisible ghost TV monitor so even ultra-fast mouse flicks can't jump over it!
@@ -597,6 +673,7 @@ fn build_display_topology(
             edge_trigger_rect = Some(trig);
             seam_coord = seam;
             seam_span = span;
+            seam_segments = vec![span];
             return_cursor_pt = ret_pt;
         }
     }
@@ -609,6 +686,7 @@ fn build_display_topology(
         edge_trigger_is_ghost,
         seam_coord,
         seam_span,
+        seam_segments,
         return_cursor_pt,
         pc_fence_rect,
     };
@@ -1240,6 +1318,57 @@ mod tests {
         let pt = topo.point_on_pc_edge(5000);
         assert_eq!(pt.x, 2545);
         assert_eq!(pt.y, 800);
+    }
+
+    #[test]
+    fn disjoint_vertical_and_horizontal_seams_never_land_in_gap() {
+        // Vertical disjoint seam: PC1 [0, 1080) and PC2 [1500, 2580) both touching TV on their right
+        let pc_top = mon(0, 0, 1920, 1080, false);
+        let pc_bot = mon(0, 1500, 1920, 2580, false);
+        let tv_right = mon(1920, 0, 4080, 2580, false);
+        let topo_v = build_display_topology(
+            vec![pc_top.clone(), pc_bot.clone()],
+            Some(tv_right),
+            EdgeSide::Right,
+        );
+        assert_eq!(topo_v.edge_side, Some(EdgeSide::Right));
+        assert_eq!(topo_v.seam_segments, vec![(0, 1080), (1500, 2580)]);
+        for ratio in (0..=10000).step_by(250) {
+            let pt = topo_v.point_on_pc_edge(ratio);
+            assert!(
+                rect_contains(&pc_top.rect, pt.x, pt.y) || rect_contains(&pc_bot.rect, pt.x, pt.y),
+                "ratio {} landed outside all PC monitors: ({}, {})",
+                ratio,
+                pt.x,
+                pt.y
+            );
+        }
+        assert!(
+            rect_contains(&pc_top.rect, topo_v.return_cursor_pt.x, topo_v.return_cursor_pt.y)
+                || rect_contains(&pc_bot.rect, topo_v.return_cursor_pt.x, topo_v.return_cursor_pt.y)
+        );
+
+        // Horizontal disjoint seam: PC1 [0, 1280) and PC2 [1800, 3080) both touching TV on top
+        let pc_left = mon(0, 2160, 1280, 3240, false);
+        let pc_right = mon(1800, 2160, 3080, 3240, false);
+        let tv_top = mon(0, 0, 3840, 2160, false);
+        let topo_h = build_display_topology(
+            vec![pc_left.clone(), pc_right.clone()],
+            Some(tv_top),
+            EdgeSide::Top,
+        );
+        assert_eq!(topo_h.edge_side, Some(EdgeSide::Top));
+        assert_eq!(topo_h.seam_segments, vec![(0, 1280), (1800, 3080)]);
+        for ratio in (0..=10000).step_by(250) {
+            let pt = topo_h.point_on_pc_edge(ratio);
+            assert!(
+                rect_contains(&pc_left.rect, pt.x, pt.y) || rect_contains(&pc_right.rect, pt.x, pt.y),
+                "horizontal ratio {} landed outside all PC monitors: ({}, {})",
+                ratio,
+                pt.x,
+                pt.y
+            );
+        }
     }
 
     struct StubDisplayBackend {

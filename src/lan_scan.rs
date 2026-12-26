@@ -555,6 +555,7 @@ pub fn apply_rediscovered_address(
         false
     };
     if updated {
+        dev.on_address_changed();
         dev.reset_stale_connections();
         diag_log!(
             "SCAN",

@@ -439,8 +439,9 @@ unsafe fn handle_cmd_save(hwnd: HWND) -> LRESULT {
                     return Err(e);
                 }
                 if addr_changed {
-                    // A deployment worker may hold the daemon lock while reading
-                    // the configuration. Never wait on it here on the UI thread.
+                    // Clear per-device caches synchronously (pure leaf locks), then drop stale
+                    // ADB pipes off the UI thread so deployment/daemon locks never stall UI.
+                    st.dev.on_address_changed();
                     let dev = Arc::clone(&st.dev);
                     std::thread::spawn(move || dev.reset_stale_connections());
                 }

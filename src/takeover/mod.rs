@@ -59,6 +59,7 @@ pub struct TakeoverSession {
     host_hwnd: usize,
     edge_hwnd: usize,
     client: Arc<Mutex<Option<Arc<ScrcpyControlClient>>>>,
+    active_tv_addr: Option<String>,
     edge_sensor: Arc<Mutex<Option<TvEdgeSensor>>>,
     edge_sensor_gen: Arc<AtomicU32>,
     edge_sensor_restarts: u8,
@@ -119,6 +120,7 @@ impl TakeoverSession {
             host_hwnd: host_hwnd as usize,
             edge_hwnd: edge_hwnd as usize,
             client: Arc::new(Mutex::new(None)),
+            active_tv_addr: None,
             edge_sensor: Arc::new(Mutex::new(None)),
             edge_sensor_gen: Arc::new(AtomicU32::new(0)),
             edge_sensor_restarts: 0,
@@ -158,11 +160,12 @@ impl TakeoverSession {
     }
 
     pub fn sync_config(&mut self) {
-        let (edge_on, block_fs, res_pc, res_tv, keymap) = self
+        let (live_addr, edge_on, block_fs, res_pc, res_tv, keymap) = self
             .cfg
             .lock()
             .map(|c| {
                 (
+                    c.tv_address.clone(),
                     c.edge_switch,
                     c.block_edge_on_fullscreen,
                     c.edge_resistance_pc,
@@ -170,7 +173,7 @@ impl TakeoverSession {
                     c.keymap.clone(),
                 )
             })
-            .unwrap_or_else(|_| (true, false, 120, 180, KeyMap::default()));
+            .unwrap_or_else(|_| (String::new(), true, false, 120, 180, KeyMap::default()));
         if let Ok(mut km) = ACTIVE_KEYMAP.lock() {
             *km = Some(keymap);
         }
@@ -178,6 +181,29 @@ impl TakeoverSession {
         BLOCK_EDGE_ON_FULLSCREEN.store(block_fs, Ordering::Relaxed);
         EDGE_RES_PC.store(res_pc.clamp(0, 300), Ordering::Relaxed);
         EDGE_RES_TV.store(res_tv.clamp(0, 300), Ordering::Relaxed);
+
+        let client_addr = self
+            .client
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.tv_address().to_string()));
+        if should_stop_session_for_address_change(
+            current_mode().is_session_active() || self.suspended_was_active,
+            is_recovering(),
+            client_addr.as_deref(),
+            self.active_tv_addr.as_deref(),
+            &live_addr,
+        ) {
+            diag_log!(
+                "TAKEOVER",
+                "TvAddress changed (session={:?} client={:?} -> {}); stopping previous session",
+                self.active_tv_addr,
+                client_addr,
+                live_addr
+            );
+            self.stop();
+            return;
+        }
         if current_mode().is_session_active() {
             self.refresh_topology_and_reconcile();
         }
@@ -200,10 +226,19 @@ impl TakeoverSession {
             }
             return;
         }
+        self.active_tv_addr = self
+            .client
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.tv_address().to_string()))
+            .or_else(|| self.cfg.lock().ok().map(|c| c.tv_address.clone()));
         clear_recovering_all();
         self.suspended_was_active = false;
         reset_dead_client_guard();
         self.sync_config();
+        if !self.is_running() {
+            return;
+        }
         let (target_mode, timer_act) = self.display.on_session_ready(prefer_standby);
         self.apply_display_timer(timer_act);
         self.capture_last_pc_window();
@@ -422,8 +457,9 @@ impl TakeoverSession {
         let init_side = self.desired_tv_edge_side().as_cmd();
 
         std::thread::spawn(move || {
-            // Take prior sensor under lock and shut it down OUTSIDE the lock.
-            let prev = slot.lock().ok().and_then(|mut g| g.take());
+            // Validate generation INSIDE `slot.lock()` before taking so a stale startup thread
+            // can never steal and shut down a newer generation's already-published sensor.
+            let prev = take_sensor_if_current(&slot, &gen_ref, gen);
             if let Some(old) = prev {
                 old.shutdown();
             }
@@ -490,14 +526,7 @@ impl TakeoverSession {
             if gen_ref.load(Ordering::Acquire) != gen {
                 return;
             }
-            let old = slot.lock().ok().and_then(|mut g| {
-                if gen_ref.load(Ordering::Acquire) == gen {
-                    g.take()
-                } else {
-                    None
-                }
-            });
-            if let Some(sensor) = old {
+            if let Some(sensor) = take_sensor_if_current(&slot, &gen_ref, gen) {
                 sensor.shutdown();
             }
         });
@@ -918,6 +947,7 @@ impl TakeoverSession {
         let _ = crate::next_nonzero_u32(&self.recovery_gen);
         clear_recovering_all();
         self.suspended_was_active = false;
+        self.active_tv_addr = None;
         self.teardown_transport_keep_display(false);
         let timer_act = self.display.on_session_stop(false);
         self.apply_display_timer(timer_act);
@@ -927,6 +957,7 @@ impl TakeoverSession {
         let _ = crate::next_nonzero_u32(&self.recovery_gen);
         clear_recovering_all();
         self.suspended_was_active = false;
+        self.active_tv_addr = None;
         self.teardown_transport_keep_display(true);
         let timer_act = self.display.on_session_stop(true);
         self.apply_display_timer(timer_act);
@@ -993,5 +1024,105 @@ pub fn log_diag_snapshot_ui(payload: WPARAM) {
             wr.right,
             wr.bottom
         );
+    }
+}
+
+fn should_stop_session_for_address_change(
+    session_active: bool,
+    recovering: bool,
+    client_addr: Option<&str>,
+    active_addr: Option<&str>,
+    live_addr: &str,
+) -> bool {
+    let live = live_addr.trim();
+    if let Some(c_addr) = client_addr {
+        if !c_addr.trim().eq_ignore_ascii_case(live) {
+            return true;
+        }
+    }
+    if (session_active || recovering)
+        && active_addr.is_some_and(|a| !a.trim().eq_ignore_ascii_case(live))
+    {
+        return true;
+    }
+    false
+}
+
+fn take_sensor_if_current<T>(
+    slot: &Mutex<Option<T>>,
+    gen_ref: &AtomicU32,
+    gen: u32,
+) -> Option<T> {
+    slot.lock().ok().and_then(|mut g| {
+        if gen_ref.load(Ordering::Acquire) == gen {
+            g.take()
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_change_stops_stale_session_or_recovery_but_keeps_matching_client() {
+        // Active client pointing to old TV A must stop when TvAddress changes to TV B
+        assert!(should_stop_session_for_address_change(
+            true,
+            false,
+            Some("192.168.1.100:5555"),
+            Some("192.168.1.100:5555"),
+            "192.168.1.200:5555",
+        ));
+        // Recovering session without a client yet must also stop when TvAddress changes
+        assert!(should_stop_session_for_address_change(
+            false,
+            true,
+            None,
+            Some("192.168.1.100:5555"),
+            "192.168.1.200:5555",
+        ));
+        // Matching active client (e.g. post-rediscovery reconnect) stays intact
+        assert!(!should_stop_session_for_address_change(
+            true,
+            false,
+            Some("192.168.1.200:5555"),
+            Some("192.168.1.200:5555"),
+            "192.168.1.200:5555",
+        ));
+        // Idle session with no client is untouched
+        assert!(!should_stop_session_for_address_change(
+            false,
+            false,
+            None,
+            None,
+            "192.168.1.200:5555",
+        ));
+    }
+
+    #[test]
+    fn stale_edge_sensor_starter_cannot_take_newer_generation_sensor() {
+        let slot: Mutex<Option<&'static str>> = Mutex::new(None);
+        let gen_ref = AtomicU32::new(0);
+
+        let gen1 = crate::next_nonzero_u32(&gen_ref);
+        let gen2 = crate::next_nonzero_u32(&gen_ref);
+
+        // Generation 2 publishes its sensor first
+        assert_eq!(take_sensor_if_current(&slot, &gen_ref, gen2), None);
+        *slot.lock().unwrap() = Some("sensor-gen2");
+
+        // Delayed generation 1 thread finally runs its initial take: must NOT steal gen 2's sensor
+        assert_eq!(take_sensor_if_current(&slot, &gen_ref, gen1), None);
+        assert_eq!(*slot.lock().unwrap(), Some("sensor-gen2"));
+
+        // Matching generation 2 (or a newer stop generation) can still take it cleanly
+        assert_eq!(
+            take_sensor_if_current(&slot, &gen_ref, gen2),
+            Some("sensor-gen2")
+        );
+        assert_eq!(*slot.lock().unwrap(), None);
     }
 }

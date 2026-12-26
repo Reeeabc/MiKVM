@@ -18,6 +18,7 @@ const DAEMON_FAIL_BACKOFF_SECS: u64 = 60;
 const STEP_BL_SYNC_DELAY_MS: u64 = 450;
 
 struct DaemonProc {
+    addr: String,
     child: Arc<Mutex<Option<Child>>>,
     stdin: ChildStdin,
     lines_rx: mpsc::Receiver<String>,
@@ -220,7 +221,6 @@ pub(super) struct WarmStatus {
     pub(super) backlight: Option<i32>,
     pub(super) volume: Option<i32>,
     pub(super) got_raw_bl: bool,
-    pub(super) got_both_raw: bool,
 }
 
 struct BacklightState {
@@ -350,6 +350,14 @@ impl BacklightCache {
         if let Ok(mut s) = self.inner.lock() {
             s.in_flight = false;
             s.probe_epoch = s.probe_epoch.wrapping_add(1);
+        }
+    }
+
+    fn clear_for_device_change(&self) {
+        if let Ok(mut s) = self.inner.lock() {
+            s.value = None;
+            s.probe_epoch = s.probe_epoch.wrapping_add(1);
+            s.abs_gen = s.abs_gen.wrapping_add(1);
         }
     }
 
@@ -504,18 +512,43 @@ impl SliderLoopState {
 }
 
 /// Encapsulates `MiTVDaemon.jar` process state, shadow kill handle (`daemon_child`),
-/// rootless backoff cache, and the coalescing backlight/volume worker queue.
+/// rootless backoff caches, and the coalescing backlight/volume worker queue.
 pub(super) struct DaemonSliderHub {
     daemon: Mutex<Option<DaemonProc>>,
     daemon_child: Mutex<Option<Arc<Mutex<Option<Child>>>>>,
     daemon_alive: AtomicBool,
     daemon_backoff: Mutex<Option<(String, Instant)>>,
+    mtk_tool_backoff: Mutex<Option<(String, Instant)>>,
     keep_warm: AtomicBool,
     daemon_fail_logged: AtomicBool,
     cached_bl: BacklightCache,
     queue: Mutex<SliderQueue>,
     cv: Condvar,
     worker_started: AtomicBool,
+}
+
+fn is_addr_backed_off(slot: &Mutex<Option<(String, Instant)>>, addr: &str, now: Instant) -> bool {
+    if let Ok(g) = slot.lock() {
+        if let Some((ref backed_addr, until)) = *g {
+            return backed_addr.eq_ignore_ascii_case(addr.trim()) && now < until;
+        }
+    }
+    false
+}
+
+fn record_addr_backoff(slot: &Mutex<Option<(String, Instant)>>, addr: &str, now: Instant) {
+    if let Ok(mut g) = slot.lock() {
+        *g = Some((
+            addr.trim().to_string(),
+            now + Duration::from_secs(DAEMON_FAIL_BACKOFF_SECS),
+        ));
+    }
+}
+
+fn clear_addr_backoff(slot: &Mutex<Option<(String, Instant)>>) {
+    if let Ok(mut g) = slot.lock() {
+        *g = None;
+    }
 }
 
 impl DaemonSliderHub {
@@ -525,6 +558,7 @@ impl DaemonSliderHub {
             daemon_child: Mutex::new(None),
             daemon_alive: AtomicBool::new(false),
             daemon_backoff: Mutex::new(None),
+            mtk_tool_backoff: Mutex::new(None),
             keep_warm: AtomicBool::new(false),
             daemon_fail_logged: AtomicBool::new(false),
             cached_bl: BacklightCache::new(),
@@ -532,6 +566,10 @@ impl DaemonSliderHub {
             cv: Condvar::new(),
             worker_started: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn clear_cache_for_device_change(&self) {
+        self.cached_bl.clear_for_device_change();
     }
 
     pub(super) fn begin_backlight_probe(&self) -> BacklightProbe {
@@ -549,27 +587,27 @@ impl DaemonSliderHub {
     }
 
     fn is_backed_off(&self, addr: &str, now: Instant) -> bool {
-        if let Ok(g) = self.daemon_backoff.lock() {
-            if let Some((ref backed_addr, until)) = *g {
-                return backed_addr.eq_ignore_ascii_case(addr.trim()) && now < until;
-            }
-        }
-        false
+        is_addr_backed_off(&self.daemon_backoff, addr, now)
     }
 
     fn record_unavailable(&self, addr: &str, now: Instant) {
-        if let Ok(mut g) = self.daemon_backoff.lock() {
-            *g = Some((
-                addr.trim().to_string(),
-                now + Duration::from_secs(DAEMON_FAIL_BACKOFF_SECS),
-            ));
-        }
+        record_addr_backoff(&self.daemon_backoff, addr, now);
     }
 
     fn clear_backoff(&self) {
-        if let Ok(mut g) = self.daemon_backoff.lock() {
-            *g = None;
-        }
+        clear_addr_backoff(&self.daemon_backoff);
+    }
+
+    fn is_mtk_tool_backed_off(&self, addr: &str, now: Instant) -> bool {
+        is_addr_backed_off(&self.mtk_tool_backoff, addr, now)
+    }
+
+    fn record_mtk_tool_unavailable(&self, addr: &str, now: Instant) {
+        record_addr_backoff(&self.mtk_tool_backoff, addr, now);
+    }
+
+    fn clear_mtk_tool_backoff(&self) {
+        clear_addr_backoff(&self.mtk_tool_backoff);
     }
 
     fn clear_daemon_locked(&self, guard: &mut Option<DaemonProc>) {
@@ -584,6 +622,7 @@ impl DaemonSliderHub {
 
     pub(super) fn reset_and_stop(&self) {
         self.clear_backoff();
+        self.clear_mtk_tool_backoff();
         self.daemon_fail_logged.store(false, Ordering::Relaxed);
         self.stop_daemon_now();
     }
@@ -613,14 +652,19 @@ impl DaemonSliderHub {
     }
 
     pub(super) fn set_keep_warm(dev: &Arc<DeviceController>, warm: bool) {
-        dev.daemon_hub.keep_warm.store(warm, Ordering::Release);
         if warm {
             Self::ensure_worker(dev);
-            if let Ok(mut q) = dev.daemon_hub.queue.lock() {
+        }
+        // Always update `keep_warm` under `self.queue` lock before notifying `self.cv` so
+        // `slider_worker_loop` can never observe `keep_warm == true` and then miss the wakeup.
+        if let Ok(mut q) = dev.daemon_hub.queue.lock() {
+            dev.daemon_hub.keep_warm.store(warm, Ordering::Release);
+            if warm {
                 q.warm = true;
             }
             dev.daemon_hub.cv.notify_one();
         } else {
+            dev.daemon_hub.keep_warm.store(warm, Ordering::Release);
             dev.daemon_hub.cv.notify_one();
         }
     }
@@ -684,11 +728,14 @@ impl DaemonSliderHub {
         dev.daemon_hub.cv.notify_one();
     }
 
-    /// Reads backlight & volume in ~15ms if `MiTVDaemon` is already warm.
-    pub(super) fn try_query_warm_status(&self, probe: BacklightProbe) -> WarmStatus {
+    /// Reads backlight & volume in ~15ms if `MiTVDaemon` is already warm for `addr`.
+    pub(super) fn try_query_warm_status(&self, addr: &str, probe: BacklightProbe) -> WarmStatus {
         let raw = if let Ok(mut g) = self.daemon.lock() {
             if let Some(ref mut d) = *g {
-                if let Some(resp) = d.send_cmd("G") {
+                if !d.addr.eq_ignore_ascii_case(addr.trim()) {
+                    self.clear_daemon_locked(&mut g);
+                    None
+                } else if let Some(resp) = d.send_cmd("G") {
                     Some(parse_daemon_get_reply(&resp))
                 } else {
                     self.clear_daemon_locked(&mut g);
@@ -707,7 +754,6 @@ impl DaemonSliderHub {
                     backlight,
                     volume: vol,
                     got_raw_bl: bl_raw.is_some(),
-                    got_both_raw: bl_raw.is_some() && vol.is_some(),
                 }
             }
             None => WarmStatus::default(),
@@ -715,19 +761,19 @@ impl DaemonSliderHub {
     }
 
     fn start_daemon_locked(&self, dev: &DeviceController, guard: &mut Option<DaemonProc>) -> bool {
+        // Lock order preserved: `self.daemon` -> `cfg.lock()` via `dev.tv_address()`.
+        let addr = dev.tv_address();
         if let Some(ref d) = *guard {
-            if d.is_running() {
+            if d.is_running() && d.addr.eq_ignore_ascii_case(addr.trim()) {
                 return true;
             }
         }
-        // Always clear `daemon_alive` when dropping an exited child so the idle timer never spins at 1ms.
+        // Always clear `daemon_alive` when dropping an exited/other-device child so the idle timer never spins.
         self.clear_daemon_locked(guard);
         let adb_path = dev.adb_path();
         if !adb_path.exists() {
             return false;
         }
-        // Lock order preserved: `self.daemon` -> `cfg.lock()` via `dev.tv_address()`.
-        let addr = dev.tv_address();
         if self.is_backed_off(&addr, Instant::now()) {
             return false;
         }
@@ -792,6 +838,7 @@ impl DaemonSliderHub {
             self.clear_backoff();
             self.daemon_fail_logged.store(false, Ordering::Relaxed);
             *guard = Some(DaemonProc {
+                addr: addr.trim().to_string(),
                 child: child_arc,
                 stdin,
                 lines_rx: rx,
@@ -842,6 +889,15 @@ impl DaemonSliderHub {
     /// Writes hardware backlight (1..=100). Returns `true` if written via TV-side MTK register
     /// (requiring delayed system PQ settings sync), `false` if handled rootlessly via DDC/CI or failed.
     fn write_backlight_fast(&self, dev: &DeviceController, v: i32) -> bool {
+        self.write_backlight_fast_with_ddc(dev, v, crate::ddc::set_brightness)
+    }
+
+    fn write_backlight_fast_with_ddc(
+        &self,
+        dev: &DeviceController,
+        v: i32,
+        try_ddc: impl FnOnce(&str, i32) -> bool,
+    ) -> bool {
         let v = v.clamp(MIN_BACKLIGHT, 100);
         if let Some(resp) = self.daemon_cmd(dev, &format!("B {}", v)) {
             if resp.starts_with("OK") {
@@ -850,22 +906,24 @@ impl DaemonSliderHub {
         }
         // Rootless DDC/CI path (instant hardware brightness on DP/HDMI without Root!)
         let hint = dev.tv_monitor_hint();
-        if crate::ddc::set_brightness(&hint, v) {
+        if try_ddc(&hint, v) {
             return false;
         }
         // Fallback if MiTVDaemon & DDC/CI both unavailable (rooted MTK direct tool).
-        // Skip spawning `su 1000` on every slider tick when rootless backoff is active for this device.
+        // Uses its own address-scoped backoff so a MiTVDaemon init failure never blocks MtkDirectTool,
+        // while rootless devices still skip repeated `su 1000` spawns on every 35ms slider tick.
         let addr = dev.tv_address();
-        if !self.is_backed_off(&addr, Instant::now()) && dev.ensure_connected() {
+        if !self.is_mtk_tool_backed_off(&addr, Instant::now()) && dev.test_connect(&addr) {
             let cmd = format!(
                 "su 1000 -c 'CLASSPATH=/data/local/tmp/MtkDirectTool.jar /system/bin/app_process /data/local/tmp MtkDirectTool set g_disp__disp_back_light {} 3' >/dev/null 2>&1",
                 v
             );
-            let (rc, _, _) = dev.shell(&cmd, 3000);
+            let (rc, _, _) = dev.shell_at(&addr, &cmd, 3000);
             if rc == 0 {
+                self.clear_mtk_tool_backoff();
                 return true;
             }
-            self.record_unavailable(&addr, Instant::now());
+            self.record_mtk_tool_unavailable(&addr, Instant::now());
         }
         false
     }
@@ -1093,6 +1151,83 @@ mod tests {
         assert!(!dev
             .daemon_hub
             .is_backed_off("192.168.1.200:5555", now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn daemon_backoff_does_not_block_mtk_direct_tool_fallback_and_rootless_still_backs_off() {
+        let now = Instant::now();
+        // 1. Daemon startup failure triggers daemon_backoff, yet MtkDirectTool write still succeeds.
+        let fake_ok = Arc::new(FakeAdbTransport::new(
+            vec![DeviceState::Device],
+            vec![],
+            vec![(0, "", "")],
+        ));
+        let dev_ok = make_test_controller(Arc::clone(&fake_ok));
+        dev_ok
+            .daemon_hub
+            .record_unavailable("192.168.1.200:5555", now);
+        assert!(dev_ok
+            .daemon_hub
+            .is_backed_off("192.168.1.200:5555", now + Duration::from_secs(1)));
+        assert!(dev_ok
+            .daemon_hub
+            .write_backlight_fast_with_ddc(&dev_ok, 45, |_, _| false));
+        let cmds = fake_ok.shell_cmds.lock().unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert!(cmds[0].contains("MtkDirectTool set g_disp__disp_back_light 45 3"));
+
+        // 2. On a rootless TV where MtkDirectTool also fails, its own backoff prevents repeated drags.
+        let fake_fail = Arc::new(FakeAdbTransport::new(
+            vec![DeviceState::Device, DeviceState::Device],
+            vec![],
+            vec![(1, "", "su: not found")],
+        ));
+        let dev_fail = make_test_controller(Arc::clone(&fake_fail));
+        dev_fail
+            .daemon_hub
+            .record_unavailable("192.168.1.200:5555", now);
+        assert!(!dev_fail
+            .daemon_hub
+            .write_backlight_fast_with_ddc(&dev_fail, 45, |_, _| false));
+        assert!(!dev_fail
+            .daemon_hub
+            .write_backlight_fast_with_ddc(&dev_fail, 50, |_, _| false));
+        assert_eq!(fake_fail.shell_cmds.lock().unwrap().len(), 1);
+
+        dev_fail.reset_stale_connections();
+        assert!(!dev_fail
+            .daemon_hub
+            .is_mtk_tool_backed_off("192.168.1.200:5555", now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn set_keep_warm_false_synchronizes_with_queue_lock_before_notifying_cv() {
+        let fake = Arc::new(FakeAdbTransport::new(vec![], vec![], vec![]));
+        let dev = Arc::new(make_test_controller(fake));
+        // Prevent the real worker thread from starting; drive the queue/cv protocol directly.
+        dev.daemon_hub.worker_started.store(true, Ordering::Release);
+        DaemonSliderHub::set_keep_warm(&dev, true);
+        assert!(dev.daemon_hub.keep_warm.load(Ordering::Acquire));
+
+        let q = dev.daemon_hub.queue.lock().unwrap();
+        // While the waiter holds `queue.lock()`, `set_keep_warm(false)` must wait to acquire the
+        // lock before flipping `keep_warm` and calling `cv.notify_one()`, preventing lost wakeups.
+        let dev_bg = Arc::clone(&dev);
+        let t = std::thread::spawn(move || {
+            DaemonSliderHub::set_keep_warm(&dev_bg, false);
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(dev.daemon_hub.keep_warm.load(Ordering::Acquire));
+
+        let (q_after, wait_res) = dev
+            .daemon_hub
+            .cv
+            .wait_timeout(q, Duration::from_secs(2))
+            .unwrap();
+        assert!(!wait_res.timed_out());
+        assert!(!dev.daemon_hub.keep_warm.load(Ordering::Acquire));
+        drop(q_after);
+        t.join().unwrap();
     }
 
     #[test]

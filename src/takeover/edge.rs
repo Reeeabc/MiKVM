@@ -1,7 +1,9 @@
 use super::state::*;
 use crate::adb::DeviceController;
 use crate::config::to_wide;
-use crate::display::{foreground_fullscreen_reason, rects_overlap, DisplayTopology, EdgeSide};
+use crate::display::{
+    foreground_fullscreen_reason, rects_overlap, snap_coord_to_segments, DisplayTopology, EdgeSide,
+};
 use crate::scrcpy_proto::ScrcpyControlClient;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
@@ -105,7 +107,8 @@ impl TvEdgeSensor {
         dev.ensure_jars_deployed();
         // 1. Try rootless com.android.shell overlay first (100% self-contained MiTVEdge.jar,
         //    zero dependency on scrcpy-server.jar internal classes)
-        let _ = dev.shell(
+        let _ = dev.shell_at(
+            addr,
             "appops set com.android.shell SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1",
             2000,
         );
@@ -560,11 +563,25 @@ pub(super) fn show_edge_trigger_window(hwnd: HWND, topo: &DisplayTopology) {
         seam_span.0,
         seam_span.1
     );
+    let mut seam_segments = [(0, 0); MAX_EDGE_SEAM_SEGMENTS];
+    let mut seam_seg_len = 0usize;
+    for &(s, e) in topo.seam_segments.iter().take(MAX_EDGE_SEAM_SEGMENTS) {
+        if e > s {
+            seam_segments[seam_seg_len] = (s, e);
+            seam_seg_len += 1;
+        }
+    }
+    if seam_seg_len == 0 {
+        seam_segments[0] = seam_span;
+        seam_seg_len = 1;
+    }
     if let Ok(mut g) = EDGE_CFG.lock() {
         *g = Some(EdgeRuntimeCfg {
             side,
             seam: topo.seam_coord,
             seam_span,
+            seam_segments,
+            seam_seg_len,
             is_ghost: topo.edge_trigger_is_ghost,
             tv_ghost_rect: topo.tv_ghost_monitor.as_ref().map(|m| m.rect),
         });
@@ -638,14 +655,18 @@ fn should_suppress_edge_crossing(tv_ghost_rect: Option<RECT>) -> bool {
 fn clamp_seam_bounce_point(
     side: EdgeSide,
     seam: i32,
-    seam_span: (i32, i32),
+    seam_segments: &[(i32, i32)],
     pt: POINT,
 ) -> POINT {
-    let lo = seam_span.0;
-    let hi = (seam_span.1 - 1).max(lo);
     match side {
-        EdgeSide::Left | EdgeSide::Right => POINT { x: seam, y: pt.y.clamp(lo, hi) },
-        EdgeSide::Top | EdgeSide::Bottom => POINT { x: pt.x.clamp(lo, hi), y: seam },
+        EdgeSide::Left | EdgeSide::Right => POINT {
+            x: seam,
+            y: snap_coord_to_segments(seam_segments, pt.y),
+        },
+        EdgeSide::Top | EdgeSide::Bottom => POINT {
+            x: snap_coord_to_segments(seam_segments, pt.x),
+            y: seam,
+        },
     }
 }
 
@@ -702,7 +723,7 @@ unsafe extern "system" fn edge_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     // the invisible ghost TV monitor when edge crossing is suppressed!
                     let mut pt: POINT = std::mem::zeroed();
                     if GetCursorPos(&mut pt) != 0 {
-                        let b = clamp_seam_bounce_point(cfg.side, cfg.seam, cfg.seam_span, pt);
+                        let b = clamp_seam_bounce_point(cfg.side, cfg.seam, cfg.segments(), pt);
                         SetCursorPos(b.x, b.y);
                     }
                 }
@@ -741,7 +762,7 @@ unsafe extern "system" fn edge_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 }
                 // Elastic pressure barrier: bounce cursor right back onto the visible PC screen border
                 // until cumulative push exceeds `res_pc` (cursor never vanishes into ghost screen!)
-                let b = clamp_seam_bounce_point(cfg.side, cfg.seam, cfg.seam_span, pt);
+                let b = clamp_seam_bounce_point(cfg.side, cfg.seam, cfg.segments(), pt);
                 SetCursorPos(b.x, b.y);
             } else if !EDGE_DWELL_ACTIVE.swap(true, Ordering::AcqRel) {
                 let dwell_ms = (40 + res_pc).clamp(40, 340) as u32;
@@ -863,16 +884,22 @@ mod tests {
     #[test]
     fn seam_bounce_clamps_to_visible_overlap_span() {
         // Vertical seam on left (tv left, staggered pc right with span [560, 2160))
-        let b1 = clamp_seam_bounce_point(EdgeSide::Left, 3840, (560, 2160), POINT { x: 3820, y: 1200 });
+        let b1 = clamp_seam_bounce_point(EdgeSide::Left, 3840, &[(560, 2160)], POINT { x: 3820, y: 1200 });
         assert_eq!((b1.x, b1.y), (3840, 1200));
         // Cursor above staggered overlap clamps onto visible seam top instead of off-screen void
-        let b2 = clamp_seam_bounce_point(EdgeSide::Left, 3840, (560, 2160), POINT { x: 3820, y: 100 });
+        let b2 = clamp_seam_bounce_point(EdgeSide::Left, 3840, &[(560, 2160)], POINT { x: 3820, y: 100 });
         assert_eq!((b2.x, b2.y), (3840, 560));
         // Cursor below overlap clamps to seam_span.1 - 1
-        let b3 = clamp_seam_bounce_point(EdgeSide::Right, 2559, (560, 2160), POINT { x: 2600, y: 2500 });
+        let b3 = clamp_seam_bounce_point(EdgeSide::Right, 2559, &[(560, 2160)], POINT { x: 2600, y: 2500 });
         assert_eq!((b3.x, b3.y), (2559, 2159));
         // Horizontal seam clamps X
-        let b4 = clamp_seam_bounce_point(EdgeSide::Top, 0, (200, 1800), POINT { x: 50, y: -20 });
+        let b4 = clamp_seam_bounce_point(EdgeSide::Top, 0, &[(200, 1800)], POINT { x: 50, y: -20 });
         assert_eq!((b4.x, b4.y), (200, 0));
+        // Disjoint vertical seam snaps gap coordinates to nearest valid monitor segment
+        let disjoint = &[(0, 1080), (1500, 2580)];
+        let b5 = clamp_seam_bounce_point(EdgeSide::Right, 1919, disjoint, POINT { x: 1940, y: 1200 });
+        assert_eq!((b5.x, b5.y), (1919, 1079));
+        let b6 = clamp_seam_bounce_point(EdgeSide::Right, 1919, disjoint, POINT { x: 1940, y: 1400 });
+        assert_eq!((b6.x, b6.y), (1919, 1500));
     }
 }

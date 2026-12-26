@@ -672,7 +672,11 @@ fn open_settings() {
         cfg,
         dev,
         move || {
+            let _ = next_nonzero_u32(&STATUS_REVISION);
             dispatch_takeover_event(DeferredTakeoverEvent::SyncConfig);
+            if is_flyout_visible() {
+                trigger_refresh(false);
+            }
         },
         exit_app,
     );

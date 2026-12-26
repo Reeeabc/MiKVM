@@ -266,6 +266,7 @@ mod tests {
             edge_trigger_is_ghost: is_ghost,
             seam_coord: 0,
             seam_span: (0, 1080),
+            seam_segments: vec![(0, 1080)],
             return_cursor_pt: POINT { x: 100, y: 100 },
             pc_fence_rect: None,
         }

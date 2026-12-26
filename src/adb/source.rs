@@ -151,7 +151,7 @@ impl DeviceController {
             let (status, live, _) = self.shell_at(addr, &probe, budget.min(1000));
             if status == 0 && matches_target(&live, input) && self.tv_address() == addr {
                 if input.is_some() {
-                    self.remember_external_source(target);
+                    self.remember_external_source_for(addr, target);
                 }
                 diag_log!("ADB", "switch {:?} confirmed rc={}", target, rc);
                 return Ok(());

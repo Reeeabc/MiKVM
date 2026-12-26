@@ -290,6 +290,10 @@ impl DisconnectNotifier {
         self.alive.load(Ordering::Acquire)
     }
 
+    fn is_closed_by_user(&self) -> bool {
+        self.closed_by_user.load(Ordering::Acquire)
+    }
+
     fn notify_unexpected_disconnect(&self, reason: &str) {
         if self.alive.swap(false, Ordering::AcqRel) {
             let user_closed = self.closed_by_user.load(Ordering::Acquire);
@@ -529,8 +533,12 @@ impl ScrcpyControlClient {
         Ok(client)
     }
 
+    pub fn tv_address(&self) -> &str {
+        &self.tv_addr
+    }
+
     pub fn controls(&self, addr: &str) -> bool {
-        self.tv_addr == addr
+        self.tv_addr.trim().eq_ignore_ascii_case(addr.trim())
     }
 
     pub fn is_alive(&self) -> bool {
@@ -801,6 +809,16 @@ fn build_uhid_create_packet() -> Vec<u8> {
     buf
 }
 
+fn append_release_all(buf: &mut Vec<u8>, buttons: &mut u8, pressed_keys: &mut Vec<i32>) {
+    if *buttons != 0 {
+        *buttons = 0;
+        buf.extend_from_slice(&build_uhid_mouse_packet(0, 0, 0, 0, 0));
+    }
+    for kc in pressed_keys.drain(..) {
+        buf.extend_from_slice(&build_inject_keycode_packet(ACTION_UP, kc, 0, 0));
+    }
+}
+
 fn device_writer_loop(
     socket: Arc<TcpStream>,
     queue: Arc<WriteQueue>,
@@ -808,6 +826,7 @@ fn device_writer_loop(
 ) {
     let mut buttons: u8 = 0;
     let mut pressed_keys: Vec<i32> = Vec::with_capacity(16);
+    let mut pkt_buf: Vec<u8> = Vec::with_capacity(64);
     let mut clip_seq: u64 = 1;
 
     let write_bytes = |data: &[u8]| -> bool {
@@ -833,9 +852,9 @@ fn device_writer_loop(
                 if !notifier.is_alive() {
                     continue;
                 }
-                let mut buf = Vec::new();
-                append_uhid_mouse_motion(&mut buf, buttons, dx, dy);
-                if !write_bytes(&buf) {
+                pkt_buf.clear();
+                append_uhid_mouse_motion(&mut pkt_buf, buttons, dx, dy);
+                if !write_bytes(&pkt_buf) {
                     break;
                 }
             }
@@ -848,10 +867,10 @@ fn device_writer_loop(
                 if !notifier.is_alive() {
                     continue;
                 }
-                let mut buf = Vec::new();
-                append_uhid_mouse_motion(&mut buf, buttons, prime_dx, prime_dy);
-                append_uhid_mouse_motion(&mut buf, buttons, dx, dy);
-                if !write_bytes(&buf) {
+                pkt_buf.clear();
+                append_uhid_mouse_motion(&mut pkt_buf, buttons, prime_dx, prime_dy);
+                append_uhid_mouse_motion(&mut pkt_buf, buttons, dx, dy);
+                if !write_bytes(&pkt_buf) {
                     break;
                 }
             }
@@ -907,15 +926,9 @@ fn device_writer_loop(
                 if !notifier.is_alive() {
                     continue;
                 }
-                let mut buf = Vec::with_capacity(10 + pressed_keys.len() * 14);
-                if buttons != 0 {
-                    buttons = 0;
-                    buf.extend_from_slice(&build_uhid_mouse_packet(0, 0, 0, 0, 0));
-                }
-                for kc in pressed_keys.drain(..) {
-                    buf.extend_from_slice(&build_inject_keycode_packet(ACTION_UP, kc, 0, 0));
-                }
-                if !write_bytes(&buf) {
+                pkt_buf.clear();
+                append_release_all(&mut pkt_buf, &mut buttons, &mut pressed_keys);
+                if !write_bytes(&pkt_buf) {
                     break;
                 }
             }
@@ -942,17 +955,12 @@ fn device_writer_loop(
             }
             WriteCmd::Shutdown => {
                 let _ = socket.set_write_timeout(Some(Duration::from_millis(150)));
-                let mut buf = Vec::with_capacity(13 + pressed_keys.len() * 14);
-                if buttons != 0 {
-                    buf.extend_from_slice(&build_uhid_mouse_packet(0, 0, 0, 0, 0));
-                }
-                for kc in pressed_keys.drain(..) {
-                    buf.extend_from_slice(&build_inject_keycode_packet(ACTION_UP, kc, 0, 0));
-                }
-                buf.push(TYPE_UHID_DESTROY);
-                buf.extend_from_slice(&UHID_MOUSE_ID.to_be_bytes());
+                pkt_buf.clear();
+                append_release_all(&mut pkt_buf, &mut buttons, &mut pressed_keys);
+                pkt_buf.push(TYPE_UHID_DESTROY);
+                pkt_buf.extend_from_slice(&UHID_MOUSE_ID.to_be_bytes());
                 let mut s = &*socket;
-                let _ = s.write_all(&buf);
+                let _ = s.write_all(&pkt_buf);
                 let _ = s.flush();
                 let _ = socket.shutdown(Shutdown::Both);
                 break;
@@ -1053,9 +1061,14 @@ fn device_reader_loop<FClip>(
             }
         }
     }
-    let _ = socket.shutdown(Shutdown::Both);
-    queue.request_shutdown();
-    notifier.notify_unexpected_disconnect(reason);
+    // On user-initiated close, leave socket shutdown to the writer thread (and `run_teardown`
+    // bounded fallback) so pending release + UHID_DESTROY packets are never truncated if the
+    // reader wakes up and exits the loop first.
+    if !notifier.is_closed_by_user() {
+        let _ = socket.shutdown(Shutdown::Both);
+        queue.request_shutdown();
+        notifier.notify_unexpected_disconnect(reason);
+    }
 }
 
 #[cfg(test)]
@@ -1320,5 +1333,115 @@ mod tests {
         let wire = server.join().unwrap();
         assert!(wire.contains(&TYPE_INJECT_KEYCODE));
         assert_eq!(wire.get(wire.len().saturating_sub(3)), Some(&TYPE_UHID_DESTROY));
+    }
+
+    #[test]
+    fn clean_close_preserves_release_and_destroy_when_reader_exits_before_writer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (initial_seen_tx, initial_seen_rx) = std::sync::mpsc::channel::<()>();
+        let (send_ack_tx, send_ack_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let (mut srv, _) = listener.accept().unwrap();
+            srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            // Wait until the writer has actually emitted key-down (14B) + mouse-down (10B)
+            let mut initial = [0u8; 24];
+            srv.read_exact(&mut initial).unwrap();
+            initial_seen_tx.send(()).unwrap();
+
+            // Wake the reader loop right after client marks user_closed, before writer drains Shutdown
+            send_ack_rx.recv().unwrap();
+            let mut ack = [0u8; 9];
+            ack[0] = DEV_TYPE_ACK_CLIPBOARD;
+            srv.write_all(&ack).unwrap();
+
+            let mut tail = Vec::new();
+            let _ = srv.read_to_end(&mut tail);
+            tail
+        });
+
+        let client_sock = Arc::new(TcpStream::connect(addr).unwrap());
+        let queue = Arc::new(WriteQueue::new());
+        let disconnects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d_ref = Arc::clone(&disconnects);
+        let notifier = Arc::new(DisconnectNotifier::new(move || {
+            d_ref.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let w_sock = Arc::clone(&client_sock);
+        let w_q = Arc::clone(&queue);
+        let w_n = Arc::clone(&notifier);
+        let wt = std::thread::spawn(move || device_writer_loop(w_sock, w_q, w_n));
+
+        let r_sock = Arc::clone(&client_sock);
+        let r_q = Arc::clone(&queue);
+        let r_n = Arc::clone(&notifier);
+        let rt = std::thread::spawn(move || device_reader_loop(r_sock, r_q, r_n, |_| {}));
+
+        assert!(queue.push(WriteCmd::Keycode {
+            action: ACTION_DOWN,
+            keycode: 29,
+            repeat: 0,
+            metastate: 0,
+        }));
+        assert!(queue.push(WriteCmd::MouseButton {
+            mask: MOUSE_BTN_LEFT,
+            down: true,
+        }));
+        initial_seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Mark user close and force the reader thread to finish completely BEFORE writer gets Shutdown
+        assert!(notifier.mark_user_closed());
+        send_ack_tx.send(()).unwrap();
+        rt.join().unwrap();
+
+        // Now release writer shutdown and verify the peer receives every release + UHID_DESTROY packet
+        queue.request_shutdown();
+        wt.join().unwrap();
+        let tail = server.join().unwrap();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&build_uhid_mouse_packet(0, 0, 0, 0, 0));
+        expected.extend_from_slice(&build_inject_keycode_packet(ACTION_UP, 29, 0, 0));
+        expected.push(TYPE_UHID_DESTROY);
+        expected.extend_from_slice(&UHID_MOUSE_ID.to_be_bytes());
+
+        assert_eq!(tail, expected);
+        assert_eq!(disconnects.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn unexpected_server_eof_notifies_disconnect_once_and_stops_writer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (srv, _) = listener.accept().unwrap();
+            drop(srv);
+        });
+
+        let client_sock = Arc::new(TcpStream::connect(addr).unwrap());
+        let queue = Arc::new(WriteQueue::new());
+        let disconnects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d_ref = Arc::clone(&disconnects);
+        let notifier = Arc::new(DisconnectNotifier::new(move || {
+            d_ref.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let w_sock = Arc::clone(&client_sock);
+        let w_q = Arc::clone(&queue);
+        let w_n = Arc::clone(&notifier);
+        let wt = std::thread::spawn(move || device_writer_loop(w_sock, w_q, w_n));
+
+        let r_sock = Arc::clone(&client_sock);
+        let r_q = Arc::clone(&queue);
+        let r_n = Arc::clone(&notifier);
+        let rt = std::thread::spawn(move || device_reader_loop(r_sock, r_q, r_n, |_| {}));
+
+        server.join().unwrap();
+        rt.join().unwrap();
+        wt.join().unwrap();
+        assert_eq!(disconnects.load(Ordering::SeqCst), 1);
     }
 }

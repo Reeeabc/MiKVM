@@ -397,11 +397,17 @@ impl FastShellHub {
         });
     }
 
-    pub(super) fn stop_sync(&self) {
-        // Mark disabled & bump generation FIRST, then kill only older generations WITHOUT waiting
-        // for `self.shell` so a blocked `stdin.write_all` unblocks immediately!
+    fn begin_stop(&self) -> u64 {
+        // Mark disabled & bump generation FIRST so queued worker commands or a racing start
+        // thread can NEVER respawn an idle `adb.exe shell`, and carry `stop_gen` so a delayed
+        // stop thread NEVER kills a newly started next-generation child.
         self.shell_enabled.store(false, Ordering::Release);
-        let stop_gen = crate::next_nonzero_u64(&self.shell_gen, 0);
+        crate::next_nonzero_u64(&self.shell_gen, 0)
+    }
+
+    fn finish_stop_before_gen(&self, stop_gen: u64) {
+        // Kill only older generations WITHOUT waiting for `self.shell` so a blocked
+        // `stdin.write_all` unblocks immediately.
         let _ = kill_shared_child_before_gen(&self.shell_child, stop_gen);
         if let Ok(mut guard) = self.shell.lock() {
             if guard.as_ref().is_some_and(|ps| ps.gen < stop_gen) {
@@ -410,20 +416,16 @@ impl FastShellHub {
         }
     }
 
+    pub(super) fn stop_sync(&self) {
+        let stop_gen = self.begin_stop();
+        self.finish_stop_before_gen(stop_gen);
+    }
+
     pub(super) fn stop_async(dev: &Arc<DeviceController>) {
-        // Synchronously invalidate generation & disable before async kill/reap so queued worker
-        // commands or a racing start thread can NEVER respawn an idle `adb.exe shell`, and carry
-        // `stop_gen` so a delayed stop thread NEVER kills a newly started next-generation child.
-        dev.shell_hub.shell_enabled.store(false, Ordering::Release);
-        let stop_gen = crate::next_nonzero_u64(&dev.shell_hub.shell_gen, 0);
+        let stop_gen = dev.shell_hub.begin_stop();
         let dev = Arc::clone(dev);
         std::thread::spawn(move || {
-            let _ = kill_shared_child_before_gen(&dev.shell_hub.shell_child, stop_gen);
-            if let Ok(mut guard) = dev.shell_hub.shell.lock() {
-                if guard.as_ref().is_some_and(|ps| ps.gen < stop_gen) {
-                    dev.shell_hub.clear_locked(&mut guard);
-                }
-            }
+            dev.shell_hub.finish_stop_before_gen(stop_gen);
         });
     }
 

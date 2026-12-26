@@ -149,13 +149,27 @@ pub(super) static TV_LAST_EXITED_BY_EDGE: AtomicBool = AtomicBool::new(false);
 // Primed pointer acceleration x100 (measured 300 = 3.000x on Redmi G Pro 27U Android 14; auto-calibrates on other TVs)
 pub(super) static TV_PRIMED_ACCEL_X100: AtomicI32 = AtomicI32::new(300);
 
+pub(super) const MAX_EDGE_SEAM_SEGMENTS: usize = 8;
+
 #[derive(Clone, Copy)]
 pub(super) struct EdgeRuntimeCfg {
     pub(super) side: EdgeSide,
     pub(super) seam: i32,
     pub(super) seam_span: (i32, i32),
+    pub(super) seam_segments: [(i32, i32); MAX_EDGE_SEAM_SEGMENTS],
+    pub(super) seam_seg_len: usize,
     pub(super) is_ghost: bool,
     pub(super) tv_ghost_rect: Option<RECT>,
+}
+
+impl EdgeRuntimeCfg {
+    pub(super) fn segments(&self) -> &[(i32, i32)] {
+        if self.seam_seg_len > 0 {
+            &self.seam_segments[..self.seam_seg_len]
+        } else {
+            std::slice::from_ref(&self.seam_span)
+        }
+    }
 }
 
 pub(super) static EDGE_CFG: Mutex<Option<EdgeRuntimeCfg>> = Mutex::new(None);

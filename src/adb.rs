@@ -15,7 +15,6 @@ use daemon::DaemonSliderHub;
 use deploy::JarDeployer;
 use shell::FastShellHub;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use transport::{connect_succeeded_text, AdbTransport, DeviceState, LiveAdbTransport};
@@ -30,25 +29,14 @@ pub struct DeviceController {
     jars: JarDeployer,
     shell_hub: FastShellHub,
     daemon_hub: DaemonSliderHub,
-    last_ext_src: AtomicU8,
+    last_ext_src: Mutex<Option<(String, SignalSource)>>,
 }
 
-fn encode_ext_source(src: SignalSource) -> u8 {
-    match src {
-        SignalSource::Dp => 1,
-        SignalSource::Hdmi1 => 2,
-        SignalSource::Hdmi2 => 3,
-        _ => 0,
-    }
-}
-
-fn decode_ext_source(code: u8) -> Option<SignalSource> {
-    match code {
-        1 => Some(SignalSource::Dp),
-        2 => Some(SignalSource::Hdmi1),
-        3 => Some(SignalSource::Hdmi2),
-        _ => None,
-    }
+fn is_external_source(src: SignalSource) -> bool {
+    matches!(
+        src,
+        SignalSource::Dp | SignalSource::Hdmi1 | SignalSource::Hdmi2
+    )
 }
 
 fn map_input_id_to_source(input_id: i32, dp: i32, h1: i32, h2: i32) -> Option<SignalSource> {
@@ -82,19 +70,49 @@ impl DeviceController {
             jars: JarDeployer::new(assets_dir),
             shell_hub: FastShellHub::new(),
             daemon_hub: DaemonSliderHub::new(),
-            last_ext_src: AtomicU8::new(0),
+            last_ext_src: Mutex::new(None),
         }
     }
 
-    fn remember_external_source(&self, src: SignalSource) {
-        let code = encode_ext_source(src);
-        if code != 0 {
-            self.last_ext_src.store(code, Ordering::Release);
+    pub(crate) fn remember_external_source_for(&self, addr: &str, src: SignalSource) {
+        if !is_external_source(src) {
+            return;
+        }
+        let target = addr.trim();
+        if target.is_empty() {
+            return;
+        }
+        // Read live address before locking `last_ext_src` (strict leaf lock) so late probes
+        // from a previous TV never overwrite the new TV's cached external source.
+        if !self.tv_address().trim().eq_ignore_ascii_case(target) {
+            return;
+        }
+        if let Ok(mut g) = self.last_ext_src.lock() {
+            *g = Some((target.to_ascii_lowercase(), src));
         }
     }
 
     fn last_external_source(&self) -> Option<SignalSource> {
-        decode_ext_source(self.last_ext_src.load(Ordering::Acquire))
+        let live = self.tv_address();
+        let live_trim = live.trim();
+        if live_trim.is_empty() {
+            return None;
+        }
+        self.last_ext_src.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(addr, _)| addr.eq_ignore_ascii_case(live_trim))
+                .map(|(_, src)| *src)
+        })
+    }
+
+    /// Clears per-device caches synchronously when `TvAddress` changes (pure leaf locks, UI-safe).
+    /// Unlike `reset_stale_connections()` (used on same-TV sleep/reconnect), this resets
+    /// `last_ext_src` and invalidates in-flight backlight probes for the old TV.
+    pub fn on_address_changed(&self) {
+        if let Ok(mut g) = self.last_ext_src.lock() {
+            *g = None;
+        }
+        self.daemon_hub.clear_cache_for_device_change();
     }
 
     /// Resolves the target PC return source using `PcSource` (`Auto` follows the last observed
@@ -111,21 +129,30 @@ impl DeviceController {
     /// Resolves the PC return source, probing `mitv.tvplayer.hdmi.last.source` once on the TV
     /// if `PcSource::Auto` has not observed any external source yet (background thread safe).
     pub fn resolve_pc_source_or_query(&self) -> SignalSource {
-        let (pc_src, dp, h1, h2) = self
+        let (addr, pc_src, dp, h1, h2) = self
             .cfg
             .lock()
-            .map(|c| (c.pc_source, c.dp_input, c.hdmi1_input, c.hdmi2_input))
-            .unwrap_or((PcSource::Auto, 29, 23, 24));
+            .map(|c| {
+                (
+                    c.tv_address.clone(),
+                    c.pc_source,
+                    c.dp_input,
+                    c.hdmi1_input,
+                    c.hdmi2_input,
+                )
+            })
+            .unwrap_or_else(|_| (String::new(), PcSource::Auto, 29, 23, 24));
         if pc_src != PcSource::Auto {
             return pc_src.resolve(None);
         }
         if let Some(known) = self.last_external_source() {
             return known;
         }
-        let (_, out, _) = self.shell("settings get global mitv.tvplayer.hdmi.last.source", 1800);
+        let (_, out, _) =
+            self.shell_at(&addr, "settings get global mitv.tvplayer.hdmi.last.source", 1800);
         if let Ok(id) = out.trim().parse::<i32>() {
             if let Some(src) = map_input_id_to_source(id, dp, h1, h2) {
-                self.remember_external_source(src);
+                self.remember_external_source_for(&addr, src);
                 return src;
             }
         }
@@ -315,9 +342,23 @@ impl DeviceController {
         if rc == 0 { parse_focus(&out) } else { None }
     }
 
+    fn build_status_query_cmd(need_bl: bool, need_vol: bool) -> String {
+        let mut cmd = source::status_probe();
+        if need_bl {
+            cmd.push_str("; \
+             echo BL=$(su 1000 -c 'CLASSPATH=/data/local/tmp/MtkDirectTool.jar /system/bin/app_process /data/local/tmp MtkDirectTool get g_disp__disp_back_light' 2>/dev/null | grep -oE '[0-9]+$' | tail -n 1)");
+        }
+        if need_vol {
+            cmd.push_str("; \
+             echo VOL=$(cmd media_session volume --stream 3 --get 2>/dev/null | grep -oE 'volume is [0-9]+' | grep -oE '[0-9]+')");
+        }
+        cmd
+    }
+
     pub fn query_status(&self) -> DeviceStatus {
         let mut st = DeviceStatus::default();
-        if !self.ensure_connected() {
+        let addr = self.tv_address();
+        if addr.trim().is_empty() || !self.test_connect(&addr) {
             return st;
         }
         st.connected = true;
@@ -328,8 +369,8 @@ impl DeviceController {
         // completed before commit.
         let bl_probe = self.daemon_hub.begin_backlight_probe();
 
-        // If daemon is already warm, read BL & VOL in ~15ms!
-        let warm = self.daemon_hub.try_query_warm_status(bl_probe);
+        // If daemon is already warm for this device, read BL & VOL in ~15ms!
+        let warm = self.daemon_hub.try_query_warm_status(&addr, bl_probe);
         if let Some(bl) = warm.backlight {
             st.backlight = Some(bl);
         }
@@ -337,16 +378,10 @@ impl DeviceController {
             st.volume = Some(vol);
         }
         let mut got_raw_bl = warm.got_raw_bl;
-        let got_fast = warm.got_both_raw;
 
-        let mut cmd = source::status_probe();
-        if !got_fast {
-            cmd.push_str("; \
-             echo BL=$(su 1000 -c 'CLASSPATH=/data/local/tmp/MtkDirectTool.jar /system/bin/app_process /data/local/tmp MtkDirectTool get g_disp__disp_back_light' 2>/dev/null | grep -oE '[0-9]+$' | tail -n 1); \
-             echo VOL=$(cmd media_session volume --stream 3 --get 2>/dev/null | grep -oE 'volume is [0-9]+' | grep -oE '[0-9]+')");
-        }
+        let cmd = Self::build_status_query_cmd(!got_raw_bl, st.volume.is_none());
 
-        let (rc, out, err) = self.shell(&cmd, 4500);
+        let (rc, out, err) = self.shell_at(&addr, &cmd, 4500);
         if rc != 0 {
             if rc < 0 {
                 // Local ADB server had a stale `device` cache while the live transport failed.
@@ -354,6 +389,9 @@ impl DeviceController {
                 st.connected = false;
             }
             return st;
+        }
+        if !self.tv_address().trim().eq_ignore_ascii_case(addr.trim()) {
+            return DeviceStatus::default();
         }
 
         for raw in out.lines() {
@@ -382,7 +420,7 @@ impl DeviceController {
 
         let last_ext = source::last_input(&out).and_then(|id| map_input_id_to_source(id, dp, h1, h2));
         if let Some(ext) = last_ext {
-            self.remember_external_source(ext);
+            self.remember_external_source_for(&addr, ext);
         }
 
         st.active_source = match parse_focus(&out) {
@@ -524,5 +562,51 @@ mod tests {
         dev.switch_source("192.168.1.200:5555", SignalSource::Hdmi1)
             .expect("HDMI1 switch should confirm");
         assert_eq!(dev.resolve_pc_source(), SignalSource::Hdmi1);
+    }
+
+    #[test]
+    fn external_source_cache_is_isolated_per_tv_address_and_rejects_stale_updates() {
+        let fake = Arc::new(FakeAdbTransport::new(vec![], vec![], vec![]));
+        let dev = make_test_controller(fake);
+
+        dev.remember_external_source_for("192.168.1.200:5555", SignalSource::Hdmi2);
+        assert_eq!(dev.resolve_pc_source(), SignalSource::Hdmi2);
+
+        // Same-TV reconnect must keep the cached external source
+        dev.reset_stale_connections();
+        assert_eq!(dev.resolve_pc_source(), SignalSource::Hdmi2);
+
+        // Switching TvAddress isolates the cache immediately and rejects stale writes for TV A
+        {
+            let mut cfg = dev.cfg.lock().unwrap();
+            cfg.tv_address = "192.168.1.201:5555".to_string();
+        }
+        dev.on_address_changed();
+        assert_eq!(dev.resolve_pc_source(), SignalSource::Dp);
+
+        dev.remember_external_source_for("192.168.1.200:5555", SignalSource::Hdmi1);
+        assert_eq!(dev.resolve_pc_source(), SignalSource::Dp);
+
+        dev.remember_external_source_for("192.168.1.201:5555", SignalSource::Hdmi1);
+        assert_eq!(dev.resolve_pc_source(), SignalSource::Hdmi1);
+    }
+
+    #[test]
+    fn status_query_cmd_only_appends_missing_fields() {
+        let both = DeviceController::build_status_query_cmd(true, true);
+        assert!(both.contains("MtkDirectTool get"));
+        assert!(both.contains("cmd media_session volume"));
+
+        let bl_only = DeviceController::build_status_query_cmd(true, false);
+        assert!(bl_only.contains("MtkDirectTool get"));
+        assert!(!bl_only.contains("cmd media_session volume"));
+
+        let vol_only = DeviceController::build_status_query_cmd(false, true);
+        assert!(!vol_only.contains("MtkDirectTool get"));
+        assert!(vol_only.contains("cmd media_session volume"));
+
+        let neither = DeviceController::build_status_query_cmd(false, false);
+        assert!(!neither.contains("MtkDirectTool get"));
+        assert!(!neither.contains("cmd media_session volume"));
     }
 }
