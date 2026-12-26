@@ -84,14 +84,62 @@ fn parse_daemon_get_reply(resp: &str) -> (Option<i32>, Option<i32>) {
     (bl, vol)
 }
 
+/// Exact O(1) composition of any non-empty sequence of relative backlight steps
+/// `x -> clamp(x + d, MIN_BACKLIGHT, 100)` over `x in 0..=100`.
+///
+/// Any sequence of clamped additions reduces losslessly to `clamp(x + offset, min_out, max_out)`,
+/// preserving boundary clamping semantics even when opposite steps coalesce in the same batch
+/// (e.g. `100 -> +5 -> -5 => 95`, `98 -> +5 -> -10 => 90`, `1 -> -5 -> +5 => 6`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StepChain {
+    offset: i32,
+    min_out: i32,
+    max_out: i32,
+}
+
+impl StepChain {
+    fn single(delta: i32) -> Self {
+        let d = delta.clamp(-100, 100);
+        let min_out = d.clamp(MIN_BACKLIGHT, 100);
+        let max_out = (100 + d).clamp(MIN_BACKLIGHT, 100);
+        let offset = if min_out == max_out { 0 } else { d };
+        Self {
+            offset,
+            min_out,
+            max_out,
+        }
+    }
+
+    fn then(self, delta: i32) -> Self {
+        let d = delta.clamp(-100, 100);
+        let min_out = (self.min_out + d).clamp(MIN_BACKLIGHT, 100);
+        let max_out = (self.max_out + d).clamp(MIN_BACKLIGHT, 100);
+        let offset = if min_out == max_out {
+            0
+        } else {
+            self.offset.saturating_add(d)
+        };
+        Self {
+            offset,
+            min_out,
+            max_out,
+        }
+    }
+
+    fn apply(self, base: i32) -> i32 {
+        base.saturating_add(self.offset)
+            .clamp(self.min_out, self.max_out)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BacklightOp {
     /// Absolute backlight target (`MIN_BACKLIGHT..=100`).
     /// `schedule_sync` is `true` when modified by a hotkey step (schedules 450ms delayed PQ sync)
     /// and `false` for explicit slider drags (synced on mouse release via `sync_backlight`).
     Set { value: i32, schedule_sync: bool },
-    /// Relative non-zero hotkey step delta applied on top of the current backlight.
-    Step(i32),
+    /// Exact ordered composition of relative hotkey steps applied on top of the current backlight.
+    Step(StepChain),
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -278,21 +326,21 @@ impl BacklightCache {
         }
     }
 
-    /// Resolves and commits a popped relative step only if no newer explicit slider drag
+    /// Resolves and commits a popped relative step chain only if no newer explicit slider drag
     /// superseded `expected_abs_gen`. Newer additive steps do not bump `abs_gen`, so
     /// consecutive hotkey steps commit sequentially without dropping a step.
     fn commit_worker_step(
         &self,
         expected_abs_gen: u64,
         fallback_cur: i32,
-        delta: i32,
+        chain: StepChain,
     ) -> Option<i32> {
         let mut s = self.inner.lock().ok()?;
         if s.abs_gen != expected_abs_gen {
             return None;
         }
         let base = s.value.unwrap_or(fallback_cur);
-        let next = (base + delta).clamp(MIN_BACKLIGHT, 100);
+        let next = chain.apply(base);
         s.value = Some(next);
         s.probe_epoch = s.probe_epoch.wrapping_add(1);
         Some(next)
@@ -374,14 +422,14 @@ impl SliderLoopState {
         if let Some(op) = task.backlight_op {
             cached_bl.mark_in_flight();
             match op {
-                BacklightOp::Step(delta) => {
+                BacklightOp::Step(chain) => {
                     if !cached_bl.is_superseded(task_abs_gen) {
                         let fallback_cur = cached_bl
                             .load()
                             .or_else(|| ops.read_backlight_fallback())
                             .unwrap_or(50);
                         if let Some(next) =
-                            cached_bl.commit_worker_step(task_abs_gen, fallback_cur, delta)
+                            cached_bl.commit_worker_step(task_abs_gen, fallback_cur, chain)
                         {
                             self.last_bl_used_mtk = ops.write_backlight(next);
                             if self.last_bl_used_mtk && !cached_bl.is_superseded(task_abs_gen) {
@@ -617,13 +665,12 @@ impl DaemonSliderHub {
                     });
                     Some(next)
                 }
-                Some(BacklightOp::Step(cur)) => {
-                    let sum = cur.saturating_add(delta);
-                    q.backlight_op = (sum != 0).then_some(BacklightOp::Step(sum));
+                Some(BacklightOp::Step(chain)) => {
+                    q.backlight_op = Some(BacklightOp::Step(chain.then(delta)));
                     None
                 }
                 None => {
-                    q.backlight_op = Some(BacklightOp::Step(delta));
+                    q.backlight_op = Some(BacklightOp::Step(StepChain::single(delta)));
                     None
                 }
             };
@@ -1099,7 +1146,7 @@ mod tests {
         assert_eq!(q_drag.sync_backlight, Some(35));
         assert_eq!(dev.daemon_hub.cached_bl.load(), Some(35));
 
-        // 3. Pure consecutive steps accumulate; cancelling steps (+5 then -5) leaves queue idle.
+        // 3. Pure consecutive steps compose with exact boundary clamping (even when deltas sum to 0).
         dev.queue_step_backlight(5);
         dev.queue_step_backlight(5);
         dev.queue_step_backlight(-3);
@@ -1107,14 +1154,28 @@ mod tests {
             .daemon_hub
             .dequeue_locked(&mut dev.daemon_hub.queue.lock().unwrap());
         dev.daemon_hub.cached_bl.finish_worker_op();
-        assert_eq!(q_step.backlight_op, Some(BacklightOp::Step(7)));
+        assert_eq!(
+            q_step.backlight_op,
+            Some(BacklightOp::Step(
+                StepChain::single(5).then(5).then(-3)
+            ))
+        );
 
         dev.queue_step_backlight(5);
         dev.queue_step_backlight(-5);
+        assert!(dev.daemon_hub.cached_bl.is_busy());
+        let (q_bounce, _) = dev
+            .daemon_hub
+            .dequeue_locked(&mut dev.daemon_hub.queue.lock().unwrap());
+        dev.daemon_hub.cached_bl.finish_worker_op();
+        assert_eq!(
+            q_bounce.backlight_op,
+            Some(BacklightOp::Step(StepChain::single(5).then(-5)))
+        );
         assert!(!dev.daemon_hub.cached_bl.is_busy());
         assert!(dev.daemon_hub.begin_backlight_probe().idle_epoch.is_some());
 
-        // 4. MIN_BACKLIGHT floor applies on 0%, and clamping applies per folded step.
+        // 4. MIN_BACKLIGHT floor applies on 0%, and Set + Step clamps per folded step.
         dev.queue_backlight(0, false);
         let (q2, _) = dev
             .daemon_hub
@@ -1161,7 +1222,7 @@ mod tests {
         let gen1 = cached_bl.on_worker_dequeue(true);
         state.run_task(
             SliderQueue {
-                backlight_op: Some(BacklightOp::Step(15)),
+                backlight_op: Some(BacklightOp::Step(StepChain::single(15))),
                 ..Default::default()
             },
             gen1,
@@ -1214,7 +1275,7 @@ mod tests {
         let gen4 = cached_bl.on_worker_dequeue(true);
         state.run_task(
             SliderQueue {
-                backlight_op: Some(BacklightOp::Step(-10)),
+                backlight_op: Some(BacklightOp::Step(StepChain::single(-10))),
                 ..Default::default()
             },
             gen4,
@@ -1394,7 +1455,7 @@ mod tests {
         dev.queue_backlight(22, false);
         state.run_task(
             SliderQueue {
-                backlight_op: Some(BacklightOp::Step(10)),
+                backlight_op: Some(BacklightOp::Step(StepChain::single(10))),
                 ..Default::default()
             },
             stale_abs_gen,
@@ -1404,6 +1465,80 @@ mod tests {
         );
         assert_eq!(dev.daemon_hub.cached_bl.load(), Some(22));
         assert_eq!(ops.writes_bl, vec![90]);
+    }
+
+    #[test]
+    fn pure_step_coalescing_preserves_boundary_clamping_order() {
+        let run_batch = |initial: i32, deltas: &[i32]| -> (i32, Vec<i32>) {
+            let fake = Arc::new(FakeAdbTransport::new(vec![], vec![], vec![]));
+            let dev = Arc::new(make_test_controller(fake));
+            dev.daemon_hub.worker_started.store(true, Ordering::Release);
+
+            let p0 = dev.daemon_hub.begin_backlight_probe();
+            assert_eq!(
+                dev.daemon_hub.cache_backlight_if_fresh(initial, p0),
+                Some(initial)
+            );
+            for &d in deltas {
+                dev.queue_step_backlight(d);
+            }
+            let (task, gen) = dev
+                .daemon_hub
+                .dequeue_locked(&mut dev.daemon_hub.queue.lock().unwrap());
+            let mut state = SliderLoopState::new(Instant::now());
+            let mut ops = FakeSliderBackend::new(Instant::now(), true, None);
+            state.run_task(
+                task,
+                gen,
+                &dev.daemon_hub.keep_warm,
+                &dev.daemon_hub.cached_bl,
+                &mut ops,
+            );
+            (dev.daemon_hub.cached_bl.load().unwrap(), ops.writes_bl)
+        };
+
+        // Upper-bound counterexamples:
+        // 100 -> +5 (100) -> -5 (95) must NOT cancel out to 100.
+        assert_eq!(run_batch(100, &[5, -5]), (95, vec![95]));
+        // 98 -> +5 (100) -> -10 (90) must NOT fold to 98 - 5 = 93.
+        assert_eq!(run_batch(98, &[5, -10]), (90, vec![90]));
+        assert_eq!(run_batch(98, &[5, -5, -5]), (90, vec![90]));
+
+        // Lower-bound counterexamples:
+        // 1 -> -5 (1) -> +5 (6), and 3 -> -5 (1) -> +10 (11).
+        assert_eq!(run_batch(1, &[-5, 5]), (6, vec![6]));
+        assert_eq!(run_batch(3, &[-5, 10]), (11, vec![11]));
+
+        // Exhaustive check over every starting backlight 0..=100 across multi-step sequences.
+        let sequences: &[&[i32]] = &[
+            &[5, -5],
+            &[-5, 5],
+            &[5, -10],
+            &[-5, 10],
+            &[5, 5, -5, -5, 5],
+            &[60, 60, -25, 10],
+            &[-80, -80, 15, -5],
+            &[100, -10, 5],
+            &[-100, 10, -5],
+        ];
+        for seq in sequences {
+            let mut chain = StepChain::single(seq[0]);
+            for &d in &seq[1..] {
+                chain = chain.then(d);
+            }
+            for start in 0..=100 {
+                let expected = seq
+                    .iter()
+                    .fold(start, |acc, &d| (acc + d).clamp(MIN_BACKLIGHT, 100));
+                assert_eq!(
+                    chain.apply(start),
+                    expected,
+                    "StepChain mismatch for start={} seq={:?}",
+                    start,
+                    seq
+                );
+            }
+        }
     }
 
     #[test]
