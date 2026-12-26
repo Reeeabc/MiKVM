@@ -110,9 +110,10 @@ impl DeviceController {
     /// The caller has connected or rediscovered the TV. Issue the action once,
     /// then check the actual input without blocking the UI or replaying HOME.
     pub fn switch_source(&self, addr: &str, target: SignalSource) -> Result<(), String> {
+        let epoch = self.device_epoch();
         let input = {
             let cfg = self.cfg.lock().map_err(|_| "无法读取信号源配置")?;
-            if addr != cfg.tv_address {
+            if !addr.trim().eq_ignore_ascii_case(cfg.tv_address.trim()) {
                 return Err("电视地址已变更，请重新切换".into());
             }
             match target {
@@ -145,13 +146,20 @@ impl DeviceController {
                 std::thread::sleep(wait);
             }
             let budget = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
-            if budget < 100 || self.tv_address() != addr {
+            if budget < 100
+                || self.device_epoch() != epoch
+                || !self.tv_address().trim().eq_ignore_ascii_case(addr.trim())
+            {
                 break;
             }
             let (status, live, _) = self.shell_at(addr, &probe, budget.min(1000));
-            if status == 0 && matches_target(&live, input) && self.tv_address() == addr {
+            if status == 0
+                && matches_target(&live, input)
+                && self.device_epoch() == epoch
+                && self.tv_address().trim().eq_ignore_ascii_case(addr.trim())
+            {
                 if input.is_some() {
-                    self.remember_external_source_for(addr, target);
+                    self.remember_external_source_for(addr, epoch, target);
                 }
                 diag_log!("ADB", "switch {:?} confirmed rc={}", target, rc);
                 return Ok(());

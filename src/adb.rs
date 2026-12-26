@@ -74,7 +74,11 @@ impl DeviceController {
         }
     }
 
-    pub(crate) fn remember_external_source_for(&self, addr: &str, src: SignalSource) {
+    pub fn device_epoch(&self) -> u64 {
+        self.daemon_hub.device_epoch()
+    }
+
+    pub(crate) fn remember_external_source_for(&self, addr: &str, epoch: u64, src: SignalSource) {
         if !is_external_source(src) {
             return;
         }
@@ -82,9 +86,9 @@ impl DeviceController {
         if target.is_empty() {
             return;
         }
-        // Read live address before locking `last_ext_src` (strict leaf lock) so late probes
-        // from a previous TV never overwrite the new TV's cached external source.
-        if !self.tv_address().trim().eq_ignore_ascii_case(target) {
+        // Check epoch + live address before locking `last_ext_src` (strict leaf lock) so late
+        // probes from a previous TV never overwrite the new TV's cached external source.
+        if self.device_epoch() != epoch || !self.tv_address().trim().eq_ignore_ascii_case(target) {
             return;
         }
         if let Ok(mut g) = self.last_ext_src.lock() {
@@ -105,14 +109,15 @@ impl DeviceController {
         })
     }
 
-    /// Clears per-device caches synchronously when `TvAddress` changes (pure leaf locks, UI-safe).
-    /// Unlike `reset_stale_connections()` (used on same-TV sleep/reconnect), this resets
-    /// `last_ext_src` and invalidates in-flight backlight probes for the old TV.
+    /// Clears per-device caches and bumps `device_epoch` synchronously when `TvAddress` changes
+    /// (pure leaf locks, UI-safe). Unlike `reset_stale_connections()` (used on same-TV sleep/reconnect),
+    /// this drops queued slider ops, cancels pending backlight syncs, resets `last_ext_src`,
+    /// and invalidates in-flight probes/writes for the old TV.
     pub fn on_address_changed(&self) {
         if let Ok(mut g) = self.last_ext_src.lock() {
             *g = None;
         }
-        self.daemon_hub.clear_cache_for_device_change();
+        self.daemon_hub.on_device_changed();
     }
 
     /// Resolves the target PC return source using `PcSource` (`Auto` follows the last observed
@@ -126,10 +131,15 @@ impl DeviceController {
         pc_src.resolve(self.last_external_source())
     }
 
-    /// Resolves the PC return source, probing `mitv.tvplayer.hdmi.last.source` once on the TV
-    /// if `PcSource::Auto` has not observed any external source yet (background thread safe).
-    pub fn resolve_pc_source_or_query(&self) -> SignalSource {
-        let (addr, pc_src, dp, h1, h2) = self
+    /// Resolves the PC return source bound strictly to `(addr, epoch)`, probing
+    /// `mitv.tvplayer.hdmi.last.source` once on `addr` if `PcSource::Auto` has no cached value.
+    /// Fails cleanly if `TvAddress` or `device_epoch` changed before or during the probe.
+    pub fn resolve_pc_source_or_query_at(
+        &self,
+        addr: &str,
+        epoch: u64,
+    ) -> Result<SignalSource, String> {
+        let (live_addr, pc_src, dp, h1, h2) = self
             .cfg
             .lock()
             .map(|c| {
@@ -141,22 +151,29 @@ impl DeviceController {
                     c.hdmi2_input,
                 )
             })
-            .unwrap_or_else(|_| (String::new(), PcSource::Auto, 29, 23, 24));
+            .map_err(|_| "无法读取信号源配置".to_string())?;
+        if self.device_epoch() != epoch || !live_addr.trim().eq_ignore_ascii_case(addr.trim()) {
+            return Err("电视地址已变更，请重新切换".to_string());
+        }
         if pc_src != PcSource::Auto {
-            return pc_src.resolve(None);
+            return Ok(pc_src.resolve(None));
         }
         if let Some(known) = self.last_external_source() {
-            return known;
+            return Ok(known);
         }
         let (_, out, _) =
-            self.shell_at(&addr, "settings get global mitv.tvplayer.hdmi.last.source", 1800);
+            self.shell_at(addr, "settings get global mitv.tvplayer.hdmi.last.source", 1800);
+        if self.device_epoch() != epoch || !self.tv_address().trim().eq_ignore_ascii_case(addr.trim())
+        {
+            return Err("电视地址已变更，请重新切换".to_string());
+        }
         if let Ok(id) = out.trim().parse::<i32>() {
             if let Some(src) = map_input_id_to_source(id, dp, h1, h2) {
-                self.remember_external_source_for(&addr, src);
-                return src;
+                self.remember_external_source_for(addr, epoch, src);
+                return Ok(src);
             }
         }
-        SignalSource::Dp
+        Ok(SignalSource::Dp)
     }
 
     pub fn set_keep_warm(self: &Arc<Self>, warm: bool) {
@@ -296,11 +313,6 @@ impl DeviceController {
         false
     }
 
-    pub fn ensure_connected(&self) -> bool {
-        let addr = self.tv_address();
-        self.test_connect(&addr)
-    }
-
     /// Drops zombie persistent ADB pipes (e.g. after PC sleep/resume or Wi-Fi drop)
     /// so subsequent commands reconnect cleanly without hanging on dead sockets.
     pub fn reset_stale_connections(&self) {
@@ -357,9 +369,14 @@ impl DeviceController {
 
     pub fn query_status(&self) -> DeviceStatus {
         let mut st = DeviceStatus::default();
+        let epoch = self.device_epoch();
         let addr = self.tv_address();
         if addr.trim().is_empty() || !self.test_connect(&addr) {
             return st;
+        }
+        if self.device_epoch() != epoch || !self.tv_address().trim().eq_ignore_ascii_case(addr.trim())
+        {
+            return DeviceStatus::default();
         }
         st.connected = true;
         self.ensure_jars_deployed();
@@ -369,8 +386,8 @@ impl DeviceController {
         // completed before commit.
         let bl_probe = self.daemon_hub.begin_backlight_probe();
 
-        // If daemon is already warm for this device, read BL & VOL in ~15ms!
-        let warm = self.daemon_hub.try_query_warm_status(&addr, bl_probe);
+        // If daemon is already warm for this `(addr, epoch)`, read BL & VOL in ~15ms (read-only).
+        let warm = self.daemon_hub.try_query_warm_status(&addr, epoch, bl_probe);
         if let Some(bl) = warm.backlight {
             st.backlight = Some(bl);
         }
@@ -378,6 +395,11 @@ impl DeviceController {
             st.volume = Some(vol);
         }
         let mut got_raw_bl = warm.got_raw_bl;
+
+        if self.device_epoch() != epoch || !self.tv_address().trim().eq_ignore_ascii_case(addr.trim())
+        {
+            return DeviceStatus::default();
+        }
 
         let cmd = Self::build_status_query_cmd(!got_raw_bl, st.volume.is_none());
 
@@ -390,7 +412,8 @@ impl DeviceController {
             }
             return st;
         }
-        if !self.tv_address().trim().eq_ignore_ascii_case(addr.trim()) {
+        if self.device_epoch() != epoch || !self.tv_address().trim().eq_ignore_ascii_case(addr.trim())
+        {
             return DeviceStatus::default();
         }
 
@@ -420,7 +443,7 @@ impl DeviceController {
 
         let last_ext = source::last_input(&out).and_then(|id| map_input_id_to_source(id, dp, h1, h2));
         if let Some(ext) = last_ext {
-            self.remember_external_source_for(&addr, ext);
+            self.remember_external_source_for(&addr, epoch, ext);
         }
 
         st.active_source = match parse_focus(&out) {
@@ -430,7 +453,12 @@ impl DeviceController {
         };
 
         // Rootless DDC/CI backlight readout fallback when TV is unrooted and displaying PC input
-        if !got_raw_bl && st.backlight.is_none() && st.active_source != SignalSource::TvSystem {
+        if !got_raw_bl
+            && st.backlight.is_none()
+            && st.active_source != SignalSource::TvSystem
+            && self.device_epoch() == epoch
+            && self.tv_address().trim().eq_ignore_ascii_case(addr.trim())
+        {
             let hint = self.tv_monitor_hint();
             if let Some(bl) = crate::ddc::get_brightness(&hint) {
                 st.backlight = self.daemon_hub.cache_backlight_if_fresh(bl, bl_probe);
@@ -568,8 +596,9 @@ mod tests {
     fn external_source_cache_is_isolated_per_tv_address_and_rejects_stale_updates() {
         let fake = Arc::new(FakeAdbTransport::new(vec![], vec![], vec![]));
         let dev = make_test_controller(fake);
+        let epoch_a = dev.device_epoch();
 
-        dev.remember_external_source_for("192.168.1.200:5555", SignalSource::Hdmi2);
+        dev.remember_external_source_for("192.168.1.200:5555", epoch_a, SignalSource::Hdmi2);
         assert_eq!(dev.resolve_pc_source(), SignalSource::Hdmi2);
 
         // Same-TV reconnect must keep the cached external source
@@ -582,12 +611,19 @@ mod tests {
             cfg.tv_address = "192.168.1.201:5555".to_string();
         }
         dev.on_address_changed();
+        let epoch_b = dev.device_epoch();
+        assert_ne!(epoch_a, epoch_b);
         assert_eq!(dev.resolve_pc_source(), SignalSource::Dp);
 
-        dev.remember_external_source_for("192.168.1.200:5555", SignalSource::Hdmi1);
+        // Stale epoch/address auto-return query must abort instead of cross-switching TV B
+        assert!(dev
+            .resolve_pc_source_or_query_at("192.168.1.200:5555", epoch_a)
+            .is_err());
+
+        dev.remember_external_source_for("192.168.1.200:5555", epoch_a, SignalSource::Hdmi1);
         assert_eq!(dev.resolve_pc_source(), SignalSource::Dp);
 
-        dev.remember_external_source_for("192.168.1.201:5555", SignalSource::Hdmi1);
+        dev.remember_external_source_for("192.168.1.201:5555", epoch_b, SignalSource::Hdmi1);
         assert_eq!(dev.resolve_pc_source(), SignalSource::Hdmi1);
     }
 

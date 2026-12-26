@@ -1,5 +1,5 @@
 use crate::adb::DeviceController;
-use crate::display::EdgeSide;
+use crate::display::{EdgeSide, SeamSegment};
 use crate::keymap::{KeyMap, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
 use crate::scrcpy_proto::ScrcpyControlClient;
 use std::sync::atomic::{
@@ -156,19 +156,15 @@ pub(super) struct EdgeRuntimeCfg {
     pub(super) side: EdgeSide,
     pub(super) seam: i32,
     pub(super) seam_span: (i32, i32),
-    pub(super) seam_segments: [(i32, i32); MAX_EDGE_SEAM_SEGMENTS],
+    pub(super) seam_segments: [SeamSegment; MAX_EDGE_SEAM_SEGMENTS],
     pub(super) seam_seg_len: usize,
     pub(super) is_ghost: bool,
     pub(super) tv_ghost_rect: Option<RECT>,
 }
 
 impl EdgeRuntimeCfg {
-    pub(super) fn segments(&self) -> &[(i32, i32)] {
-        if self.seam_seg_len > 0 {
-            &self.seam_segments[..self.seam_seg_len]
-        } else {
-            std::slice::from_ref(&self.seam_span)
-        }
+    pub(super) fn segments(&self) -> &[SeamSegment] {
+        &self.seam_segments[..self.seam_seg_len]
     }
 }
 

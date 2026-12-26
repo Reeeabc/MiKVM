@@ -428,10 +428,17 @@ fn ensure_connected_or_rediscover(
     cfg: &Arc<Mutex<AppConfig>>,
     dev: &Arc<DeviceController>,
     old_addr: &str,
-) -> bool {
-    if dev.ensure_connected() {
+) -> Option<(String, u64)> {
+    let initial_epoch = dev.device_epoch();
+    if dev.tv_address().trim().eq_ignore_ascii_case(old_addr.trim()) && dev.test_connect(old_addr)
+    {
         STARTUP_AUTO_SCAN_DONE.store(true, Ordering::Release);
-        return true;
+        if dev.device_epoch() == initial_epoch
+            && dev.tv_address().trim().eq_ignore_ascii_case(old_addr.trim())
+        {
+            return Some((old_addr.to_string(), initial_epoch));
+        }
+        return None;
     }
     if let Some(found) = rediscover_xiaomi_tv(dev, old_addr, || false) {
         STARTUP_AUTO_SCAN_DONE.store(true, Ordering::Release);
@@ -442,11 +449,13 @@ fn ensure_connected_or_rediscover(
                 0,
                 format_rediscover_notice(old_addr, &found.addr, &found.label),
             );
-            return true;
+            return Some((found.addr, dev.device_epoch()));
         }
-        return dev.ensure_connected();
+        // CAS failed (e.g. user manually changed TvAddress in Settings during scan): do not
+        // silently run the old action against a different TV.
+        return None;
     }
-    false
+    None
 }
 
 fn trigger_refresh(silent_if_connected: bool) {
@@ -515,11 +524,21 @@ fn handle_source_switch(explicit_src: Option<SignalSource>) {
             .unwrap_or_default();
         let mut confirmed = None;
         let result = (|| {
-            if !ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr) {
+            let Some((target_addr, epoch)) =
+                ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr)
+            else {
                 return Err(format!("无法连接到 {}", addr));
-            }
-            let src = explicit_src.unwrap_or_else(|| dev.resolve_pc_source_or_query());
+            };
+            let src = match explicit_src {
+                Some(s) => s,
+                None => dev.resolve_pc_source_or_query_at(&target_addr, epoch)?,
+            };
             let mut switch = |device: &str| {
+                if dev.device_epoch() != epoch
+                    || !device.trim().eq_ignore_ascii_case(target_addr.trim())
+                {
+                    return Err("电视地址已变更，请重新切换".into());
+                }
                 dev.switch_source(device, src)?;
                 confirmed = Some(src);
                 Ok(())
@@ -528,7 +547,7 @@ fn handle_source_switch(explicit_src: Option<SignalSource>) {
                 let params = starter.start_control_params();
                 TakeoverSession::run_start_control_blocking(params, Some(&mut switch))
             } else {
-                switch(&dev.tv_address())
+                switch(&target_addr)
             }
         })();
 
@@ -570,7 +589,7 @@ fn start_control_only() {
     };
 
     std::thread::spawn(move || {
-        if ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr) {
+        if ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr).is_some() {
             let params = starter.start_control_params();
             match TakeoverSession::run_start_control_blocking(params, None) {
                 Ok(()) => unsafe {

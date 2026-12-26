@@ -326,7 +326,8 @@ fn has_exact_title_tag(header: &str, target_tag: &str) -> bool {
 /// Extracts concise plain-text release notes for `target_tag` from GitHub's `releases.atom` feed
 /// (served from `github.com` frontend, unaffected by `api.github.com` anonymous rate limits).
 pub(super) fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Option<String> {
-    let mut matched_entry: Option<&str> = None;
+    let mut matched_by_href: Option<&str> = None;
+    let mut matched_by_title: Option<&str> = None;
 
     let mut rest = atom_xml;
     while let Some(start) = rest.find("<entry>") {
@@ -336,14 +337,21 @@ pub(super) fn extract_notes_from_atom(atom_xml: &str, target_tag: &str) -> Optio
         };
         let entry = &after_start[..end];
         let header = entry.split_once("<content").map(|(h, _)| h).unwrap_or(entry);
-        if has_exact_tag_href(header, target_tag) || has_exact_title_tag(header, target_tag) {
-            matched_entry = Some(entry);
+        if has_exact_tag_href(header, target_tag) {
+            matched_by_href = Some(entry);
             break;
+        }
+        // Only fall back to `<title>` matching when an entry carries no conflicting tag link.
+        if matched_by_title.is_none()
+            && !header.contains("/releases/tag/")
+            && has_exact_title_tag(header, target_tag)
+        {
+            matched_by_title = Some(entry);
         }
         rest = &after_start[end + "</entry>".len()..];
     }
 
-    let entry = matched_entry?;
+    let entry = matched_by_href.or(matched_by_title)?;
     let c_start = entry.find("<content")?;
     let after_open = &entry[c_start..];
     let gt = after_open.find('>')?;
@@ -445,6 +453,16 @@ mod tests {
             extract_notes_from_atom(older_first, "v2.3.10").as_deref(),
             Some("notes-2.3.10")
         );
+
+        // Another release whose <title> mimics target_tag must NOT beat the entry with exact tag href
+        let title_hijack = r#"<feed><entry><link href="https://github.com/Reeeabc/MiKVM/releases/tag/v2.3.2"/><title>v2.3.1</title><content type="html">&lt;p&gt;wrong-2.3.2&lt;/p&gt;</content></entry><entry><link href="https://github.com/Reeeabc/MiKVM/releases/tag/v2.3.1"/><title>Release 2.3.1</title><content type="html">&lt;p&gt;right-2.3.1&lt;/p&gt;</content></entry></feed>"#;
+        assert_eq!(
+            extract_notes_from_atom(title_hijack, "v2.3.1").as_deref(),
+            Some("right-2.3.1")
+        );
+        // Even if the real v2.3.1 entry is absent, an entry explicitly linked to v2.3.2 must not match v2.3.1
+        let wrong_tag_only = r#"<feed><entry><link href="https://github.com/Reeeabc/MiKVM/releases/tag/v2.3.2"/><title>v2.3.1</title><content type="html">&lt;p&gt;wrong-2.3.2&lt;/p&gt;</content></entry></feed>"#;
+        assert_eq!(extract_notes_from_atom(wrong_tag_only, "v2.3.1"), None);
     }
 
     #[test]

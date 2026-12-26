@@ -76,6 +76,13 @@ pub struct MonitorDesc {
     pub dpi_scale: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeamSegment {
+    pub start: i32,
+    pub end: i32,
+    pub seam: i32,
+}
+
 #[derive(Clone)]
 pub struct DisplayTopology {
     pub visible_pc_monitors: Vec<MonitorDesc>,
@@ -87,68 +94,71 @@ pub struct DisplayTopology {
     /// Shared overlap interval `(start, end)` bounding box along the axis parallel to the seam
     /// (`Y` for Left/Right, `X` for Top/Bottom).
     pub seam_span: (i32, i32),
-    /// Disjoint, sorted, non-empty overlap segments `(start, end)` along the seam axis.
-    /// Contiguous monitors merge into one segment; separated monitors keep their gap excluded.
-    pub seam_segments: Vec<(i32, i32)>,
+    /// Disjoint, sorted, non-empty overlap segments with each segment's exact monitor seam coord.
+    /// Contiguous monitors with identical `seam` merge; separated or offset monitors stay distinct.
+    pub seam_segments: Vec<SeamSegment>,
     pub return_cursor_pt: POINT,
     pub pc_fence_rect: Option<RECT>,
 }
 
-pub fn merge_seam_segments(mut segs: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
-    segs.retain(|&(s, e)| e > s);
-    segs.sort_unstable_by_key(|&(s, e)| (s, e));
-    let mut merged: Vec<(i32, i32)> = Vec::with_capacity(segs.len());
-    for (s, e) in segs {
+pub fn merge_seam_segments(mut segs: Vec<SeamSegment>) -> Vec<SeamSegment> {
+    segs.retain(|s| s.end > s.start);
+    segs.sort_unstable_by_key(|s| (s.start, s.end, s.seam));
+    let mut merged: Vec<SeamSegment> = Vec::with_capacity(segs.len());
+    for seg in segs {
         if let Some(last) = merged.last_mut() {
-            if s <= last.1 {
-                last.1 = last.1.max(e);
+            if seg.seam == last.seam && seg.start <= last.end {
+                last.end = last.end.max(seg.end);
                 continue;
             }
         }
-        merged.push((s, e));
+        merged.push(seg);
     }
     merged
 }
 
-/// Snaps `coord` onto the nearest valid integer point inside `segments` (each half-open `[s, e)`).
-pub fn snap_coord_to_segments(segments: &[(i32, i32)], coord: i32) -> i32 {
-    let mut best: Option<(i64, i32)> = None;
-    for &(s, e) in segments {
-        if e <= s {
+/// Snaps `coord` onto the nearest valid integer point inside `segments` (each half-open `[start, end)`),
+/// returning `(snapped_axis_coord, matched_seam_coord)`.
+pub fn snap_point_to_seam_segments(segments: &[SeamSegment], coord: i32) -> (i32, i32) {
+    let mut best: Option<(i64, i32, i32)> = None;
+    for seg in segments {
+        if seg.end <= seg.start {
             continue;
         }
-        let clamped = coord.clamp(s, e - 1);
+        let clamped = coord.clamp(seg.start, seg.end - 1);
         let dist = (coord as i64 - clamped as i64).abs();
-        if best.map(|(d, _)| dist < d).unwrap_or(true) {
-            best = Some((dist, clamped));
+        if best.map(|(d, _, _)| dist < d).unwrap_or(true) {
+            best = Some((dist, clamped, seg.seam));
         }
     }
-    best.map(|(_, c)| c).unwrap_or(coord)
+    best.map(|(_, c, seam)| (c, seam))
+        .unwrap_or((coord, segments.first().map(|s| s.seam).unwrap_or(0)))
 }
 
-fn map_ratio_to_segments(segments: &[(i32, i32)], ratio_10k: usize) -> i32 {
+fn map_ratio_to_segments(segments: &[SeamSegment], ratio_10k: usize) -> (i32, i32) {
     let ratio = (ratio_10k.min(10000) as f32) / 10000.0;
-    let first_start = segments.first().map(|&(s, _)| s).unwrap_or(0);
-    let last_end = segments.last().map(|&(_, e)| e).unwrap_or(first_start + 1);
+    let first_start = segments.first().map(|s| s.start).unwrap_or(0);
+    let last_end = segments.last().map(|s| s.end).unwrap_or(first_start + 1);
     let total_len = (last_end - first_start).max(1);
     let raw_pos = first_start + (total_len as f32 * ratio).round() as i32;
 
-    let mut best: Option<(i64, i32)> = None;
-    for &(s, e) in segments {
-        if e <= s {
+    let mut best: Option<(i64, i32, i32)> = None;
+    for seg in segments {
+        if seg.end <= seg.start {
             continue;
         }
-        let seg_len = (e - s).max(1);
+        let seg_len = (seg.end - seg.start).max(1);
         let margin = (seg_len / 4).min(8);
-        let lo = s + margin;
-        let hi = (e - margin).min(e - 1).max(lo);
+        let lo = seg.start + margin;
+        let hi = (seg.end - margin).min(seg.end - 1).max(lo);
         let clamped = raw_pos.clamp(lo, hi);
         let dist = (raw_pos as i64 - clamped as i64).abs();
-        if best.map(|(d, _)| dist < d).unwrap_or(true) {
-            best = Some((dist, clamped));
+        if best.map(|(d, _, _)| dist < d).unwrap_or(true) {
+            best = Some((dist, clamped, seg.seam));
         }
     }
-    best.map(|(_, c)| c).unwrap_or(raw_pos)
+    best.map(|(_, c, seam)| (c, seam))
+        .unwrap_or((raw_pos, segments.first().map(|s| s.seam).unwrap_or(0)))
 }
 
 impl DisplayTopology {
@@ -167,14 +177,23 @@ impl DisplayTopology {
         };
         let side = self.edge_side.unwrap_or(EdgeSide::Left);
         let fallback_seg = if self.seam_span.1 > self.seam_span.0 {
-            self.seam_span
+            SeamSegment {
+                start: self.seam_span.0,
+                end: self.seam_span.1,
+                seam: self.seam_coord,
+            }
         } else {
-            match side {
+            let (s, e) = match side {
                 EdgeSide::Left | EdgeSide::Right => (def_r.top, def_r.bottom),
                 EdgeSide::Top | EdgeSide::Bottom => (def_r.left, def_r.right),
+            };
+            SeamSegment {
+                start: s,
+                end: e,
+                seam: self.seam_coord,
             }
         };
-        let pos = if self.seam_segments.is_empty() {
+        let (pos, matched_seam) = if self.seam_segments.is_empty() {
             map_ratio_to_segments(&[fallback_seg], ratio_10k)
         } else {
             map_ratio_to_segments(&self.seam_segments, ratio_10k)
@@ -185,22 +204,22 @@ impl DisplayTopology {
             .iter()
             .find(|m| match side {
                 EdgeSide::Left => {
-                    (m.rect.left - self.seam_coord).abs() <= 4
+                    (m.rect.left - matched_seam).abs() <= 4
                         && pos >= m.rect.top
                         && pos < m.rect.bottom
                 }
                 EdgeSide::Right => {
-                    ((m.rect.right - 1) - self.seam_coord).abs() <= 4
+                    ((m.rect.right - 1) - matched_seam).abs() <= 4
                         && pos >= m.rect.top
                         && pos < m.rect.bottom
                 }
                 EdgeSide::Top => {
-                    (m.rect.top - self.seam_coord).abs() <= 4
+                    (m.rect.top - matched_seam).abs() <= 4
                         && pos >= m.rect.left
                         && pos < m.rect.right
                 }
                 EdgeSide::Bottom => {
-                    ((m.rect.bottom - 1) - self.seam_coord).abs() <= 4
+                    ((m.rect.bottom - 1) - matched_seam).abs() <= 4
                         && pos >= m.rect.left
                         && pos < m.rect.right
                 }
@@ -518,7 +537,7 @@ fn build_display_topology(
     let mut edge_trigger_is_ghost = false;
     let mut seam_coord = 0;
     let mut seam_span = (0, 0);
-    let mut seam_segments: Vec<(i32, i32)> = Vec::new();
+    let mut seam_segments: Vec<SeamSegment> = Vec::new();
     let mut return_cursor_pt = POINT { x: 100, y: 100 };
     let mut pc_fence_rect = None;
 
@@ -560,8 +579,16 @@ fn build_display_topology(
                 (pc, s)
             };
 
-            // Compute exact overlap intervals along the seam, preserving gaps between disjoint monitors.
-            let mut raw_segs: Vec<(i32, i32)> = Vec::new();
+            seam_coord = match side {
+                EdgeSide::Left => adj_pc.rect.left,
+                EdgeSide::Right => adj_pc.rect.right - 1,
+                EdgeSide::Top => adj_pc.rect.top,
+                EdgeSide::Bottom => adj_pc.rect.bottom - 1,
+            };
+
+            // Compute exact overlap intervals along the seam, preserving each monitor's exact seam
+            // coordinate (handles both gaps and 1..4px edge tolerances between adjacent PC monitors).
+            let mut raw_segs: Vec<SeamSegment> = Vec::new();
             if had_touching_seam {
                 for pc in &visible_pc_monitors {
                     let touches = match side {
@@ -581,23 +608,37 @@ fn build_display_topology(
                             (pc.rect.left.max(tv.rect.left), pc.rect.right.min(tv.rect.right))
                         }
                     };
+                    let pc_seam = match side {
+                        EdgeSide::Left => pc.rect.left,
+                        EdgeSide::Right => pc.rect.right - 1,
+                        EdgeSide::Top => pc.rect.top,
+                        EdgeSide::Bottom => pc.rect.bottom - 1,
+                    };
                     if ov_end > ov_start {
-                        raw_segs.push((ov_start, ov_end));
+                        raw_segs.push(SeamSegment {
+                            start: ov_start,
+                            end: ov_end,
+                            seam: pc_seam,
+                        });
                     }
                 }
             }
 
             seam_segments = merge_seam_segments(raw_segs);
             if seam_segments.is_empty() {
-                let fallback_seg = match side {
+                let (s, e) = match side {
                     EdgeSide::Left | EdgeSide::Right => (adj_pc.rect.top, adj_pc.rect.bottom),
                     EdgeSide::Top | EdgeSide::Bottom => (adj_pc.rect.left, adj_pc.rect.right),
                 };
-                seam_segments.push(fallback_seg);
+                seam_segments.push(SeamSegment {
+                    start: s,
+                    end: e,
+                    seam: seam_coord,
+                });
             }
             seam_span = (
-                seam_segments.first().map(|&(s, _)| s).unwrap_or(0),
-                seam_segments.last().map(|&(_, e)| e).unwrap_or(0),
+                seam_segments.first().map(|s| s.start).unwrap_or(0),
+                seam_segments.last().map(|s| s.end).unwrap_or(0),
             );
 
             edge_side = Some(side);
@@ -610,13 +651,6 @@ fn build_display_topology(
                 Some(adj_pc.rect)
             } else {
                 None
-            };
-
-            seam_coord = match side {
-                EdgeSide::Left => adj_pc.rect.left,
-                EdgeSide::Right => adj_pc.rect.right - 1,
-                EdgeSide::Top => adj_pc.rect.top,
-                EdgeSide::Bottom => adj_pc.rect.bottom - 1,
             };
         } else {
             // PC screen only / Duplicate / wireless TV with no active video path: no ghost screen
@@ -673,7 +707,11 @@ fn build_display_topology(
             edge_trigger_rect = Some(trig);
             seam_coord = seam;
             seam_span = span;
-            seam_segments = vec![span];
+            seam_segments = vec![SeamSegment {
+                start: span.0,
+                end: span.1,
+                seam,
+            }];
             return_cursor_pt = ret_pt;
         }
     }
@@ -1332,7 +1370,13 @@ mod tests {
             EdgeSide::Right,
         );
         assert_eq!(topo_v.edge_side, Some(EdgeSide::Right));
-        assert_eq!(topo_v.seam_segments, vec![(0, 1080), (1500, 2580)]);
+        assert_eq!(
+            topo_v.seam_segments,
+            vec![
+                SeamSegment { start: 0, end: 1080, seam: 1919 },
+                SeamSegment { start: 1500, end: 2580, seam: 1919 },
+            ]
+        );
         for ratio in (0..=10000).step_by(250) {
             let pt = topo_v.point_on_pc_edge(ratio);
             assert!(
@@ -1358,7 +1402,13 @@ mod tests {
             EdgeSide::Top,
         );
         assert_eq!(topo_h.edge_side, Some(EdgeSide::Top));
-        assert_eq!(topo_h.seam_segments, vec![(0, 1280), (1800, 3080)]);
+        assert_eq!(
+            topo_h.seam_segments,
+            vec![
+                SeamSegment { start: 0, end: 1280, seam: 2160 },
+                SeamSegment { start: 1800, end: 3080, seam: 2160 },
+            ]
+        );
         for ratio in (0..=10000).step_by(250) {
             let pt = topo_h.point_on_pc_edge(ratio);
             assert!(
@@ -1369,6 +1419,29 @@ mod tests {
                 pt.y
             );
         }
+
+        // Adjacent monitors offset by 4px within touch tolerance preserve distinct per-monitor seam coords
+        let pc_a = mon(3840, 0, 5760, 1080, false);
+        let pc_b = mon(3844, 1500, 5764, 2580, false);
+        let tv_left = mon(0, 0, 3840, 2580, false);
+        let topo_off = build_display_topology(
+            vec![pc_a.clone(), pc_b.clone()],
+            Some(tv_left),
+            EdgeSide::Left,
+        );
+        assert_eq!(
+            topo_off.seam_segments,
+            vec![
+                SeamSegment { start: 0, end: 1080, seam: 3840 },
+                SeamSegment { start: 1500, end: 2580, seam: 3844 },
+            ]
+        );
+        let (y_b, x_b) = snap_point_to_seam_segments(&topo_off.seam_segments, 1400);
+        assert_eq!((x_b, y_b), (3844, 1500));
+        assert!(rect_contains(&pc_b.rect, x_b, y_b));
+        let (y_a, x_a) = snap_point_to_seam_segments(&topo_off.seam_segments, 1200);
+        assert_eq!((x_a, y_a), (3840, 1079));
+        assert!(rect_contains(&pc_a.rect, x_a, y_a));
     }
 
     struct StubDisplayBackend {

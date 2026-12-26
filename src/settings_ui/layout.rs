@@ -330,6 +330,14 @@ mod tests {
             Ok(("192.168.1.50:5555".to_string(), 0, 300))
         );
         assert_eq!(
+            parse_save_inputs("[fe80::1]:5556", "120", "180"),
+            Ok(("[fe80::1]:5556".to_string(), 120, 180))
+        );
+        assert_eq!(
+            parse_save_inputs("[2001:db8::1]", "120", "180"),
+            Ok(("[2001:db8::1]:5555".to_string(), 120, 180))
+        );
+        assert_eq!(
             parse_save_inputs("   ", "120", "180"),
             Err("请输入有效的电视无线 ADB 地址")
         );

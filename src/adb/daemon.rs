@@ -6,7 +6,7 @@ use super::{DeviceController, MIN_BACKLIGHT};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -143,8 +143,15 @@ enum BacklightOp {
     Step(StepChain),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct DeviceTarget {
+    pub(super) addr: String,
+    pub(super) epoch: u64,
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 struct SliderQueue {
+    target: Option<DeviceTarget>,
     backlight_op: Option<BacklightOp>,
     volume: Option<i32>,
     sync_backlight: Option<i32>,
@@ -164,15 +171,28 @@ impl SliderQueue {
     fn runs_backlight(&self) -> bool {
         !self.stop_daemon && self.backlight_op.is_some()
     }
+
+    fn bind_target(&mut self, target: DeviceTarget) {
+        let mismatch = self.target.as_ref().is_some_and(|prev| {
+            prev.epoch != target.epoch || !prev.addr.eq_ignore_ascii_case(&target.addr)
+        });
+        if mismatch {
+            self.backlight_op = None;
+            self.volume = None;
+            self.sync_backlight = None;
+            self.warm = false;
+        }
+        self.target = Some(target);
+    }
 }
 
 fn compute_slider_idle_wait(
-    pending_bl_sync: Option<(i32, Instant)>,
+    pending_bl_sync_at: Option<Instant>,
     daemon_alive: bool,
     keep_warm: bool,
     last_activity: Instant,
 ) -> Duration {
-    if let Some((_, at)) = pending_bl_sync {
+    if let Some(at) = pending_bl_sync_at {
         let now = Instant::now();
         if now >= at {
             Duration::from_millis(1)
@@ -198,12 +218,13 @@ trait SliderBackend {
     fn now(&self) -> Instant {
         Instant::now()
     }
+    fn is_target_current(&self, target: &DeviceTarget) -> bool;
     fn clear_daemon(&mut self);
-    fn warm_daemon(&mut self);
-    fn read_backlight_fallback(&mut self) -> Option<i32>;
-    fn write_backlight(&mut self, val: i32) -> bool;
-    fn write_volume(&mut self, val: i32);
-    fn sync_backlight(&mut self, val: i32);
+    fn warm_daemon(&mut self, target: &DeviceTarget);
+    fn read_backlight_fallback(&mut self, target: &DeviceTarget) -> Option<i32>;
+    fn write_backlight(&mut self, target: &DeviceTarget, val: i32) -> bool;
+    fn write_volume(&mut self, target: &DeviceTarget, val: i32);
+    fn sync_backlight(&mut self, target: &DeviceTarget, val: i32);
 }
 
 /// Snapshot taken before a background hardware backlight readout (`query_status`).
@@ -395,8 +416,8 @@ impl BacklightCache {
 
 struct SliderLoopState {
     last_activity: Instant,
-    pending_bl_sync: Option<(i32, Instant)>,
-    last_bl_used_mtk: bool,
+    pending_bl_sync: Option<(i32, Instant, DeviceTarget)>,
+    last_bl_mtk_target: Option<DeviceTarget>,
 }
 
 impl SliderLoopState {
@@ -404,7 +425,7 @@ impl SliderLoopState {
         Self {
             last_activity: now,
             pending_bl_sync: None,
-            last_bl_used_mtk: false,
+            last_bl_mtk_target: None,
         }
     }
 
@@ -419,60 +440,88 @@ impl SliderLoopState {
         if task.stop_daemon {
             ops.clear_daemon();
             self.pending_bl_sync = None;
+            self.last_bl_mtk_target = None;
             return;
         }
 
-        if task.warm {
-            ops.warm_daemon();
+        // Drop any stale pending backlight sync immediately if its device target was superseded.
+        if let Some((_, _, ref sync_target)) = self.pending_bl_sync {
+            if !ops.is_target_current(sync_target) {
+                self.pending_bl_sync = None;
+                self.last_bl_mtk_target = None;
+            }
+        }
+
+        let task_target = task.target.unwrap_or_default();
+
+        if task.warm && ops.is_target_current(&task_target) {
+            ops.warm_daemon(&task_target);
             self.last_activity = ops.now();
         }
 
         if let Some(op) = task.backlight_op {
             cached_bl.mark_in_flight();
-            match op {
-                BacklightOp::Step(chain) => {
-                    if !cached_bl.is_superseded(task_abs_gen) {
-                        let fallback_cur = cached_bl
-                            .load()
-                            .or_else(|| ops.read_backlight_fallback())
-                            .unwrap_or(50);
-                        if let Some(next) =
-                            cached_bl.commit_worker_step(task_abs_gen, fallback_cur, chain)
-                        {
-                            self.last_bl_used_mtk = ops.write_backlight(next);
-                            if self.last_bl_used_mtk && !cached_bl.is_superseded(task_abs_gen) {
-                                self.pending_bl_sync = Some((
-                                    next,
-                                    ops.now() + Duration::from_millis(STEP_BL_SYNC_DELAY_MS),
-                                ));
-                            } else {
+            if ops.is_target_current(&task_target) {
+                match op {
+                    BacklightOp::Step(chain) => {
+                        if !cached_bl.is_superseded(task_abs_gen) {
+                            let fallback_cur = cached_bl
+                                .load()
+                                .or_else(|| ops.read_backlight_fallback(&task_target))
+                                .unwrap_or(50);
+                            if ops.is_target_current(&task_target) {
+                                if let Some(next) = cached_bl
+                                    .commit_worker_step(task_abs_gen, fallback_cur, chain)
+                                {
+                                    let used_mtk = ops.write_backlight(&task_target, next);
+                                    self.last_bl_mtk_target =
+                                        if used_mtk { Some(task_target.clone()) } else { None };
+                                    if used_mtk
+                                        && !cached_bl.is_superseded(task_abs_gen)
+                                        && ops.is_target_current(&task_target)
+                                    {
+                                        self.pending_bl_sync = Some((
+                                            next,
+                                            ops.now()
+                                                + Duration::from_millis(STEP_BL_SYNC_DELAY_MS),
+                                            task_target.clone(),
+                                        ));
+                                    } else {
+                                        self.pending_bl_sync = None;
+                                    }
+                                    self.last_activity = ops.now();
+                                }
+                            }
+                        }
+                    }
+                    BacklightOp::Set {
+                        value,
+                        schedule_sync,
+                    } => {
+                        if !cached_bl.is_superseded(task_abs_gen) {
+                            if !schedule_sync {
+                                // Cancel any stale hotkey-scheduled sync so an older level cannot overwrite a live drag.
                                 self.pending_bl_sync = None;
+                            }
+                            let used_mtk = ops.write_backlight(&task_target, value);
+                            self.last_bl_mtk_target =
+                                if used_mtk { Some(task_target.clone()) } else { None };
+                            if schedule_sync {
+                                if used_mtk
+                                    && !cached_bl.is_superseded(task_abs_gen)
+                                    && ops.is_target_current(&task_target)
+                                {
+                                    self.pending_bl_sync = Some((
+                                        value,
+                                        ops.now() + Duration::from_millis(STEP_BL_SYNC_DELAY_MS),
+                                        task_target.clone(),
+                                    ));
+                                } else {
+                                    self.pending_bl_sync = None;
+                                }
                             }
                             self.last_activity = ops.now();
                         }
-                    }
-                }
-                BacklightOp::Set {
-                    value,
-                    schedule_sync,
-                } => {
-                    if !cached_bl.is_superseded(task_abs_gen) {
-                        if !schedule_sync {
-                            // Cancel any stale hotkey-scheduled sync so an older level cannot overwrite a live drag.
-                            self.pending_bl_sync = None;
-                        }
-                        self.last_bl_used_mtk = ops.write_backlight(value);
-                        if schedule_sync {
-                            if self.last_bl_used_mtk && !cached_bl.is_superseded(task_abs_gen) {
-                                self.pending_bl_sync = Some((
-                                    value,
-                                    ops.now() + Duration::from_millis(STEP_BL_SYNC_DELAY_MS),
-                                ));
-                            } else {
-                                self.pending_bl_sync = None;
-                            }
-                        }
-                        self.last_activity = ops.now();
                     }
                 }
             }
@@ -480,21 +529,29 @@ impl SliderLoopState {
         }
 
         if let Some(v) = task.volume {
-            ops.write_volume(v);
-            self.last_activity = ops.now();
+            if ops.is_target_current(&task_target) {
+                ops.write_volume(&task_target, v);
+                self.last_activity = ops.now();
+            }
         }
 
         if let Some(v) = task.sync_backlight {
             self.pending_bl_sync = None;
-            if self.last_bl_used_mtk && !cached_bl.is_superseded(task_abs_gen) {
-                ops.sync_backlight(v);
+            if self.last_bl_mtk_target.as_ref() == Some(&task_target)
+                && !cached_bl.is_superseded(task_abs_gen)
+                && ops.is_target_current(&task_target)
+            {
+                ops.sync_backlight(&task_target, v);
             }
             self.last_activity = ops.now();
-        } else if let Some((v, at)) = self.pending_bl_sync {
-            if ops.now() >= at {
+        } else if let Some((v, at, sync_target)) = self.pending_bl_sync.clone() {
+            if !ops.is_target_current(&sync_target) {
                 self.pending_bl_sync = None;
-                if !cached_bl.is_busy() {
-                    ops.sync_backlight(v);
+                self.last_bl_mtk_target = None;
+            } else if ops.now() >= at {
+                self.pending_bl_sync = None;
+                if !cached_bl.is_busy() && ops.is_target_current(&sync_target) {
+                    ops.sync_backlight(&sync_target, v);
                     self.last_activity = ops.now();
                 }
             }
@@ -514,6 +571,7 @@ impl SliderLoopState {
 /// Encapsulates `MiTVDaemon.jar` process state, shadow kill handle (`daemon_child`),
 /// rootless backoff caches, and the coalescing backlight/volume worker queue.
 pub(super) struct DaemonSliderHub {
+    device_epoch: AtomicU64,
     daemon: Mutex<Option<DaemonProc>>,
     daemon_child: Mutex<Option<Arc<Mutex<Option<Child>>>>>,
     daemon_alive: AtomicBool,
@@ -554,6 +612,7 @@ fn clear_addr_backoff(slot: &Mutex<Option<(String, Instant)>>) {
 impl DaemonSliderHub {
     pub(super) fn new() -> Self {
         Self {
+            device_epoch: AtomicU64::new(1),
             daemon: Mutex::new(None),
             daemon_child: Mutex::new(None),
             daemon_alive: AtomicBool::new(false),
@@ -568,8 +627,39 @@ impl DaemonSliderHub {
         }
     }
 
-    pub(super) fn clear_cache_for_device_change(&self) {
+    pub(super) fn device_epoch(&self) -> u64 {
+        self.device_epoch.load(Ordering::Acquire)
+    }
+
+    fn capture_target(&self, dev: &DeviceController) -> DeviceTarget {
+        let addr = dev.tv_address().trim().to_string();
+        let epoch = self.device_epoch.load(Ordering::Acquire);
+        DeviceTarget { addr, epoch }
+    }
+
+    fn is_target_current(&self, dev: &DeviceController, target: &DeviceTarget) -> bool {
+        !target.addr.trim().is_empty()
+            && self.device_epoch.load(Ordering::Acquire) == target.epoch
+            && dev
+                .tv_address()
+                .trim()
+                .eq_ignore_ascii_case(target.addr.trim())
+    }
+
+    /// Synchronously invalidates old-device queued slider ops, pending syncs, and backlight cache
+    /// when `TvAddress` changes (pure leaf locks, safe on UI thread).
+    pub(super) fn on_device_changed(&self) {
+        self.device_epoch.fetch_add(1, Ordering::AcqRel);
         self.cached_bl.clear_for_device_change();
+        if let Ok(mut q) = self.queue.lock() {
+            *q = SliderQueue {
+                stop_daemon: true,
+                ..Default::default()
+            };
+            self.cv.notify_one();
+        } else {
+            self.cv.notify_one();
+        }
     }
 
     pub(super) fn begin_backlight_probe(&self) -> BacklightProbe {
@@ -652,14 +742,18 @@ impl DaemonSliderHub {
     }
 
     pub(super) fn set_keep_warm(dev: &Arc<DeviceController>, warm: bool) {
-        if warm {
+        let target = if warm {
             Self::ensure_worker(dev);
-        }
+            Some(dev.daemon_hub.capture_target(dev))
+        } else {
+            None
+        };
         // Always update `keep_warm` under `self.queue` lock before notifying `self.cv` so
         // `slider_worker_loop` can never observe `keep_warm == true` and then miss the wakeup.
         if let Ok(mut q) = dev.daemon_hub.queue.lock() {
             dev.daemon_hub.keep_warm.store(warm, Ordering::Release);
-            if warm {
+            if let Some(t) = target {
+                q.bind_target(t);
                 q.warm = true;
             }
             dev.daemon_hub.cv.notify_one();
@@ -672,7 +766,9 @@ impl DaemonSliderHub {
     pub(super) fn queue_backlight(dev: &Arc<DeviceController>, val: i32, commit_sync: bool) {
         let v = val.clamp(MIN_BACKLIGHT, 100);
         Self::ensure_worker(dev);
+        let target = dev.daemon_hub.capture_target(dev);
         if let Ok(mut q) = dev.daemon_hub.queue.lock() {
+            q.bind_target(target);
             q.backlight_op = Some(BacklightOp::Set {
                 value: v,
                 schedule_sync: false,
@@ -688,7 +784,9 @@ impl DaemonSliderHub {
     pub(super) fn queue_volume(dev: &Arc<DeviceController>, val: i32) {
         let v = val.clamp(0, 100);
         Self::ensure_worker(dev);
+        let target = dev.daemon_hub.capture_target(dev);
         if let Ok(mut q) = dev.daemon_hub.queue.lock() {
+            q.bind_target(target);
             q.volume = Some(v);
         }
         dev.daemon_hub.cv.notify_one();
@@ -699,7 +797,9 @@ impl DaemonSliderHub {
             return;
         }
         Self::ensure_worker(dev);
+        let target = dev.daemon_hub.capture_target(dev);
         if let Ok(mut q) = dev.daemon_hub.queue.lock() {
+            q.bind_target(target);
             let coalesced_set = match q.backlight_op {
                 Some(BacklightOp::Set { value, .. }) => {
                     let next = (value + delta).clamp(MIN_BACKLIGHT, 100);
@@ -728,12 +828,23 @@ impl DaemonSliderHub {
         dev.daemon_hub.cv.notify_one();
     }
 
-    /// Reads backlight & volume in ~15ms if `MiTVDaemon` is already warm for `addr`.
-    pub(super) fn try_query_warm_status(&self, addr: &str, probe: BacklightProbe) -> WarmStatus {
+    /// Read-only probe: reads backlight & volume in ~15ms if `MiTVDaemon` is already warm for
+    /// `(addr, epoch)`. Never shuts down a live daemon belonging to another device/epoch.
+    pub(super) fn try_query_warm_status(
+        &self,
+        addr: &str,
+        epoch: u64,
+        probe: BacklightProbe,
+    ) -> WarmStatus {
+        if self.device_epoch.load(Ordering::Acquire) != epoch {
+            return WarmStatus::default();
+        }
         let raw = if let Ok(mut g) = self.daemon.lock() {
             if let Some(ref mut d) = *g {
-                if !d.addr.eq_ignore_ascii_case(addr.trim()) {
-                    self.clear_daemon_locked(&mut g);
+                if self.device_epoch.load(Ordering::Acquire) != epoch
+                    || !d.addr.eq_ignore_ascii_case(addr.trim())
+                {
+                    // Stale/different-device probe must skip without disturbing the current TV's daemon.
                     None
                 } else if let Some(resp) = d.send_cmd("G") {
                     Some(parse_daemon_get_reply(&resp))
@@ -747,6 +858,9 @@ impl DaemonSliderHub {
         } else {
             None
         };
+        if self.device_epoch.load(Ordering::Acquire) != epoch {
+            return WarmStatus::default();
+        }
         match raw {
             Some((bl_raw, vol)) => {
                 let backlight = bl_raw.and_then(|b| self.cached_bl.store_probe_if_fresh(b, probe));
@@ -760,11 +874,19 @@ impl DaemonSliderHub {
         }
     }
 
-    fn start_daemon_locked(&self, dev: &DeviceController, guard: &mut Option<DaemonProc>) -> bool {
-        // Lock order preserved: `self.daemon` -> `cfg.lock()` via `dev.tv_address()`.
-        let addr = dev.tv_address();
+    fn start_daemon_locked(
+        &self,
+        dev: &DeviceController,
+        target: &DeviceTarget,
+        guard: &mut Option<DaemonProc>,
+    ) -> bool {
+        // Lock order preserved: `self.daemon` -> `cfg.lock()` via `is_target_current()`.
+        if !self.is_target_current(dev, target) {
+            return false;
+        }
+        let addr = target.addr.trim();
         if let Some(ref d) = *guard {
-            if d.is_running() && d.addr.eq_ignore_ascii_case(addr.trim()) {
+            if d.is_running() && d.addr.eq_ignore_ascii_case(addr) {
                 return true;
             }
         }
@@ -774,17 +896,20 @@ impl DaemonSliderHub {
         if !adb_path.exists() {
             return false;
         }
-        if self.is_backed_off(&addr, Instant::now()) {
+        if self.is_backed_off(addr, Instant::now()) {
             return false;
         }
-        if dev.transport.query_state(&addr, 600) != DeviceState::Device {
+        if dev.transport.query_state(addr, 600) != DeviceState::Device {
             return false;
         }
         dev.ensure_jars_deployed();
+        if !self.is_target_current(dev, target) {
+            return false;
+        }
         let mut child = match Command::new(adb_path)
             .args([
                 "-s",
-                &addr,
+                addr,
                 "shell",
                 "su 1000 -c 'CLASSPATH=/data/local/tmp/MiTVDaemon.jar /system/bin/app_process /data/local/tmp MiTVDaemon'",
             ])
@@ -835,10 +960,15 @@ impl DaemonSliderHub {
             .recv_timeout(Duration::from_millis(DAEMON_READY_TIMEOUT_MS))
             .unwrap_or_default();
         if ready_line.trim() == "READY" {
+            if !self.is_target_current(dev, target) {
+                drop(stdin);
+                kill_shared_child(&self.daemon_child);
+                return false;
+            }
             self.clear_backoff();
             self.daemon_fail_logged.store(false, Ordering::Relaxed);
             *guard = Some(DaemonProc {
-                addr: addr.trim().to_string(),
+                addr: addr.to_string(),
                 child: child_arc,
                 stdin,
                 lines_rx: rx,
@@ -848,24 +978,34 @@ impl DaemonSliderHub {
         } else {
             drop(stdin);
             kill_shared_child(&self.daemon_child);
-            // Negative-cache daemon unavailability for this device address so rootless sliders
-            // never re-spawn `su 1000` / wait READY timeout on every 35ms tick.
-            self.record_unavailable(&addr, Instant::now());
-            if !self.daemon_fail_logged.swap(true, Ordering::Relaxed) {
-                diag_log!(
-                    "ADB",
-                    "MiTVDaemon unavailable (rootless or failed), backing off {}s; first_line='{}'",
-                    DAEMON_FAIL_BACKOFF_SECS,
-                    ready_line.trim()
-                );
+            if self.is_target_current(dev, target) {
+                // Negative-cache daemon unavailability for this device address so rootless sliders
+                // never re-spawn `su 1000` / wait READY timeout on every 35ms tick.
+                self.record_unavailable(addr, Instant::now());
+                if !self.daemon_fail_logged.swap(true, Ordering::Relaxed) {
+                    diag_log!(
+                        "ADB",
+                        "MiTVDaemon unavailable (rootless or failed), backing off {}s; first_line='{}'",
+                        DAEMON_FAIL_BACKOFF_SECS,
+                        ready_line.trim()
+                    );
+                }
             }
             false
         }
     }
 
-    fn daemon_cmd(&self, dev: &DeviceController, cmd: &str) -> Option<String> {
+    fn daemon_cmd_for(
+        &self,
+        dev: &DeviceController,
+        target: &DeviceTarget,
+        cmd: &str,
+    ) -> Option<String> {
+        if !self.is_target_current(dev, target) {
+            return None;
+        }
         let mut guard = self.daemon.lock().ok()?;
-        if !self.start_daemon_locked(dev, &mut guard) {
+        if !self.start_daemon_locked(dev, target, &mut guard) {
             return None;
         }
         if let Some(ref mut d) = *guard {
@@ -873,9 +1013,9 @@ impl DaemonSliderHub {
                 return Some(resp);
             }
         }
-        // Retry once after restarting dead/timed-out pipe
+        // Retry once after restarting dead/timed-out pipe if target is still current
         self.clear_daemon_locked(&mut guard);
-        if self.start_daemon_locked(dev, &mut guard) {
+        if self.start_daemon_locked(dev, target, &mut guard) {
             if let Some(ref mut d) = *guard {
                 if let Some(resp) = d.send_cmd(cmd) {
                     return Some(resp);
@@ -886,23 +1026,30 @@ impl DaemonSliderHub {
         None
     }
 
-    /// Writes hardware backlight (1..=100). Returns `true` if written via TV-side MTK register
-    /// (requiring delayed system PQ settings sync), `false` if handled rootlessly via DDC/CI or failed.
-    fn write_backlight_fast(&self, dev: &DeviceController, v: i32) -> bool {
-        self.write_backlight_fast_with_ddc(dev, v, crate::ddc::set_brightness)
+    /// Writes hardware backlight (1..=100) for `target`. Returns `true` if written via TV-side MTK
+    /// register (requiring delayed system PQ settings sync), `false` if handled rootlessly via DDC/CI or failed.
+    fn write_backlight_fast(&self, dev: &DeviceController, target: &DeviceTarget, v: i32) -> bool {
+        self.write_backlight_fast_with_ddc(dev, target, v, crate::ddc::set_brightness)
     }
 
     fn write_backlight_fast_with_ddc(
         &self,
         dev: &DeviceController,
+        target: &DeviceTarget,
         v: i32,
         try_ddc: impl FnOnce(&str, i32) -> bool,
     ) -> bool {
         let v = v.clamp(MIN_BACKLIGHT, 100);
-        if let Some(resp) = self.daemon_cmd(dev, &format!("B {}", v)) {
+        if !self.is_target_current(dev, target) {
+            return false;
+        }
+        if let Some(resp) = self.daemon_cmd_for(dev, target, &format!("B {}", v)) {
             if resp.starts_with("OK") {
                 return true;
             }
+        }
+        if !self.is_target_current(dev, target) {
+            return false;
         }
         // Rootless DDC/CI path (instant hardware brightness on DP/HDMI without Root!)
         let hint = dev.tv_monitor_hint();
@@ -910,48 +1057,68 @@ impl DaemonSliderHub {
             return false;
         }
         // Fallback if MiTVDaemon & DDC/CI both unavailable (rooted MTK direct tool).
-        // Uses its own address-scoped backoff so a MiTVDaemon init failure never blocks MtkDirectTool,
-        // while rootless devices still skip repeated `su 1000` spawns on every 35ms slider tick.
-        let addr = dev.tv_address();
-        if !self.is_mtk_tool_backed_off(&addr, Instant::now()) && dev.test_connect(&addr) {
+        // Strictly bound to `target` (never re-reading live `tv_address()`), using its own
+        // address-scoped backoff so MiTVDaemon init failure never blocks MtkDirectTool.
+        let addr = target.addr.trim();
+        if self.is_target_current(dev, target)
+            && !self.is_mtk_tool_backed_off(addr, Instant::now())
+            && dev.test_connect(addr)
+            && self.is_target_current(dev, target)
+        {
             let cmd = format!(
                 "su 1000 -c 'CLASSPATH=/data/local/tmp/MtkDirectTool.jar /system/bin/app_process /data/local/tmp MtkDirectTool set g_disp__disp_back_light {} 3' >/dev/null 2>&1",
                 v
             );
-            let (rc, _, _) = dev.shell_at(&addr, &cmd, 3000);
+            let (rc, _, _) = dev.shell_at(addr, &cmd, 3000);
             if rc == 0 {
                 self.clear_mtk_tool_backoff();
                 return true;
             }
-            self.record_mtk_tool_unavailable(&addr, Instant::now());
+            if self.is_target_current(dev, target) {
+                self.record_mtk_tool_unavailable(addr, Instant::now());
+            }
         }
         false
     }
 
-    fn write_volume_fast(&self, dev: &DeviceController, v: i32) {
-        if let Some(resp) = self.daemon_cmd(dev, &format!("V {}", v)) {
+    fn write_volume_fast(&self, dev: &DeviceController, target: &DeviceTarget, v: i32) {
+        if !self.is_target_current(dev, target) {
+            return;
+        }
+        if let Some(resp) = self.daemon_cmd_for(dev, target, &format!("V {}", v)) {
             if resp.starts_with("OK") {
                 return;
             }
         }
-        // Fast rootless Binder fallback (~68ms, works without Root!)
+        if !self.is_target_current(dev, target) {
+            return;
+        }
+        // Fast rootless Binder fallback (~68ms, works without Root!), strictly bound to `target`.
+        let addr = target.addr.trim();
         let cmd = format!(
             "cmd media_session volume --stream 3 --set {} --show >/dev/null 2>&1",
             v
         );
-        let (code, _, _) = dev.shell(&cmd, 2000);
-        if code != 0 && dev.ensure_connected() {
-            let _ = dev.shell(&cmd, 2500);
+        let (code, _, _) = dev.shell_at(addr, &cmd, 2000);
+        if code != 0
+            && self.is_target_current(dev, target)
+            && dev.test_connect(addr)
+            && self.is_target_current(dev, target)
+        {
+            let _ = dev.shell_at(addr, &cmd, 2500);
         }
     }
 
-    fn sync_backlight_settings(&self, dev: &DeviceController, v: i32) {
+    fn sync_backlight_settings(&self, dev: &DeviceController, target: &DeviceTarget, v: i32) {
+        if !self.is_target_current(dev, target) {
+            return;
+        }
         let cmd = format!(
             "am broadcast -a com.xiaomi.mitv.action.PIC_MODE_CHANGED --ei picmode 7 >/dev/null 2>&1; \
              settings put global picture_backlight {0}; settings put global xiaomi_picture_backlight {0}",
             v
         );
-        let _ = dev.shell(&cmd, 3000);
+        let _ = dev.shell_at(target.addr.trim(), &cmd, 3000);
     }
 
     fn slider_worker_loop(&self, dev: &DeviceController) {
@@ -961,40 +1128,53 @@ impl DaemonSliderHub {
         }
 
         impl SliderBackend for LiveSliderBackend<'_> {
+            fn is_target_current(&self, target: &DeviceTarget) -> bool {
+                self.hub.is_target_current(self.dev, target)
+            }
+
             fn clear_daemon(&mut self) {
                 if let Ok(mut g) = self.hub.daemon.lock() {
                     self.hub.clear_daemon_locked(&mut g);
                 }
             }
 
-            fn warm_daemon(&mut self) {
+            fn warm_daemon(&mut self, target: &DeviceTarget) {
+                if !self.hub.is_target_current(self.dev, target) {
+                    return;
+                }
                 if let Ok(mut g) = self.hub.daemon.lock() {
                     if g.is_none() {
-                        let _ = self.hub.start_daemon_locked(self.dev, &mut g);
+                        let _ = self.hub.start_daemon_locked(self.dev, target, &mut g);
                     }
                 }
             }
 
-            fn read_backlight_fallback(&mut self) -> Option<i32> {
-                if let Some(resp) = self.hub.daemon_cmd(self.dev, "G") {
+            fn read_backlight_fallback(&mut self, target: &DeviceTarget) -> Option<i32> {
+                if !self.hub.is_target_current(self.dev, target) {
+                    return None;
+                }
+                if let Some(resp) = self.hub.daemon_cmd_for(self.dev, target, "G") {
                     if let (Some(bl), _) = parse_daemon_get_reply(&resp) {
                         return Some(bl);
                     }
+                }
+                if !self.hub.is_target_current(self.dev, target) {
+                    return None;
                 }
                 let hint = self.dev.tv_monitor_hint();
                 crate::ddc::get_brightness(&hint)
             }
 
-            fn write_backlight(&mut self, val: i32) -> bool {
-                self.hub.write_backlight_fast(self.dev, val)
+            fn write_backlight(&mut self, target: &DeviceTarget, val: i32) -> bool {
+                self.hub.write_backlight_fast(self.dev, target, val)
             }
 
-            fn write_volume(&mut self, val: i32) {
-                self.hub.write_volume_fast(self.dev, val);
+            fn write_volume(&mut self, target: &DeviceTarget, val: i32) {
+                self.hub.write_volume_fast(self.dev, target, val);
             }
 
-            fn sync_backlight(&mut self, val: i32) {
-                self.hub.sync_backlight_settings(self.dev, val);
+            fn sync_backlight(&mut self, target: &DeviceTarget, val: i32) {
+                self.hub.sync_backlight_settings(self.dev, target, val);
             }
         }
 
@@ -1009,7 +1189,7 @@ impl DaemonSliderHub {
                 };
                 if !q.has_work() {
                     let wait_dur = compute_slider_idle_wait(
-                        state.pending_bl_sync,
+                        state.pending_bl_sync.as_ref().map(|(_, at, _)| *at),
                         self.daemon_alive.load(Ordering::Acquire),
                         self.keep_warm.load(Ordering::Acquire),
                         state.last_activity,
@@ -1036,6 +1216,7 @@ mod tests {
 
     struct FakeSliderBackend {
         now: Instant,
+        current_target: Option<DeviceTarget>,
         write_bl_latency: Duration,
         mtk_mode: bool,
         fallback_bl: Option<i32>,
@@ -1053,6 +1234,7 @@ mod tests {
         fn new(now: Instant, mtk_mode: bool, fallback_bl: Option<i32>) -> Self {
             Self {
                 now,
+                current_target: None,
                 write_bl_latency: Duration::ZERO,
                 mtk_mode,
                 fallback_bl,
@@ -1072,20 +1254,25 @@ mod tests {
         fn now(&self) -> Instant {
             self.now
         }
+        fn is_target_current(&self, target: &DeviceTarget) -> bool {
+            self.current_target
+                .as_ref()
+                .is_none_or(|cur| cur == target)
+        }
         fn clear_daemon(&mut self) {
             self.clear_calls += 1;
         }
-        fn warm_daemon(&mut self) {
+        fn warm_daemon(&mut self, _target: &DeviceTarget) {
             self.warm_calls += 1;
         }
-        fn read_backlight_fallback(&mut self) -> Option<i32> {
+        fn read_backlight_fallback(&mut self, _target: &DeviceTarget) -> Option<i32> {
             self.fallback_reads += 1;
             if let Some(cb) = self.on_fallback_read.as_mut() {
                 cb();
             }
             self.fallback_bl
         }
-        fn write_backlight(&mut self, val: i32) -> bool {
+        fn write_backlight(&mut self, _target: &DeviceTarget, val: i32) -> bool {
             if let Some(cb) = self.on_write_bl.as_mut() {
                 cb(val);
             }
@@ -1093,10 +1280,10 @@ mod tests {
             self.now += self.write_bl_latency;
             self.mtk_mode
         }
-        fn write_volume(&mut self, val: i32) {
+        fn write_volume(&mut self, _target: &DeviceTarget, val: i32) {
             self.writes_vol.push(val);
         }
-        fn sync_backlight(&mut self, val: i32) {
+        fn sync_backlight(&mut self, _target: &DeviceTarget, val: i32) {
             self.syncs_bl.push(val);
         }
     }
@@ -1169,9 +1356,10 @@ mod tests {
         assert!(dev_ok
             .daemon_hub
             .is_backed_off("192.168.1.200:5555", now + Duration::from_secs(1)));
+        let target_ok = dev_ok.daemon_hub.capture_target(&dev_ok);
         assert!(dev_ok
             .daemon_hub
-            .write_backlight_fast_with_ddc(&dev_ok, 45, |_, _| false));
+            .write_backlight_fast_with_ddc(&dev_ok, &target_ok, 45, |_, _| false));
         let cmds = fake_ok.shell_cmds.lock().unwrap();
         assert_eq!(cmds.len(), 1);
         assert!(cmds[0].contains("MtkDirectTool set g_disp__disp_back_light 45 3"));
@@ -1186,18 +1374,137 @@ mod tests {
         dev_fail
             .daemon_hub
             .record_unavailable("192.168.1.200:5555", now);
+        let target_fail = dev_fail.daemon_hub.capture_target(&dev_fail);
         assert!(!dev_fail
             .daemon_hub
-            .write_backlight_fast_with_ddc(&dev_fail, 45, |_, _| false));
+            .write_backlight_fast_with_ddc(&dev_fail, &target_fail, 45, |_, _| false));
         assert!(!dev_fail
             .daemon_hub
-            .write_backlight_fast_with_ddc(&dev_fail, 50, |_, _| false));
+            .write_backlight_fast_with_ddc(&dev_fail, &target_fail, 50, |_, _| false));
         assert_eq!(fake_fail.shell_cmds.lock().unwrap().len(), 1);
 
         dev_fail.reset_stale_connections();
         assert!(!dev_fail
             .daemon_hub
             .is_mtk_tool_backed_off("192.168.1.200:5555", now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn address_change_blocks_pending_sync_inflight_fallback_and_stale_warm_probe_side_effects() {
+        // 1. Scheduled pending_bl_sync for TV A must NOT fire after switching to TV B.
+        let t0 = Instant::now();
+        let cached_bl = BacklightCache::new();
+        let keep_warm = AtomicBool::new(false);
+        let mut state = SliderLoopState::new(t0);
+        let target_a = DeviceTarget {
+            addr: "192.168.1.100:5555".to_string(),
+            epoch: 1,
+        };
+        let target_b = DeviceTarget {
+            addr: "192.168.1.200:5555".to_string(),
+            epoch: 2,
+        };
+        let mut ops = FakeSliderBackend::new(t0, true, Some(40));
+        ops.current_target = Some(target_a.clone());
+
+        cached_bl.record_user_step(None, true);
+        let gen1 = cached_bl.on_worker_dequeue(true);
+        state.run_task(
+            SliderQueue {
+                target: Some(target_a.clone()),
+                backlight_op: Some(BacklightOp::Step(StepChain::single(10))),
+                ..Default::default()
+            },
+            gen1,
+            &keep_warm,
+            &cached_bl,
+            &mut ops,
+        );
+        assert!(state.pending_bl_sync.is_some());
+
+        // Switch active TV to B before the 450ms sync deadline elapses.
+        ops.current_target = Some(target_b);
+        ops.now = t0 + Duration::from_millis(STEP_BL_SYNC_DELAY_MS + 10);
+        state.run_task(
+            SliderQueue::default(),
+            cached_bl.abs_gen(),
+            &keep_warm,
+            &cached_bl,
+            &mut ops,
+        );
+        assert!(ops.syncs_bl.is_empty());
+        assert_eq!(state.pending_bl_sync, None);
+
+        // 2. In-flight backlight write for TV A entering MtkDirectTool fallback after switching
+        //    to TV B must NEVER re-read TV B's address or send commands to TV B.
+        let fake = Arc::new(FakeAdbTransport::new(
+            vec![DeviceState::Device],
+            vec![],
+            vec![(0, "", "")],
+        ));
+        let dev = Arc::new(make_test_controller(Arc::clone(&fake)));
+        let stale_target_a = dev.daemon_hub.capture_target(&dev);
+        let dev_cb = Arc::clone(&dev);
+        let wrote = dev.daemon_hub.write_backlight_fast_with_ddc(
+            &dev,
+            &stale_target_a,
+            75,
+            move |_, _| {
+                // Simulate user switching TvAddress to TV B mid-operation
+                {
+                    let mut cfg = dev_cb.cfg.lock().unwrap();
+                    cfg.tv_address = "192.168.1.201:5555".to_string();
+                }
+                dev_cb.on_address_changed();
+                false
+            },
+        );
+        assert!(!wrote);
+        assert!(fake.shell_cmds.lock().unwrap().is_empty());
+
+        // 3. Stale read-only warm probe for old TV A must skip without shutting down TV B's daemon.
+        let mut sleeper = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 5",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn dummy daemon child");
+        let stdin = sleeper.stdin.take().unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let current_epoch = dev.daemon_hub.device_epoch();
+        {
+            let mut g = dev.daemon_hub.daemon.lock().unwrap();
+            *g = Some(DaemonProc {
+                addr: "192.168.1.201:5555".to_string(),
+                child: Arc::new(Mutex::new(Some(sleeper))),
+                stdin,
+                lines_rx: rx,
+            });
+            dev.daemon_hub.daemon_alive.store(true, Ordering::Release);
+        }
+        let probe = dev.daemon_hub.begin_backlight_probe();
+        // Old epoch / mismatched addr probe must leave TV B's daemon intact
+        assert_eq!(
+            dev.daemon_hub
+                .try_query_warm_status("192.168.1.200:5555", stale_target_a.epoch, probe),
+            WarmStatus::default()
+        );
+        assert_eq!(
+            dev.daemon_hub
+                .try_query_warm_status("192.168.1.200:5555", current_epoch, probe),
+            WarmStatus::default()
+        );
+        assert!(dev.daemon_hub.daemon.lock().unwrap().is_some());
+        assert!(dev.daemon_hub.daemon_alive.load(Ordering::Acquire));
+        // Clean up dummy sleeper child
+        dev.daemon_hub.stop_daemon_now();
     }
 
     #[test]
@@ -1370,7 +1677,7 @@ mod tests {
         assert_eq!(ops.writes_bl, vec![55]);
         assert!(ops.syncs_bl.is_empty());
         assert_eq!(
-            state.pending_bl_sync,
+            state.pending_bl_sync.as_ref().map(|(v, at, _)| (*v, *at)),
             Some((
                 55,
                 t_after_write + Duration::from_millis(STEP_BL_SYNC_DELAY_MS)
@@ -1496,7 +1803,11 @@ mod tests {
 
         // 7. stop_daemon clears pending_bl_sync and returns before executing remaining work.
         ops.mtk_mode = true;
-        state.pending_bl_sync = Some((90, t_idle + Duration::from_millis(100)));
+        state.pending_bl_sync = Some((
+            90,
+            t_idle + Duration::from_millis(100),
+            DeviceTarget::default(),
+        ));
         ops.now = t_idle + Duration::from_millis(10);
         state.run_task(
             SliderQueue {
@@ -1577,7 +1888,7 @@ mod tests {
         );
         assert_eq!(ops.writes_bl, vec![90]);
         assert_eq!(dev.daemon_hub.cached_bl.load(), Some(90));
-        assert_eq!(state.pending_bl_sync.map(|(v, _)| v), Some(90));
+        assert_eq!(state.pending_bl_sync.as_ref().map(|(v, _, _)| *v), Some(90));
         assert_eq!(
             dev.daemon_hub
                 .cache_backlight_if_fresh(30, probe_before_worker_commit),
@@ -1719,7 +2030,7 @@ mod tests {
         );
         assert_eq!(ops.writes_bl, vec![32, 37]);
         assert_eq!(dev.daemon_hub.cached_bl.load(), Some(37));
-        assert_eq!(state.pending_bl_sync.map(|(v, _)| v), Some(37));
+        assert_eq!(state.pending_bl_sync.as_ref().map(|(v, _, _)| *v), Some(37));
 
         // Case 2: Empty cache + slow fallback read (22); +5 arrives mid-fallback read.
         // Task 1 commits 32, task 2 reads 32 from cache (no second fallback read) and writes 37.
@@ -1757,7 +2068,7 @@ mod tests {
         assert_eq!(ops2.fallback_reads, 1);
         assert_eq!(ops2.writes_bl, vec![32, 37]);
         assert_eq!(dev2.daemon_hub.cached_bl.load(), Some(37));
-        assert_eq!(state2.pending_bl_sync.map(|(v, _)| v), Some(37));
+        assert_eq!(state2.pending_bl_sync.as_ref().map(|(v, _, _)| *v), Some(37));
     }
 
     #[test]

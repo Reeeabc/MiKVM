@@ -159,7 +159,9 @@ impl TakeoverSession {
         false
     }
 
-    pub fn sync_config(&mut self) {
+    /// Syncs runtime config into hooks/topology. Returns `true` if the active/recovering
+    /// session was stopped because `TvAddress` changed to a different TV.
+    pub fn sync_config(&mut self) -> bool {
         let (live_addr, edge_on, block_fs, res_pc, res_tv, keymap) = self
             .cfg
             .lock()
@@ -202,10 +204,23 @@ impl TakeoverSession {
                 live_addr
             );
             self.stop();
-            return;
+            return true;
         }
         if current_mode().is_session_active() {
             self.refresh_topology_and_reconcile();
+        }
+        false
+    }
+
+    fn handle_channel_dropped_before_ready(&mut self, was_recovering: bool) {
+        if was_recovering {
+            let next_gen = crate::next_nonzero_u32(&self.recovery_gen);
+            diag_log!("RESIL", "recovered channel dropped before ready; restarting recovery");
+            self.teardown_transport_keep_display(false);
+            self.starter()
+                .spawn_recovery_worker(next_gen, &[1000, 2000, 4000], true);
+        } else {
+            self.stop();
         }
     }
 
@@ -215,15 +230,7 @@ impl TakeoverSession {
         }
         let was_recovering = is_recovering();
         if !self.is_running() {
-            if was_recovering {
-                let next_gen = crate::next_nonzero_u32(&self.recovery_gen);
-                diag_log!("RESIL", "recovered channel dropped before ready; restarting recovery");
-                self.teardown_transport_keep_display(false);
-                self.starter()
-                    .spawn_recovery_worker(next_gen, &[1000, 2000, 4000], true);
-            } else {
-                self.stop();
-            }
+            self.handle_channel_dropped_before_ready(was_recovering);
             return;
         }
         self.active_tv_addr = self
@@ -235,9 +242,18 @@ impl TakeoverSession {
         clear_recovering_all();
         self.suspended_was_active = false;
         reset_dead_client_guard();
-        self.sync_config();
-        if !self.is_running() {
-            return;
+        let stopped_for_addr = self.sync_config();
+        match decide_after_ready_sync(stopped_for_addr, self.is_running(), was_recovering) {
+            ReadySyncAction::Continue => {}
+            ReadySyncAction::CancelledForAddressChange => return,
+            ReadySyncAction::RestartRecovery => {
+                self.handle_channel_dropped_before_ready(true);
+                return;
+            }
+            ReadySyncAction::StopSession => {
+                self.handle_channel_dropped_before_ready(false);
+                return;
+            }
         }
         let (target_mode, timer_act) = self.display.on_session_ready(prefer_standby);
         self.apply_display_timer(timer_act);
@@ -1027,6 +1043,30 @@ pub fn log_diag_snapshot_ui(payload: WPARAM) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadySyncAction {
+    Continue,
+    CancelledForAddressChange,
+    RestartRecovery,
+    StopSession,
+}
+
+fn decide_after_ready_sync(
+    stopped_for_addr: bool,
+    is_running: bool,
+    was_recovering: bool,
+) -> ReadySyncAction {
+    if stopped_for_addr {
+        ReadySyncAction::CancelledForAddressChange
+    } else if is_running {
+        ReadySyncAction::Continue
+    } else if was_recovering {
+        ReadySyncAction::RestartRecovery
+    } else {
+        ReadySyncAction::StopSession
+    }
+}
+
 fn should_stop_session_for_address_change(
     session_active: bool,
     recovering: bool,
@@ -1124,5 +1164,27 @@ mod tests {
             Some("sensor-gen2")
         );
         assert_eq!(*slot.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn ready_sync_distinguishes_address_cancel_from_unexpected_channel_drop() {
+        assert_eq!(
+            decide_after_ready_sync(true, false, true),
+            ReadySyncAction::CancelledForAddressChange
+        );
+        assert_eq!(
+            decide_after_ready_sync(false, true, true),
+            ReadySyncAction::Continue
+        );
+        // Channel dropped right after `clear_recovering_all()` during recovery: must restart recovery!
+        assert_eq!(
+            decide_after_ready_sync(false, false, true),
+            ReadySyncAction::RestartRecovery
+        );
+        // Channel dropped on non-recovery initial start: must call stop() to restore display layout!
+        assert_eq!(
+            decide_after_ready_sync(false, false, false),
+            ReadySyncAction::StopSession
+        );
     }
 }

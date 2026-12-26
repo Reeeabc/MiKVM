@@ -427,17 +427,32 @@ impl AppConfig {
         if s.is_empty() {
             return String::new();
         }
-        let (h, port_num) = if let Some((host, port)) = s.rsplit_once(':') {
-            let h = host.trim();
-            let p = port.trim();
-            let port_num = if p.is_empty() {
+        // Bracketed IPv6 syntax supported by ADB (`[fe80::1]:5555`, `[::1]`, `[fe80::1%eth0]:5555`).
+        if s.starts_with('[') {
+            let Some(close) = s.find(']') else {
+                return String::new();
+            };
+            let inner = s[1..close].trim();
+            if !is_valid_ipv6_inner(inner) {
+                return String::new();
+            }
+            let rest = s[close + 1..].trim();
+            let port_num = if rest.is_empty() {
                 5555u16
-            } else if p.bytes().all(|b| b.is_ascii_digit()) {
-                match p.parse::<u16>() {
-                    Ok(n) if n > 0 => n,
-                    _ => return String::new(),
+            } else if let Some(p) = rest.strip_prefix(':') {
+                match parse_valid_port(p.trim()) {
+                    Some(n) => n,
+                    None => return String::new(),
                 }
             } else {
+                return String::new();
+            };
+            return format!("[{}]:{}", inner, port_num);
+        }
+
+        let (h, port_num) = if let Some((host, port)) = s.rsplit_once(':') {
+            let h = host.trim();
+            let Some(port_num) = parse_valid_port(port.trim()) else {
                 return String::new();
             };
             (h, port_num)
@@ -449,6 +464,37 @@ impl AppConfig {
         }
         format!("{}:{}", h, port_num)
     }
+}
+
+fn parse_valid_port(p: &str) -> Option<u16> {
+    if p.is_empty() {
+        return Some(5555);
+    }
+    if !p.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    p.parse::<u16>().ok().filter(|&n| n > 0)
+}
+
+fn is_valid_ipv6_inner(inner: &str) -> bool {
+    let (ip_part, zone_opt) = match inner.split_once('%') {
+        Some((ip, zone)) => (ip, Some(zone)),
+        None => (inner, None),
+    };
+    if ip_part.parse::<std::net::Ipv6Addr>().is_err() {
+        return false;
+    }
+    if let Some(zone) = zone_opt {
+        if zone.is_empty()
+            || zone.len() > 64
+            || !zone
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_valid_tv_host(host: &str) -> bool {
@@ -712,7 +758,7 @@ pub fn resolve_asset_dir(base: &Path) -> PathBuf {
 }
 
 fn is_complete_scrcpy_dir(dir: &Path) -> bool {
-    dir.join("adb.exe").exists() && dir.join("scrcpy-server").exists()
+    dir.join("adb.exe").is_file() && dir.join("scrcpy-server").is_file()
 }
 
 fn resolve_scrcpy_dir_with_paths(base: &Path, path_dirs: &[PathBuf]) -> PathBuf {
@@ -722,9 +768,9 @@ fn resolve_scrcpy_dir_with_paths(base: &Path, path_dirs: &[PathBuf]) -> PathBuf 
         .and_then(|p| p.parent())
         .map(|p2| p2.join("scrcpy"));
 
-    // 1. Prefer a complete directory containing BOTH `adb.exe` and `scrcpy-server`
+    // 1. Prefer a complete directory containing BOTH `adb.exe` and `scrcpy-server` files
     //    (local -> dev parent -> system PATH), so a partial local `adb.exe`-only folder
-    //    never shadows a complete Scoop/Winget scrcpy suite in PATH.
+    //    or same-named subdirectory never shadows a complete Scoop/Winget scrcpy suite in PATH.
     if is_complete_scrcpy_dir(&direct) {
         return direct;
     }
@@ -740,16 +786,16 @@ fn resolve_scrcpy_dir_with_paths(base: &Path, path_dirs: &[PathBuf]) -> PathBuf 
     }
 
     // 2. Fallback for ADB-only installations (source switching without scrcpy-server)
-    if direct.join("adb.exe").exists() || direct.join("scrcpy.exe").exists() {
+    if direct.join("adb.exe").is_file() || direct.join("scrcpy.exe").is_file() {
         return direct;
     }
     if let Some(ref candidate) = dev_parent {
-        if candidate.join("adb.exe").exists() || candidate.join("scrcpy.exe").exists() {
+        if candidate.join("adb.exe").is_file() || candidate.join("scrcpy.exe").is_file() {
             return candidate.clone();
         }
     }
     for dir in path_dirs {
-        if dir.join("adb.exe").exists() {
+        if dir.join("adb.exe").is_file() {
             return dir.clone();
         }
     }
@@ -958,6 +1004,15 @@ mod tests {
         assert_eq!(AppConfig::normalize_address("192.168.1.200:"), "192.168.1.200:5555");
         assert_eq!(AppConfig::normalize_address("192.168.1.200:5556"), "192.168.1.200:5556");
         assert_eq!(AppConfig::normalize_address("my-tv.local"), "my-tv.local:5555");
+        assert_eq!(AppConfig::normalize_address("[::1]:5555"), "[::1]:5555");
+        assert_eq!(AppConfig::normalize_address("[fe80::1]:5556"), "[fe80::1]:5556");
+        assert_eq!(AppConfig::normalize_address("[fe80::1%eth0]:5555"), "[fe80::1%eth0]:5555");
+        assert_eq!(AppConfig::normalize_address("[2001:db8::1]"), "[2001:db8::1]:5555");
+        assert_eq!(AppConfig::normalize_address("[2001:db8::1]:"), "[2001:db8::1]:5555");
+        assert_eq!(AppConfig::normalize_address("[::1]:0"), "");
+        assert_eq!(AppConfig::normalize_address("[::1]:70000"), "");
+        assert_eq!(AppConfig::normalize_address("[::1]extra"), "");
+        assert_eq!(AppConfig::normalize_address("[not-ipv6]:5555"), "");
         assert_eq!(AppConfig::normalize_address("  "), "");
         assert_eq!(AppConfig::normalize_address(":"), "");
         assert_eq!(AppConfig::normalize_address("192.168.1.200:0"), "");
@@ -984,11 +1039,20 @@ mod tests {
         fs::create_dir_all(&local_scrcpy).unwrap();
         fs::create_dir_all(&path_suite).unwrap();
 
-        // Local has only adb.exe; PATH has complete adb.exe + scrcpy-server
-        fs::write(local_scrcpy.join("adb.exe"), b"adb").unwrap();
+        // Same-named subdirectories (`adb.exe/`, `scrcpy-server/`) must NOT count as executable files
+        fs::create_dir_all(local_scrcpy.join("adb.exe")).unwrap();
+        fs::create_dir_all(local_scrcpy.join("scrcpy-server")).unwrap();
         fs::write(path_suite.join("adb.exe"), b"adb").unwrap();
         fs::write(path_suite.join("scrcpy-server"), b"srv").unwrap();
+        assert_eq!(
+            resolve_scrcpy_dir_with_paths(&base, std::slice::from_ref(&path_suite)),
+            path_suite
+        );
+        fs::remove_dir_all(local_scrcpy.join("adb.exe")).unwrap();
+        fs::remove_dir_all(local_scrcpy.join("scrcpy-server")).unwrap();
 
+        // Local has only adb.exe file; PATH has complete adb.exe + scrcpy-server
+        fs::write(local_scrcpy.join("adb.exe"), b"adb").unwrap();
         assert_eq!(
             resolve_scrcpy_dir_with_paths(&base, std::slice::from_ref(&path_suite)),
             path_suite
