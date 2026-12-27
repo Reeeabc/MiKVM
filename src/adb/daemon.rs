@@ -2,8 +2,8 @@
 //! address-scoped rootless negative-cache backoff, and coalescing slider worker (`DaemonSliderHub`).
 
 use super::transport::{wait_child_bounded, DeviceState};
-use super::{DeviceController, MIN_BACKLIGHT};
-use std::io::{BufRead, BufReader, Write};
+use super::{DeviceController, SuMode, MIN_BACKLIGHT};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -67,6 +67,32 @@ fn kill_shared_child(slot: &Mutex<Option<Arc<Mutex<Option<Child>>>>>) {
             }
         }
     }
+}
+
+fn sanitize_log_snippet(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in text.chars() {
+        let c = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if c == ' ' {
+            if !out.is_empty() && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+        if out.chars().count() >= 200 {
+            break;
+        }
+    }
+    out.trim().to_string()
 }
 
 fn parse_daemon_get_reply(resp: &str) -> (Option<i32>, Option<i32>) {
@@ -828,19 +854,31 @@ impl DaemonSliderHub {
         dev.daemon_hub.cv.notify_one();
     }
 
-    /// Read-only probe: reads backlight & volume in ~15ms if `MiTVDaemon` is already warm for
-    /// `(addr, epoch)`. Never shuts down a live daemon belonging to another device/epoch.
-    pub(super) fn try_query_warm_status(
+    /// Prefer an existing daemon. On AOSP use a bounded G/Q session even on cold
+    /// refresh, since MtkDirectTool can hang. Never leave a new idle child behind.
+    pub(super) fn query_slider_status(
         &self,
+        dev: &DeviceController,
         addr: &str,
         epoch: u64,
         probe: BacklightProbe,
+        mode: SuMode,
     ) -> WarmStatus {
         if self.device_epoch.load(Ordering::Acquire) != epoch {
             return WarmStatus::default();
         }
         let raw = if let Ok(mut g) = self.daemon.lock() {
-            if let Some(ref mut d) = *g {
+            let cold = mode == SuMode::Aosp && !g.as_ref().is_some_and(DaemonProc::is_running);
+            if cold {
+                let target = DeviceTarget {
+                    addr: addr.trim().to_string(),
+                    epoch,
+                };
+                if !self.start_daemon_locked(dev, &target, &mut g) {
+                    return WarmStatus::default();
+                }
+            }
+            let result = if let Some(ref mut d) = *g {
                 if self.device_epoch.load(Ordering::Acquire) != epoch
                     || !d.addr.eq_ignore_ascii_case(addr.trim())
                 {
@@ -854,7 +892,11 @@ impl DaemonSliderHub {
                 }
             } else {
                 None
+            };
+            if cold && !self.keep_warm.load(Ordering::Acquire) {
+                self.clear_daemon_locked(&mut g);
             }
+            result
         } else {
             None
         };
@@ -899,6 +941,10 @@ impl DaemonSliderHub {
         if self.is_backed_off(addr, Instant::now()) {
             return false;
         }
+        let mode = dev.su_mode(addr, target.epoch);
+        let Some(launch) = mode.daemon_launch() else {
+            return false;
+        };
         if dev.transport.query_state(addr, 600) != DeviceState::Device {
             return false;
         }
@@ -907,15 +953,10 @@ impl DaemonSliderHub {
             return false;
         }
         let mut child = match Command::new(adb_path)
-            .args([
-                "-s",
-                addr,
-                "shell",
-                "su 1000 -c 'CLASSPATH=/data/local/tmp/MiTVDaemon.jar /system/bin/app_process /data/local/tmp MiTVDaemon'",
-            ])
+            .args(["-s", addr, "shell", &launch])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
         {
@@ -933,6 +974,7 @@ impl DaemonSliderHub {
             let _ = child.wait();
             return false;
         };
+        let stderr_raw = child.stderr.take();
 
         let (tx, rx) = mpsc::channel::<String>();
         std::thread::spawn(move || {
@@ -951,6 +993,31 @@ impl DaemonSliderHub {
             }
         });
 
+        let err_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (err_done_tx, err_done_rx) = mpsc::channel::<()>();
+        if let Some(mut stderr_pipe) = stderr_raw {
+            let err_buf_t = Arc::clone(&err_buf);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 256];
+                loop {
+                    match stderr_pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut buf) = err_buf_t.lock() {
+                                if buf.len() < 512 {
+                                    let take = (512 - buf.len()).min(n);
+                                    buf.extend_from_slice(&chunk[..take]);
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = err_done_tx.send(());
+            });
+        } else {
+            drop(err_done_tx);
+        }
+
         let child_arc = Arc::new(Mutex::new(Some(child)));
         if let Ok(mut ch) = self.daemon_child.lock() {
             *ch = Some(Arc::clone(&child_arc));
@@ -958,7 +1025,10 @@ impl DaemonSliderHub {
 
         let ready_line = rx
             .recv_timeout(Duration::from_millis(DAEMON_READY_TIMEOUT_MS))
-            .unwrap_or_default();
+            .unwrap_or_else(|err| match err {
+                mpsc::RecvTimeoutError::Timeout => "<timeout>".into(),
+                mpsc::RecvTimeoutError::Disconnected => "<eof>".into(),
+            });
         if ready_line.trim() == "READY" {
             if !self.is_target_current(dev, target) {
                 drop(stdin);
@@ -966,6 +1036,7 @@ impl DaemonSliderHub {
                 return false;
             }
             self.clear_backoff();
+            diag_log!("ADB", "MiTVDaemon READY su={:?}", mode);
             self.daemon_fail_logged.store(false, Ordering::Relaxed);
             *guard = Some(DaemonProc {
                 addr: addr.to_string(),
@@ -978,6 +1049,11 @@ impl DaemonSliderHub {
         } else {
             drop(stdin);
             kill_shared_child(&self.daemon_child);
+            let _ = err_done_rx.recv_timeout(Duration::from_millis(80));
+            let err_snip = err_buf
+                .lock()
+                .map(|b| sanitize_log_snippet(&b))
+                .unwrap_or_default();
             if self.is_target_current(dev, target) {
                 // Negative-cache daemon unavailability for this device address so rootless sliders
                 // never re-spawn `su 1000` / wait READY timeout on every 35ms tick.
@@ -985,9 +1061,11 @@ impl DaemonSliderHub {
                 if !self.daemon_fail_logged.swap(true, Ordering::Relaxed) {
                     diag_log!(
                         "ADB",
-                        "MiTVDaemon unavailable (rootless or failed), backing off {}s; first_line='{}'",
+                        "MiTVDaemon unavailable su={:?}, backing off {}s; first_line='{}' stderr='{}'",
+                        mode,
                         DAEMON_FAIL_BACKOFF_SECS,
-                        ready_line.trim()
+                        ready_line.trim(),
+                        err_snip
                     );
                 }
             }
@@ -1062,6 +1140,7 @@ impl DaemonSliderHub {
         let addr = target.addr.trim();
         if self.is_target_current(dev, target)
             && !self.is_mtk_tool_backed_off(addr, Instant::now())
+            && dev.su_mode(addr, target.epoch) == SuMode::Legacy
             && dev.test_connect(addr)
             && self.is_target_current(dev, target)
         {
@@ -1096,16 +1175,26 @@ impl DaemonSliderHub {
         // Fast rootless Binder fallback (~68ms, works without Root!), strictly bound to `target`.
         let addr = target.addr.trim();
         let cmd = format!(
-            "cmd media_session volume --stream 3 --set {} --show >/dev/null 2>&1",
+            "cmd media_session volume --stream 3 --set {} --show",
             v
         );
-        let (code, _, _) = dev.shell_at(addr, &cmd, 2000);
+        let (mut code, mut out, mut err) = dev.shell_at(addr, &cmd, 2000);
         if code != 0
             && self.is_target_current(dev, target)
             && dev.test_connect(addr)
             && self.is_target_current(dev, target)
         {
-            let _ = dev.shell_at(addr, &cmd, 2500);
+            (code, out, err) = dev.shell_at(addr, &cmd, 2500);
+        }
+        if code != 0 && self.is_target_current(dev, target) {
+            diag_log!(
+                "ADB",
+                "volume fallback failed v={} rc={} out='{}' err='{}'",
+                v,
+                code,
+                sanitize_log_snippet(out.as_bytes()),
+                sanitize_log_snippet(err.as_bytes()),
+            );
         }
     }
 
@@ -1341,13 +1430,69 @@ mod tests {
     }
 
     #[test]
-    fn daemon_backoff_does_not_block_mtk_direct_tool_fallback_and_rootless_still_backs_off() {
+    fn sanitize_log_snippet_collapses_newlines_and_caps_length() {
+        assert_eq!(
+            sanitize_log_snippet(b"su: failed to exec -c:\r\n  Permission\tdenied\0\n"),
+            "su: failed to exec -c: Permission denied"
+        );
+        let long = "x".repeat(300);
+        assert_eq!(sanitize_log_snippet(long.as_bytes()).len(), 200);
+    }
+
+    #[test]
+    fn rootless_sliders_keep_ddc_and_media_session_without_repeated_su() {
+        let fake = Arc::new(FakeAdbTransport::new(
+            vec![],
+            vec![],
+            vec![(127, "", "su: not found"), (0, "", "")],
+        ));
+        let dev = make_test_controller(Arc::clone(&fake));
+        let hub = &dev.daemon_hub;
+        let target = hub.capture_target(&dev);
+        for _ in 0..2 {
+            assert_eq!(dev.su_mode(&target.addr, target.epoch), SuMode::Unavailable);
+        }
+        let mut written = None;
+        assert!(!hub.write_backlight_fast_with_ddc(&dev, &target, 51, |_, v| {
+            written = Some(v);
+            true
+        }));
+        assert_eq!(written, Some(51));
+        hub.write_volume_fast(&dev, &target, 17);
+        let cmds = fake.shell_cmds.lock().unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert!(cmds[1].contains("cmd media_session volume --stream 3 --set 17"));
+    }
+
+    #[test]
+    fn aosp_failed_daemon_never_starts_standalone_mtk_writer() {
+        let fake = Arc::new(FakeAdbTransport::new(
+            vec![DeviceState::Device],
+            vec![],
+            vec![
+                (1, "", "su: failed to exec -c: Permission denied"),
+                (0, "uid=1000(system) gid=1000(system)", ""),
+            ],
+        ));
+        let dev = make_test_controller(Arc::clone(&fake));
+        let target = dev.daemon_hub.capture_target(&dev);
+        dev.daemon_hub.record_unavailable(&target.addr, Instant::now());
+        for v in [20, 21] {
+            assert!(!dev.daemon_hub.write_backlight_fast_with_ddc(&dev, &target, v, |_, _| false));
+        }
+        let cmds = fake.shell_cmds.lock().unwrap();
+        assert!(!cmds.iter().any(|cmd| cmd.contains("MtkDirectTool set")));
+        assert_eq!(cmds.len(), 2);
+    }
+
+    #[test]
+    fn legacy_mtk_tool_backoff_is_independent_of_daemon_backoff() {
         let now = Instant::now();
         // 1. Daemon startup failure triggers daemon_backoff, yet MtkDirectTool write still succeeds.
         let fake_ok = Arc::new(FakeAdbTransport::new(
             vec![DeviceState::Device],
             vec![],
-            vec![(0, "", "")],
+            vec![(0, "uid=1000(system)", ""), (0, "", "")],
         ));
         let dev_ok = make_test_controller(Arc::clone(&fake_ok));
         dev_ok
@@ -1361,14 +1506,15 @@ mod tests {
             .daemon_hub
             .write_backlight_fast_with_ddc(&dev_ok, &target_ok, 45, |_, _| false));
         let cmds = fake_ok.shell_cmds.lock().unwrap();
-        assert_eq!(cmds.len(), 1);
-        assert!(cmds[0].contains("MtkDirectTool set g_disp__disp_back_light 45 3"));
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0], "su 1000 -c 'id'");
+        assert!(cmds[1].contains("MtkDirectTool set g_disp__disp_back_light 45 3"));
 
-        // 2. On a rootless TV where MtkDirectTool also fails, its own backoff prevents repeated drags.
+        // 2. A legacy TV with a broken tool still backs off independently of the daemon.
         let fake_fail = Arc::new(FakeAdbTransport::new(
             vec![DeviceState::Device, DeviceState::Device],
             vec![],
-            vec![(1, "", "su: not found")],
+            vec![(0, "uid=1000(system)", ""), (1, "", "MTK unavailable")],
         ));
         let dev_fail = make_test_controller(Arc::clone(&fake_fail));
         dev_fail
@@ -1381,7 +1527,7 @@ mod tests {
         assert!(!dev_fail
             .daemon_hub
             .write_backlight_fast_with_ddc(&dev_fail, &target_fail, 50, |_, _| false));
-        assert_eq!(fake_fail.shell_cmds.lock().unwrap().len(), 1);
+        assert_eq!(fake_fail.shell_cmds.lock().unwrap().len(), 2);
 
         dev_fail.reset_stale_connections();
         assert!(!dev_fail
@@ -1493,12 +1639,12 @@ mod tests {
         // Old epoch / mismatched addr probe must leave TV B's daemon intact
         assert_eq!(
             dev.daemon_hub
-                .try_query_warm_status("192.168.1.200:5555", stale_target_a.epoch, probe),
+                .query_slider_status(&dev, "192.168.1.200:5555", stale_target_a.epoch, probe, SuMode::Aosp),
             WarmStatus::default()
         );
         assert_eq!(
             dev.daemon_hub
-                .try_query_warm_status("192.168.1.200:5555", current_epoch, probe),
+                .query_slider_status(&dev, "192.168.1.200:5555", current_epoch, probe, SuMode::Aosp),
             WarmStatus::default()
         );
         assert!(dev.daemon_hub.daemon.lock().unwrap().is_some());

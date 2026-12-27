@@ -6,6 +6,7 @@ mod daemon;
 mod deploy;
 mod shell;
 mod source;
+mod su;
 mod transport;
 
 pub(crate) use source::{parse_focus, Focus, FOCUS_PROBE};
@@ -14,6 +15,7 @@ use crate::config::{AppConfig, DeviceStatus, PcSource, SignalSource};
 use daemon::DaemonSliderHub;
 use deploy::JarDeployer;
 use shell::FastShellHub;
+use su::{SuCache, SuMode};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +31,7 @@ pub struct DeviceController {
     jars: JarDeployer,
     shell_hub: FastShellHub,
     daemon_hub: DaemonSliderHub,
+    su: SuCache,
     last_ext_src: Mutex<Option<(String, SignalSource)>>,
 }
 
@@ -70,6 +73,7 @@ impl DeviceController {
             jars: JarDeployer::new(assets_dir),
             shell_hub: FastShellHub::new(),
             daemon_hub: DaemonSliderHub::new(),
+            su: SuCache::default(),
             last_ext_src: Mutex::new(None),
         }
     }
@@ -200,6 +204,15 @@ impl DeviceController {
         &self.adb_path
     }
 
+    pub(crate) fn system_edge_cmd(&self, addr: &str, side: &str) -> Option<String> {
+        let epoch = self.device_epoch();
+        let inner = format!(
+            "CLASSPATH=/data/local/tmp/MiTVEdge.jar /system/bin/app_process /data/local/tmp MiTVEdge {}",
+            side
+        );
+        self.su_mode(addr, epoch).wrap_system_cmd(&inner)
+    }
+
     pub(crate) fn tv_address(&self) -> String {
         self.cfg.lock().map(|c| c.tv_address.clone()).unwrap_or_default()
     }
@@ -319,6 +332,7 @@ impl DeviceController {
         self.shell_hub.stop_sync();
         self.jars.reset();
         self.daemon_hub.reset_and_stop();
+        self.su.clear();
     }
 
     /// Forces a fresh wireless ADB session: if `get-state` is not `device`, runs `adb disconnect`
@@ -386,8 +400,8 @@ impl DeviceController {
         // completed before commit.
         let bl_probe = self.daemon_hub.begin_backlight_probe();
 
-        // If daemon is already warm for this `(addr, epoch)`, read BL & VOL in ~15ms (read-only).
-        let warm = self.daemon_hub.try_query_warm_status(&addr, epoch, bl_probe);
+        let mode = self.su_mode(&addr, epoch);
+        let warm = self.daemon_hub.query_slider_status(self, &addr, epoch, bl_probe, mode);
         if let Some(bl) = warm.backlight {
             st.backlight = Some(bl);
         }
@@ -401,7 +415,9 @@ impl DeviceController {
             return DeviceStatus::default();
         }
 
-        let cmd = Self::build_status_query_cmd(!got_raw_bl, st.volume.is_none());
+        // On userdebug the standalone MTK reader can hang indefinitely (issue #3).
+        let use_mtk = !got_raw_bl && mode == SuMode::Legacy;
+        let cmd = Self::build_status_query_cmd(use_mtk, st.volume.is_none());
 
         let (rc, out, err) = self.shell_at(&addr, &cmd, 4500);
         if rc != 0 {
@@ -560,11 +576,33 @@ mod tests {
     }
 
     #[test]
+    fn userdebug_status_skips_hanging_mtk_tool_and_keeps_volume() {
+        let fake = Arc::new(FakeAdbTransport::new(
+            vec![DeviceState::Device],
+            vec![],
+            vec![
+                (0, "", ""), // JAR inventory
+                (1, "", "su: failed to exec -c: Permission denied"),
+                (0, "uid=1000(system) gid=1000(system)", ""),
+                (0, "VOL=20\n", ""),
+            ],
+        ));
+        let dev = make_test_controller(Arc::clone(&fake));
+        let st = dev.query_status();
+        let cmds = fake.shell_cmds.lock().unwrap();
+        assert!(!cmds.iter().any(|cmd| cmd.contains("MtkDirectTool get")));
+        assert_eq!(cmds[1], "su 1000 -c 'id'");
+        assert_eq!(cmds[2], "su 1000 sh -c 'id'");
+        assert_eq!(st.volume, Some(20));
+        assert!(st.connected);
+    }
+
+    #[test]
     fn query_status_clears_connected_when_live_shell_fails_on_stale_cache() {
         let fake = Arc::new(FakeAdbTransport::new(
             vec![DeviceState::Device],
             vec![],
-            vec![(-1, "", "timeout")],
+            vec![(0, "", ""), (127, "", "su: not found"), (-1, "", "timeout")],
         ));
         let dev = make_test_controller(fake);
         let st = dev.query_status();

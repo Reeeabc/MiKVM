@@ -129,12 +129,10 @@ impl TvEdgeSensor {
                 Some(s)
             }
             None => {
-                // 2. Fallback to rooted uid 1000 system overlay
-                let rooted_cmd = format!(
-                    "su 1000 -c 'CLASSPATH=/data/local/tmp/MiTVEdge.jar /system/bin/app_process /data/local/tmp MiTVEdge {}'",
-                    initial_side
-                );
-                let res = Self::spawn_attempt(adb_path, addr, &rooted_cmd);
+                // 2. Fallback to rooted uid 1000 system overlay (auto-detects Legacy vs AOSP su)
+                let res = dev
+                    .system_edge_cmd(addr, initial_side)
+                    .and_then(|rooted_cmd| Self::spawn_attempt(adb_path, addr, &rooted_cmd));
                 if res.is_some() {
                     diag_log!(
                         "EDGE",

@@ -70,7 +70,7 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows unit tests (146) + serial Win32 desktop integration tests (3), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
+│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows unit tests (154) + serial Win32 desktop integration tests (3), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
 ├── tests/
 │   └── win32_integration.rs       # Independent serial opt-in (#[ignore]) Win32 desktop integration suite (--ignored --test-threads=1): real clipboard privacy filtering (with non-plain clipboard clobber guard), real MiKVM.exe apply_update.ps1 ready-handshake E2E (25s bounded timeout), and WH_KEYBOARD_LL + SendInput smoke test
 └── src/
@@ -81,13 +81,14 @@ MiKVM/
     ├── ddc.rs                     # Optional DDC/CI VCP 0x10 fallback via dynamic dxva2.dll (DDC-capable monitors only; 27U MT9655 lacks DDC/CI)
     ├── lan_scan.rs                # Concurrent /24 LAN port-5555 ADB scanner via dynamic iphlpapi.dll + 24-byte ADB CNXN check + single-flight CAS rediscovery
     ├── adb_proto.rs               # Direct TCP client for local ADB server (127.0.0.1:5037: get-state, connect, disconnect, shell,v2 with total cap)
-    ├── adb.rs                     # Deep DeviceController facade (7 cohesive fields, centralized adb_path() accessor, handshake/status/MIN_BACKLIGHT=1)
+    ├── adb.rs                     # Deep DeviceController facade (8 cohesive fields, centralized adb_path() accessor, handshake/status/MIN_BACKLIGHT=1)
     ├── adb/                       # Private ADB ownership hubs & adapters
     │   ├── transport.rs           # Internal AdbTransport seam (LiveAdbTransport: 5037 direct + Stdio::null start-server + bounded adb.exe; FakeAdbTransport)
     │   ├── shell.rs               # FastShellHub: persistent adb shell, TrackedChild shadow kill handle, 1.2s Condvar stdin write watchdog
-    │   ├── daemon.rs              # DaemonSliderHub: on-demand MiTVDaemon, shadow daemon_child kill handle, address-scoped backoff, coalescing slider worker
+    │   ├── daemon.rs              # DaemonSliderHub: on-demand MiTVDaemon (stderr capture on failure), shadow daemon_child kill handle, address-scoped backoff, coalescing slider worker
     │   ├── deploy.rs              # JarDeployer: bounded, size-checked staging for the 3 active helper JARs and scrcpy-server
-    │   └── source.rs              # One-shot input switch and bounded live focus verification (`parse_focus`)
+    │   ├── source.rs              # One-shot input switch and bounded live focus verification (`parse_focus`)
+    │   └── su.rs                  # Read-only SU syntax detector (`Legacy` `su 1000 -c` vs `Aosp` `su 1000 sh -c` vs `Unavailable`) cached per `(addr, epoch)`
     ├── update/                    # On-demand manual update checker & verified atomic self-updater
     │   ├── mod.rs                 # Public update entrypoints & check_latest_release orchestration
     │   ├── http.rs                # Dynamically loaded System32 winhttp.dll client with strict trusted-GitHub redirect validation

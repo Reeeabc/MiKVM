@@ -303,6 +303,7 @@ pub(crate) struct RawTarget {
     pub(crate) source_key: (u32, i32, u32),
     pub(crate) friendly_name: String,
     pub(crate) edid_mfg: u16,
+    pub(crate) edid_product: u16,
     pub(crate) is_internal: bool,
     pub(crate) rect: RECT,
 }
@@ -379,6 +380,7 @@ fn query_active_targets() -> Vec<RawTarget> {
                 source_key,
                 friendly_name,
                 edid_mfg: tgt_name.edidManufactureId,
+                edid_product: tgt_name.edidProductCodeId,
                 is_internal: is_internal_tech(p.targetInfo.outputTechnology),
                 rect,
             });
@@ -445,11 +447,26 @@ fn classify_tv_targets(raw: &[RawTarget], tv_hint: &str) -> Vec<bool> {
 /// and Second-screen-only topologies (used by rootless DDC/CI brightness control).
 pub fn find_tv_monitor_rect(tv_hint: &str) -> Option<RECT> {
     let raw = query_active_targets();
-    let flags = classify_tv_targets(&raw, tv_hint);
-    raw.iter()
-        .enumerate()
-        .find(|(i, _)| flags[*i])
-        .map(|(_, t)| t.rect)
+    ddc_target_rect(&raw, tv_hint)
+}
+
+fn ddc_target_rect(raw: &[RawTarget], tv_hint: &str) -> Option<RECT> {
+    let flags = classify_tv_targets(raw, tv_hint);
+    let selected = &raw[flags.iter().position(|&matched| matched)?];
+    // XMI27B3 (2025) and XMI3009 (2026): a successful VCP write is not reliable
+    // evidence of a backlight change. Dxva2 opens the entire cloned surface, so
+    // decline it as a whole and never silently pick a different monitor.
+    for t in raw {
+        if t.source_key != selected.source_key && rect_key(t.rect) != rect_key(selected.rect) {
+            continue;
+        }
+        if (t.edid_mfg == EDID_MFG_XIAOMI && matches!(t.edid_product, 0x27B3 | 0x3009))
+            || t.friendly_name.to_ascii_lowercase().contains("redmi g pro 27u")
+        {
+            return None;
+        }
+    }
+    Some(selected.rect)
 }
 
 pub(crate) fn resolve_topology_from_targets(
@@ -1248,6 +1265,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ddc_excludes_only_known_27u_surfaces_without_retargeting_another_display() {
+        let monitor = |name: &str, product, left| RawTarget {
+            source_key: (0, 0, left as u32),
+            friendly_name: name.into(),
+            edid_mfg: EDID_MFG_XIAOMI,
+            edid_product: product,
+            is_internal: false,
+            rect: RECT { left, top: 0, right: left + 1920, bottom: 1080 },
+        };
+        for product in [0x27B3, 0x3009] {
+            let raw = [monitor("Mi Monitor", product, 0), monitor("Xiaomi Office", 42, 1920)];
+            assert!(ddc_target_rect(&raw, "Mi Monitor").is_none());
+            assert!(ddc_target_rect(&raw, "").is_none());
+            assert_eq!(ddc_target_rect(&raw, "Office").unwrap().left, 1920);
+            assert!(classify_tv_targets(&raw, "Mi Monitor")[0]);
+        }
+        let cloned = [monitor("Xiaomi Office", 42, 0), monitor("Redmi G Pro 27U", 0, 0)];
+        assert!(ddc_target_rect(&cloned, "Office").is_none());
+        assert!(ddc_target_rect(&[monitor("Mi Monitor", 0, 0)], "").is_some());
+    }
+
+    #[test]
     fn parse_suspend_and_resume_broadcasts() {
         unsafe {
             assert_eq!(
@@ -1475,6 +1514,7 @@ mod tests {
                 source_key: (1, 0, 0),
                 friendly_name: "Built-in Display".to_string(),
                 edid_mfg: 0x0610,
+                edid_product: 0,
                 is_internal: true,
                 rect: RECT { left: 3840, top: 0, right: 6400, bottom: 1600 },
             }];
@@ -1483,6 +1523,7 @@ mod tests {
                     source_key: (1, 0, 1),
                     friendly_name: "Redmi G Pro 27U".to_string(),
                     edid_mfg: EDID_MFG_XIAOMI,
+                    edid_product: 0,
                     is_internal: false,
                     rect: RECT { left: 0, top: 0, right: 3840, bottom: 2160 },
                 });
@@ -1559,6 +1600,7 @@ mod tests {
                 source_key: (1, 0, 0), // iGPU
                 friendly_name: "Built-in Display".to_string(),
                 edid_mfg: 0x0610,
+                edid_product: 0,
                 is_internal: true,
                 rect: RECT { left: 0, top: 0, right: 2560, bottom: 1600 },
             },
@@ -1566,6 +1608,7 @@ mod tests {
                 source_key: (2, 0, 0), // dGPU (different adapter LUID, identical desktop RECT)
                 friendly_name: "Redmi G Pro 27U".to_string(),
                 edid_mfg: EDID_MFG_XIAOMI,
+                edid_product: 0,
                 is_internal: false,
                 rect: RECT { left: 0, top: 0, right: 2560, bottom: 1600 },
             },
@@ -1588,6 +1631,7 @@ mod tests {
                 source_key: (1, 0, 0),
                 friendly_name: "RedmiBook Pro".to_string(),
                 edid_mfg: EDID_MFG_XIAOMI,
+                edid_product: 0,
                 is_internal: true,
                 rect: RECT { left: 0, top: 0, right: 2560, bottom: 1600 },
             },
@@ -1595,6 +1639,7 @@ mod tests {
                 source_key: (1, 0, 1),
                 friendly_name: "Generic Monitor".to_string(),
                 edid_mfg: 0x10AC,
+                edid_product: 0,
                 is_internal: false,
                 rect: RECT { left: 2560, top: 0, right: 6400, bottom: 2160 },
             },
@@ -1627,6 +1672,7 @@ mod tests {
                 source_key: (1, 0, 0),
                 friendly_name: "RedmiBook Pro".to_string(),
                 edid_mfg: EDID_MFG_XIAOMI,
+                edid_product: 0,
                 is_internal: true,
                 rect: RECT { left: 0, top: 0, right: 2560, bottom: 1600 },
             },
@@ -1634,6 +1680,7 @@ mod tests {
                 source_key: (1, 0, 1),
                 friendly_name: "Redmi G Pro 27U".to_string(),
                 edid_mfg: EDID_MFG_XIAOMI,
+                edid_product: 0,
                 is_internal: false,
                 rect: RECT { left: 2560, top: 0, right: 6400, bottom: 2160 },
             },
@@ -1647,6 +1694,7 @@ mod tests {
                 source_key: (1, 0, 0),
                 friendly_name: "Redmi Display 27".to_string(),
                 edid_mfg: EDID_MFG_XIAOMI,
+                edid_product: 0,
                 is_internal: false,
                 rect: RECT { left: 0, top: 0, right: 2560, bottom: 1440 },
             },
@@ -1654,6 +1702,7 @@ mod tests {
                 source_key: (1, 0, 1),
                 friendly_name: "Redmi G Pro 27U".to_string(),
                 edid_mfg: EDID_MFG_XIAOMI,
+                edid_product: 0,
                 is_internal: false,
                 rect: RECT { left: 2560, top: 0, right: 6400, bottom: 2160 },
             },

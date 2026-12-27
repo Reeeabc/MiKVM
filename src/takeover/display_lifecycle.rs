@@ -372,6 +372,7 @@ mod tests {
                 source_key: (1, 0, 0),
                 friendly_name: "Built-in Laptop Panel".to_string(),
                 edid_mfg: 0x0610,
+                edid_product: 0,
                 is_internal: true,
                 rect: RECT {
                     left: 0,
@@ -385,6 +386,7 @@ mod tests {
                     source_key: (1, 0, 1),
                     friendly_name: "Redmi G Pro 27U".to_string(),
                     edid_mfg: 0xA961,
+                    edid_product: 0,
                     is_internal: false,
                     rect: RECT {
                         left: 2560,

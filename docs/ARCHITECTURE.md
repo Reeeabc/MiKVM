@@ -16,7 +16,7 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
 | `src/ddc.rs` | 动态加载内置 `dxva2.dll`（VCP `0x10`，懒查询真实最大 VCP 值），对支持 DDC/CI 的外接显示器免 Root 直调 DP/HDMI 背光（注：Redmi G Pro 27U MT9655 澎湃OS 固件不支持 DDC/CI） | 平台层（Windows） |
 | `src/lan_scan.rs` | 动态调用 `iphlpapi.dll` 枚举在线私网 `/24` 网段、32 线程并发扫描 5555 端口并校验完整 24 字节 ADB `CNXN` 握手头过滤代理/TUN 假连通（失败/非目标主机自动断开），内置单飞 `REDISCOVER_IN_PROGRESS` 守卫与 `expected_old_addr` CAS 更新，再通过 `getprop` 优先识别小米/红米电视机型 | 平台层（Windows） |
 | `src/adb_proto.rs` | 纯 Rust 直连本地 ADB Server（`127.0.0.1:5037`）TCP 协议客户端（`get-state` / `connect` / `disconnect` / `shell,v2`，带累积输出上限校验），免频繁拉起 `adb.exe` 子进程 | **100% 跨平台** |
-| `src/adb.rs` / `src/adb/{transport,shell,daemon,deploy,source}.rs` | `DeviceController` 单一深度外部接口（7 个内聚字段，对外统一提供 `adb_path()`）与私有子模块：`transport.rs`（`AdbTransport` 接缝 + 5037 直连与 `Stdio::null()` 冷启动 + 有界 `adb.exe` 回退）、`shell.rs`（`FastShellHub` 按代次隔离常驻按键 shell、双影强杀句柄与 1.2s 写超时看门狗）、`daemon.rs`（`DaemonSliderHub` 按需 `MiTVDaemon`、双影强杀句柄、按地址退避缓存与单队列合并滑块工作线程，背光下限 `1` 防黑屏）、`deploy.rs`（`JarDeployer` 3 活跃 JAR 与 `scrcpy-server` 原子部署）、`source.rs`（单次切源与实时焦点核验） | 主体跨平台（仅隐藏窗口标记与 DDC 回退为 Win32） |
+| `src/adb.rs` / `src/adb/{transport,shell,daemon,deploy,source,su}.rs` | `DeviceController` 单一深度外部接口（8 个内聚字段，对外统一提供 `adb_path()`）与私有子模块：`transport.rs`（`AdbTransport` 接缝 + 5037 直连与 `Stdio::null()` 冷启动 + 有界 `adb.exe` 回退）、`shell.rs`（`FastShellHub` 按代次隔离常驻按键 shell、双影强杀句柄与 1.2s 写超时看门狗）、`daemon.rs`（`DaemonSliderHub` 按需 `MiTVDaemon` 含启动失败 stderr 采集、双影强杀句柄、按地址退避缓存与单队列合并滑块工作线程，背光下限 `1` 防黑屏）、`deploy.rs`（`JarDeployer` 3 活跃 JAR 与 `scrcpy-server` 原子部署）、`source.rs`（单次切源与实时焦点核验）、`su.rs`（`SuCache` 只读探测 Magisk `su 1000 -c` 与 AOSP `su 1000 sh -c`） | 主体跨平台（仅隐藏窗口标记与 DDC 回退为 Win32） |
 | `src/update/{mod,http,release,install,script}.rs` | 按需检查更新与一键自更新模块：`mod.rs`（对外入口与检查编排）、`http.rs`（动态加载系统 `winhttp.dll` + 仅信任 GitHub 主机 HTTPS 重定向校验）、`release.rs`（纯内存 SemVer / JSON / `releases.atom` 与说明清洗）、`install.rs`（纯 Rust SHA-256 校验、暂存区防重解析点校验、严格 `GetSystemDirectoryW` System32 工具解析、就绪握手与回滚启动）；`script.rs` 零 `crate::*` 依赖，供生产与端到端集成测试共享同一份 `apply_update.ps1` | 平台层（Windows） |
 | `src/scrcpy_proto.rs` / `src/scrcpy_proto/server_log.rs` | 纯 Rust 直连 `scrcpy-server` 异步非阻塞控制通道（独立写线程 + 鼠标增量合并队列 + `1.2s` TCP 写超时 + 单次精确 `DisconnectNotifier` + `close_sync()`/`Drop` 兜底）、UHID 67 字节虚拟相对鼠标、VelocityControl 预激发单帧突发、按键注入与双向剪贴板；附按 PID 关联的服务器日志解析器 | 核心协议跨平台（`server_log.rs` 100% 跨平台，仅 `adb` 隐藏窗口标记为 Win32） |
 | `src/display.rs` | `QueryDisplayConfig` 多屏拓扑（按 `source_key` + 桌面 `RECT` 跨 GPU 复制去重，排除内屏并优先尊重显式 `TvMonitorHint`）与实际重叠接缝区间（`seam_span`）检测、小米/红米 EDID（`0xA961`）识别、内置私有 `DisplayBackend` 测试接缝、合盖与系统休眠/唤醒事件（`WM_POWERBROADCAST`）、多屏防幽灵弹窗定位、可选临时切「仅电脑屏幕」与合盖延迟开盖自动还原 | 平台层（Windows） |
@@ -57,7 +57,11 @@ MiKVM 刻意保持**零重型框架**架构（无 Electron / Tauri / WebView2 / 
              └─ 空闲满 25 秒自动发送 "Q\n" -> MiTVDaemon 执行 System.exit(0) 退出（待机 0 额外内存）
 ```
 
-> **免 Root 降级路径**：若电视未 Root 导致 `MiTVDaemon` 启动失败，音量调节自动回退至免 Root 命令 `cmd media_session volume --stream 3 --set <v>`（实测 ~68 ms，27U 可用）；电脑 DP/HDMI 模式下的背光会自动尝试原生 **DDC/CI（`dxva2.dll` VCP `0x10`）**，仅在硬件/固件支持 DDC/CI 的外接显示器上生效（经真机实测，Redmi G Pro 27U 搭载的 MT9655 澎湃OS 固件不响应 DDC/CI，返回 `ERROR_GEN_FAILURE`，因此 27U 直调真实硬件背光仍需 Root）。
+**SU 兼容性**　[su.rs](../src/adb/su.rs) 在后台先用 `su 1000 -c 'id'` 检查原有语法，再按需尝试 `su 1000 sh -c 'id'`。仅接受返回系统 UID 1000 的调用方式。结果按电视地址和设备代次缓存，连接重置时清除。无可用权限时等待 60 秒再探测，传输失败不缓存。
+
+**背光与音量回退**　优先使用 `MiTVDaemon`。AOSP SU 模式下，冷启动刷新也通过 Daemon 的 `G` 命令读取，按需发送 `Q` 退出。仅原有 SU 模式保留独立的 `MtkDirectTool` 回退，避免在 [Issue #3](https://github.com/Reeeabc/MiKVM/issues/3) 的 userdebug 固件上阻塞。音量可回退到 `cmd media_session volume --stream 3`，实际效果取决于固件。
+
+**DDC/CI**　其他兼容显示器可通过 `dxva2.dll` 的 VCP `0x10` 读写背光。已识别的 Redmi G Pro 27U（XMI27B3、XMI3009 或对应名称）会跳过这条路径，包括共享同一桌面区域的复制屏。此机型曾返回 `ERROR_GEN_FAILURE`，也有接口报告写入成功但面板未变化的反馈。
 
 ### 2.2 `MiTVDaemon` 文本协议（stdin / stdout）
 
@@ -190,7 +194,7 @@ Key.Power=Ctrl+Alt+P
 
 ## 5. 发布检查清单
 
-1. 在 Windows 上运行 `cargo test --locked`（默认执行 146 项单元与接缝状态机测试，跳过 3 项桌面集成测试以防静默改动本机剪贴板或注入按键），并在干净桌面环境运行 `cargo test --locked --test win32_integration -- --ignored --test-threads=1`（共 3 项串行 Win32 桌面集成测试），确认全部通过、零警告。运行 `cargo build --release --locked`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前依次跑通单元测试与显式启用的串行 Win32 桌面集成测试，用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，验证 ComCtl32 v6 和 PerMonitorV2 清单，校验标签与 `Cargo.toml`/`assets/app.manifest`/`extras/scoop/mikvm.json` 版本一致，对锁定版本的 `scrcpy` 压缩包校验 SHA-256，并通过 `extras/Fcitx5TvFix/verify.ps1` 以锁定工具链（Eclipse Temurin `17.0.14+7` + `build-tools;34.0.0` + `android-34` + 官方 `io.github.libxposed:api:101.0.1` AAR）强制核验预编译 APK 的固定 SHA-256、v1/v2/v3 签名证书指纹、ZIP 条目白名单及全部未签名载荷（`AndroidManifest.xml`/`resources.arsc`/`classes.dex`/`META-INF/xposed/*`）逐字节源码重建一致性。
+1. 在 Windows 上运行 `cargo test --locked`（默认执行 154 项单元与接缝状态机测试，跳过 3 项桌面集成测试以防静默改动本机剪贴板或注入按键），并在干净桌面环境运行 `cargo test --locked --test win32_integration -- --ignored --test-threads=1`（共 3 项串行 Win32 桌面集成测试），确认全部通过、零警告。运行 `cargo build --release --locked`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前依次跑通单元测试与显式启用的串行 Win32 桌面集成测试，用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，验证 ComCtl32 v6 和 PerMonitorV2 清单，校验标签与 `Cargo.toml`/`assets/app.manifest`/`extras/scoop/mikvm.json` 版本一致，对锁定版本的 `scrcpy` 压缩包校验 SHA-256，并通过 `extras/Fcitx5TvFix/verify.ps1` 以锁定工具链（Eclipse Temurin `17.0.14+7` + `build-tools;34.0.0` + `android-34` + 官方 `io.github.libxposed:api:101.0.1` AAR）强制核验预编译 APK 的固定 SHA-256、v1/v2/v3 签名证书指纹、ZIP 条目白名单及全部未签名载荷（`AndroidManifest.xml`/`resources.arsc`/`classes.dex`/`META-INF/xposed/*`）逐字节源码重建一致性。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`*.log.old`、`HANDOFF.md`、`.handoffs/`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`Cargo.lock`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
 4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将在独立受控的 `release` job 中自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，生成 SLSA 构建溯源证明（`actions/attest-build-provenance`），并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.1.apk` 与 `SHA256SUMS.txt`。
