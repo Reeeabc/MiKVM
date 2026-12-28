@@ -13,8 +13,9 @@ pub use hooks::handle_raw_input;
 pub use state::{
     current_mode, is_channel_running, is_lid_open, is_recovering, set_block_edge_on_fullscreen,
     TakeoverMode, WM_CONTROL_EXITED, WM_CONTROL_READY, WM_DIAG_SNAPSHOT, WM_DP_RETURNED,
-    WM_EDGE_ENTER_TV, WM_EDGE_SENSOR_EXITED, WM_RECOVERY_FAILED, WM_TRIGGER_RETURN_DP,
-    WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
+    WM_EDGE_ENTER_TV, WM_EDGE_SENSOR_EXITED, WM_IDLE_DRAIN_DONE, WM_RECOVERY_FAILED,
+    WM_TRIGGER_RETURN_DP, WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT,
+    WM_TV_IP_UPDATED,
 };
 
 use crate::adb::DeviceController;
@@ -36,9 +37,10 @@ use edge::{
     spawn_tv_cursor_edge_align, TvEdgeSensor,
 };
 use hooks::{
-    install_keyboard_hook, install_mouse_hook, release_pc_modifiers_and_swallow,
-    reset_dead_client_guard, set_raw_input_device, swallow_currently_held_modifiers,
-    swallow_if_physically_down, uninstall_keyboard_hook, uninstall_mouse_hook, StickyKeysGuard,
+    install_keyboard_hook, install_mouse_hook, is_keyboard_hook_installed,
+    release_pc_modifiers_and_swallow, reset_dead_client_guard, set_raw_input_device,
+    swallow_currently_held_modifiers, swallow_if_physically_down, uninstall_keyboard_hook,
+    uninstall_mouse_hook, StickyKeysGuard,
 };
 use state::*;
 use std::path::PathBuf;
@@ -50,6 +52,10 @@ use windows_sys::Win32::Foundation::{HWND, POINT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const TIMER_DEFERRED_DISPLAY_RESTORE: usize = 1;
+pub const TIMER_IDLE_DRAIN_CLEANUP: usize = 4;
+const IDLE_DRAIN_POLL_MS: u32 = 600;
+const IDLE_DRAIN_QUIET_MS: u32 = 1200;
+const IDLE_DRAIN_MAX_MS: u32 = 15_000;
 const MAX_EDGE_SENSOR_RESTARTS: u8 = 3;
 
 pub struct TakeoverSession {
@@ -382,6 +388,9 @@ impl TakeoverSession {
 
     fn teardown_transport_keep_display(&mut self, sync_for_exit: bool) {
         self.enter_mode(TakeoverMode::Idle);
+        if sync_for_exit {
+            self.finish_idle_key_drain();
+        }
         reset_dead_client_guard();
         self.stop_edge_sensor(sync_for_exit);
         self.stop_dp_return_watcher(sync_for_exit);
@@ -709,6 +718,56 @@ impl TakeoverSession {
         }
     }
 
+    fn begin_idle_key_drain(&self) {
+        let now = get_tick_count();
+        IDLE_DRAIN_STARTED_MS.store(now, Ordering::Release);
+        IDLE_DRAIN_LAST_MS.store(now, Ordering::Release);
+        if self.host_hwnd != 0 {
+            unsafe {
+                SetTimer(
+                    self.host_hwnd as HWND,
+                    TIMER_IDLE_DRAIN_CLEANUP,
+                    IDLE_DRAIN_POLL_MS,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn cancel_idle_drain_timer(&self) {
+        if self.host_hwnd != 0 {
+            unsafe {
+                KillTimer(self.host_hwnd as HWND, TIMER_IDLE_DRAIN_CLEANUP);
+            }
+        }
+    }
+
+    fn finish_idle_key_drain(&self) {
+        self.cancel_idle_drain_timer();
+        uninstall_keyboard_hook();
+    }
+
+    pub fn on_idle_drain_done_ui(&mut self) {
+        if current_mode() != TakeoverMode::Idle {
+            self.cancel_idle_drain_timer();
+            return;
+        }
+        self.finish_idle_key_drain();
+    }
+
+    pub fn on_idle_drain_timer_ui(&mut self) {
+        if current_mode() != TakeoverMode::Idle {
+            self.cancel_idle_drain_timer();
+            return;
+        }
+        let now = get_tick_count();
+        let started = IDLE_DRAIN_STARTED_MS.load(Ordering::Acquire);
+        let last = IDLE_DRAIN_LAST_MS.load(Ordering::Acquire);
+        if should_expire_idle_drain(!swallowed_any_set(), started, last, now) {
+            self.finish_idle_key_drain();
+        }
+    }
+
     fn enter_mode(&mut self, next: TakeoverMode) {
         let prev = current_mode();
         if prev != next {
@@ -745,7 +804,11 @@ impl TakeoverSession {
                 TV_ALIGN_GEN.fetch_add(1, Ordering::AcqRel);
                 TV_ALIGNING.store(false, Ordering::Release);
                 TV_LAST_EXITED_BY_EDGE.store(false, Ordering::Release);
-                HELD_MODS.store(0, Ordering::Release);
+                if prev.is_tv_capturing() {
+                    swallow_currently_held_modifiers();
+                } else {
+                    HELD_MODS.store(0, Ordering::Release);
+                }
                 TV_LBUTTON_DOWN.store(false, Ordering::Release);
                 TV_STRIP_SIDE.store(TvStripSide::None as u8, Ordering::Release);
                 TV_EDGE_ACTIVE.store(false, Ordering::Release);
@@ -755,7 +818,11 @@ impl TakeoverSession {
                 hide_edge_trigger_window(self.edge_hwnd as HWND);
                 self.set_raw_input(false);
                 uninstall_mouse_hook();
-                uninstall_keyboard_hook();
+                if prev.is_session_active() && is_keyboard_hook_installed() && swallowed_any_set() {
+                    self.begin_idle_key_drain();
+                } else {
+                    self.finish_idle_key_drain();
+                }
                 // Restore remembered PC cursor if it was parked hidden
                 if prev.is_tv_capturing() {
                     if let Some(pt) = self.saved_pc_cursor.take() {
@@ -766,6 +833,7 @@ impl TakeoverSession {
                 }
             }
             TakeoverMode::TvLocked | TakeoverMode::TvFocused => {
+                self.cancel_idle_drain_timer();
                 if next == TakeoverMode::TvLocked {
                     TV_LAST_EXITED_BY_EDGE.store(false, Ordering::Release);
                 }
@@ -790,6 +858,7 @@ impl TakeoverSession {
                 self.sync_pc_clipboard_to_tv_if_changed();
             }
             TakeoverMode::TvStandby => {
+                self.cancel_idle_drain_timer();
                 TV_ALIGN_GEN.fetch_add(1, Ordering::AcqRel);
                 TV_ALIGNING.store(false, Ordering::Release);
                 TV_LBUTTON_DOWN.store(false, Ordering::Release);
@@ -1054,6 +1123,17 @@ pub fn log_diag_snapshot_ui(payload: WPARAM) {
     }
 }
 
+fn should_expire_idle_drain(
+    all_released: bool,
+    started_ms: u32,
+    last_activity_ms: u32,
+    now_ms: u32,
+) -> bool {
+    all_released
+        || now_ms.wrapping_sub(last_activity_ms) >= IDLE_DRAIN_QUIET_MS
+        || now_ms.wrapping_sub(started_ms) >= IDLE_DRAIN_MAX_MS
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadySyncAction {
     Continue,
@@ -1197,5 +1277,16 @@ mod tests {
             decide_after_ready_sync(false, false, false),
             ReadySyncAction::StopSession
         );
+    }
+
+    #[test]
+    fn idle_drain_expiry_extends_during_active_hold_and_stops_when_quiet_or_capped() {
+        assert!(should_expire_idle_drain(true, 1000, 1000, 1010));
+        // Active auto-repeats keep last_activity_ms fresh -> keep draining
+        assert!(!should_expire_idle_drain(false, 1000, 2900, 3500));
+        // Quiet for >= 1200ms (e.g. lost keyup) -> expire cleanly
+        assert!(should_expire_idle_drain(false, 1000, 2000, 3200));
+        // Hard 15s cap expires even if activity never stops
+        assert!(should_expire_idle_drain(false, 1000, 15_950, 16_000));
     }
 }

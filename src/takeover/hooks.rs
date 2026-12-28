@@ -282,6 +282,10 @@ fn notify_dead_channel_once() {
     }
 }
 
+pub(super) fn is_keyboard_hook_installed() -> bool {
+    KEY_HOOK.load(Ordering::Acquire) != 0
+}
+
 pub(super) fn install_keyboard_hook() {
     if KEY_HOOK.load(Ordering::Relaxed) != 0 {
         return;
@@ -606,6 +610,8 @@ enum HookDisposition {
 enum KeyHookEffect {
     None,
     BailDeadChannel,
+    IdleDrainActivity,
+    IdleDrainFinished,
     DispatchAction(KeyAction),
     SendAndroidKey {
         action: u8,
@@ -657,6 +663,7 @@ trait KeyHookState {
     fn held_mods_or(&mut self, bits: u16);
     fn held_mods_and_not(&mut self, bits: u16);
     fn swallowed_is_set(&self, vk: u16) -> bool;
+    fn swallowed_any_set(&self) -> bool;
     fn swallowed_test_and_set(&mut self, vk: u16) -> bool;
     fn swallowed_clear(&mut self, vk: u16) -> bool;
 }
@@ -680,6 +687,10 @@ impl KeyHookState for AtomicKeyHookState {
         swallowed_is_set(vk)
     }
 
+    fn swallowed_any_set(&self) -> bool {
+        swallowed_any_set()
+    }
+
     fn swallowed_test_and_set(&mut self, vk: u16) -> bool {
         swallowed_test_and_set(vk)
     }
@@ -696,12 +707,30 @@ fn process_keyboard_event<S: KeyHookState>(
     ev: KeyHookInput,
     keymap: Option<&KeyMap>,
 ) -> KeyHookOutcome {
-    if ev.code < 0 || !ev.mode.is_session_active() || (ev.flags & LLKHF_INJECTED_FLAG) != 0 {
+    if ev.code < 0 || (ev.flags & LLKHF_INJECTED_FLAG) != 0 {
         return KeyHookOutcome::pass(KeyHookEffect::None);
     }
 
     let is_down = ev.msg == WM_KEYDOWN || ev.msg == WM_SYSKEYDOWN;
     let is_up = ev.msg == WM_KEYUP || ev.msg == WM_SYSKEYUP;
+
+    if ev.mode == TakeoverMode::Idle {
+        // Post-exit drain mode: swallow auto-repeats & KEYUPs of keys still held from the
+        // exit hotkey (e.g. holding Ctrl+Alt+Z across TvFocused -> Idle) without blocking
+        // unrelated fresh PC keystrokes, then uninstall WH_KEYBOARD_LL once all keys release.
+        if is_down && state.swallowed_is_set(ev.vk) {
+            return KeyHookOutcome::swallow(KeyHookEffect::IdleDrainActivity, None);
+        }
+        if is_up && state.swallowed_clear(ev.vk) {
+            let effect = if state.swallowed_any_set() {
+                KeyHookEffect::IdleDrainActivity
+            } else {
+                KeyHookEffect::IdleDrainFinished
+            };
+            return KeyHookOutcome::swallow(effect, None);
+        }
+        return KeyHookOutcome::pass(KeyHookEffect::None);
+    }
 
     if ev.mode == TakeoverMode::TvStandby {
         // Only intercept standby-global hotkeys (ReturnDp & ToggleFocus); pass all other keys to PC!
@@ -726,6 +755,11 @@ fn process_keyboard_event<S: KeyHookState>(
                     KeyHookEffect::None
                 };
                 return KeyHookOutcome::swallow(effect, diag_snapshot);
+            }
+            // Swallow auto-repeats of a non-modifier trigger key still held across
+            // TvFocused -> TvStandby (e.g. holding Ctrl+Alt+S) so it never leaks text to PC.
+            if !crate::keymap::is_modifier_vk(ev.vk) && state.swallowed_is_set(ev.vk) {
+                return KeyHookOutcome::swallow(KeyHookEffect::None, diag_snapshot);
             }
             // Invariant: if we let a KEYDOWN pass through to Windows, clear any stale
             // SWALLOWED_VKS bit for this VK so its matching KEYUP is NEVER swallowed
@@ -961,7 +995,7 @@ fn process_mouse_event<S: MouseHookState>(state: &mut S, ev: MouseHookInput) -> 
 
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let mode = current_mode();
-    if code >= 0 && mode.is_session_active() {
+    if code >= 0 {
         let kb = &*(lp as *const KBDLLHOOKSTRUCT);
         let msg = wp as u32;
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
@@ -981,7 +1015,7 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) 
         } else {
             (false, false)
         };
-        let km_guard = if !injected && is_down {
+        let km_guard = if !injected && is_down && mode.is_session_active() {
             ACTIVE_KEYMAP.try_lock().ok()
         } else {
             None
@@ -1012,6 +1046,16 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) 
         match outcome.effect {
             KeyHookEffect::None => {}
             KeyHookEffect::BailDeadChannel => notify_dead_channel_once(),
+            KeyHookEffect::IdleDrainActivity => {
+                IDLE_DRAIN_LAST_MS.store(get_tick_count(), Ordering::Relaxed);
+            }
+            KeyHookEffect::IdleDrainFinished => {
+                IDLE_DRAIN_LAST_MS.store(get_tick_count(), Ordering::Relaxed);
+                let host = HOST_HWND_GLOBAL.load(Ordering::Acquire);
+                if host != 0 {
+                    PostMessageW(host as HWND, WM_IDLE_DRAIN_DONE, 0, 0);
+                }
+            }
             KeyHookEffect::DispatchAction(action) => dispatch_key_action(action),
             KeyHookEffect::SendAndroidKey {
                 action,
@@ -1220,6 +1264,10 @@ mod tests {
             (self.swallowed[(vk as usize) >> 6] & (1u64 << (vk & 63))) != 0
         }
 
+        fn swallowed_any_set(&self) -> bool {
+            self.swallowed != [0; 4]
+        }
+
         fn swallowed_test_and_set(&mut self, vk: u16) -> bool {
             if vk >= 256 {
                 return false;
@@ -1380,6 +1428,16 @@ mod tests {
         // 6. UI thread transitions TvFocused -> TvStandby, moving held Ctrl/Alt into swallowed.
         st.simulate_leave_tv_to_standby();
         assert_eq!(st.held_mods, 0);
+
+        // 6b. Auto-repeat of held 'S' before release in TvStandby must be swallowed (no leaked 's'!).
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvStandby, WM_KEYDOWN, b'S' as u16, 0, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::None, None)
+        );
 
         // 7. Releasing S, Alt, Ctrl in TvStandby swallows all 3 KEYUPs so nothing leaks to Windows.
         for (msg, vk) in [
@@ -1771,5 +1829,88 @@ mod tests {
             .effect,
             MouseHookEffect::TapKeycode(3)
         );
+    }
+
+    #[test]
+    fn holding_return_dp_across_tv_to_idle_drains_repeats_without_leaking_text() {
+        let mut km = KeyMap::default();
+        km.set(
+            KeyAction::ReturnDp,
+            Some(crate::keymap::KeyChord::new(MOD_CTRL | MOD_ALT, b'Z' as u16)),
+        );
+        let mut st = FakeKeyState::default();
+
+        // 1. In TvFocused, user presses Ctrl + Alt + Z to return to PC.
+        let _ = process_keyboard_event(
+            &mut st,
+            key_ev(TakeoverMode::TvFocused, WM_KEYDOWN, VK_LCONTROL, 0, true),
+            Some(&km),
+        );
+        let _ = process_keyboard_event(
+            &mut st,
+            key_ev(TakeoverMode::TvFocused, WM_SYSKEYDOWN, VK_LMENU, 0, true),
+            Some(&km),
+        );
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::TvFocused, WM_SYSKEYDOWN, b'Z' as u16, 0, true),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::DispatchAction(KeyAction::ReturnDp), None)
+        );
+
+        // 2. UI thread enters Idle while keeping WH_KEYBOARD_LL in drain mode (moves held Ctrl/Alt -> swallowed).
+        st.simulate_leave_tv_to_standby();
+        assert!(st.swallowed_any_set());
+
+        // 3. Hardware auto-repeats of bare 'Z' while still holding Ctrl+Alt+Z MUST be swallowed!
+        for _ in 0..3 {
+            assert_eq!(
+                process_keyboard_event(
+                    &mut st,
+                    key_ev(TakeoverMode::Idle, WM_KEYDOWN, b'Z' as u16, 0, false),
+                    Some(&km),
+                ),
+                KeyHookOutcome::swallow(KeyHookEffect::IdleDrainActivity, None)
+            );
+        }
+
+        // 4. Unrelated fresh keystroke passes through normally even during drain.
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::Idle, WM_KEYDOWN, b'A' as u16, 0, false),
+                Some(&km),
+            ),
+            KeyHookOutcome::pass(KeyHookEffect::None)
+        );
+
+        // 5. Releasing Z, Alt, Ctrl drains each bit; the final release emits IdleDrainFinished.
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::Idle, WM_KEYUP, b'Z' as u16, 0, false),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::IdleDrainActivity, None)
+        );
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::Idle, WM_SYSKEYUP, VK_LMENU, 0, false),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::IdleDrainActivity, None)
+        );
+        assert_eq!(
+            process_keyboard_event(
+                &mut st,
+                key_ev(TakeoverMode::Idle, WM_KEYUP, VK_LCONTROL, 0, false),
+                Some(&km),
+            ),
+            KeyHookOutcome::swallow(KeyHookEffect::IdleDrainFinished, None)
+        );
+        assert!(st.is_swallowed_empty());
     }
 }

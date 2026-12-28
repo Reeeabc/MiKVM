@@ -23,6 +23,7 @@ pub const WM_RECOVERY_FAILED: u32 = WM_APP + 19;
 pub const WM_TV_IP_UPDATED: u32 = WM_APP + 20;
 pub const WM_DIAG_SNAPSHOT: u32 = WM_APP + 21;
 pub const WM_EDGE_SENSOR_EXITED: u32 = WM_APP + 22;
+pub const WM_IDLE_DRAIN_DONE: u32 = WM_APP + 23;
 
 // Physical modifier bitmask tracked inside WH_KEYBOARD_LL (needed because swallowing
 // modifier keys in a low-level hook prevents Windows from updating GetAsyncKeyState!)
@@ -116,6 +117,8 @@ pub(super) static EDGE_RES_TV: AtomicI32 = AtomicI32::new(180);
 pub(super) static LAST_WHEEL_MS: AtomicU32 = AtomicU32::new(0);
 pub(super) static KEY_HOOK: AtomicIsize = AtomicIsize::new(0);
 pub(super) static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+pub(super) static IDLE_DRAIN_STARTED_MS: AtomicU32 = AtomicU32::new(0);
+pub(super) static IDLE_DRAIN_LAST_MS: AtomicU32 = AtomicU32::new(0);
 pub(super) static HOST_HWND_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 pub(super) static GLOBAL_DEV: Mutex<Option<Arc<DeviceController>>> = Mutex::new(None);
 pub(super) static GLOBAL_CLIENT: Mutex<Option<Arc<ScrcpyControlClient>>> = Mutex::new(None);
@@ -288,6 +291,12 @@ pub(super) fn swallowed_clear(vk: u16) -> bool {
     (SWALLOWED_VKS[idx].fetch_and(!mask, Ordering::Relaxed) & mask) != 0
 }
 
+pub(super) fn swallowed_any_set() -> bool {
+    SWALLOWED_VKS
+        .iter()
+        .any(|slot| slot.load(Ordering::Relaxed) != 0)
+}
+
 pub(super) fn swallowed_reset_all() {
     for slot in &SWALLOWED_VKS {
         slot.store(0, Ordering::Relaxed);
@@ -353,9 +362,11 @@ mod tests {
         assert!(!swallowed_is_set(0x53));
         assert!(!swallowed_test_and_set(0x53));
         assert!(swallowed_is_set(0x53));
+        assert!(swallowed_any_set());
         assert!(swallowed_test_and_set(0x53));
         assert!(swallowed_clear(0x53));
         assert!(!swallowed_is_set(0x53));
+        assert!(!swallowed_any_set());
         assert!(!swallowed_clear(0x53));
         assert!(!swallowed_is_set(300));
     }

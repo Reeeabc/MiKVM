@@ -40,10 +40,10 @@ use crate::settings_ui::{refresh_settings_theme, show_settings_window};
 use crate::takeover::{
     current_mode, handle_raw_input, is_channel_running, is_lid_open, is_recovering,
     log_diag_snapshot_ui, ControlStarter, TakeoverMode, TakeoverSession,
-    TIMER_DEFERRED_DISPLAY_RESTORE, WM_CONTROL_EXITED, WM_CONTROL_READY, WM_DIAG_SNAPSHOT,
-    WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_EDGE_SENSOR_EXITED, WM_RECOVERY_FAILED,
-    WM_TRIGGER_RETURN_DP, WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD, WM_TV_EDGE_EXIT,
-    WM_TV_IP_UPDATED,
+    TIMER_DEFERRED_DISPLAY_RESTORE, TIMER_IDLE_DRAIN_CLEANUP, WM_CONTROL_EXITED, WM_CONTROL_READY,
+    WM_DIAG_SNAPSHOT, WM_DP_RETURNED, WM_EDGE_ENTER_TV, WM_EDGE_SENSOR_EXITED, WM_IDLE_DRAIN_DONE,
+    WM_RECOVERY_FAILED, WM_TRIGGER_RETURN_DP, WM_TRIGGER_TOGGLE_FOCUS, WM_TV_CLIPBOARD,
+    WM_TV_EDGE_EXIT, WM_TV_IP_UPDATED,
 };
 use std::cell::RefCell;
 use std::ptr;
@@ -227,6 +227,8 @@ enum DeferredTakeoverEvent {
     Stop,
     StartDpWatcher,
     RestoreDisplayIfIdle,
+    IdleDrainDone,
+    IdleDrainTimer,
 }
 
 thread_local! {
@@ -359,6 +361,12 @@ fn dispatch_takeover_event(initial: DeferredTakeoverEvent) {
                     }
                     DeferredTakeoverEvent::RestoreDisplayIfIdle => {
                         to.restore_display_if_idle();
+                    }
+                    DeferredTakeoverEvent::IdleDrainDone => {
+                        to.on_idle_drain_done_ui();
+                    }
+                    DeferredTakeoverEvent::IdleDrainTimer => {
+                        to.on_idle_drain_timer_ui();
                     }
                 }
             }
@@ -1062,6 +1070,10 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 dispatch_takeover_event(DeferredTakeoverEvent::DeferredDisplayRestore);
                 return 0;
             }
+            if wp == TIMER_IDLE_DRAIN_CLEANUP {
+                dispatch_takeover_event(DeferredTakeoverEvent::IdleDrainTimer);
+                return 0;
+            }
             if wp == TIMER_TRAY_RETRY {
                 let ok = sync_tray_visual(true);
                 let tries = TRAY_RETRY_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1179,6 +1191,10 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             dispatch_takeover_event(DeferredTakeoverEvent::EdgeSensorExited {
                 generation: wp as u32,
             });
+            0
+        }
+        WM_IDLE_DRAIN_DONE => {
+            dispatch_takeover_event(DeferredTakeoverEvent::IdleDrainDone);
             0
         }
         WM_TV_CLIPBOARD => {
