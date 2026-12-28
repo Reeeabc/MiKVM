@@ -80,7 +80,7 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
 
 - **零焦点/输入法闪烁**：不再创建任何抢焦点的 Windows 捕获窗，电脑端中文输入法（小狼毫 / 微软拼音）完全不受打扰，也省去 `scrcpy.exe` + SDL3 + FFmpeg 约 30 MB 内存开销。
 - **4 态拓扑自适应**：
-  - `Idle` 表示没有接管键鼠，全部接管钩子与原始输入已卸载。关闭自动接管或多屏接管失败时，显示器仍可显示电视系统。
+  - `Idle` 表示没有接管键鼠，全部接管钩子与原始输入已卸载；仅通过 Win32 `RegisterHotKey`（`MOD_NOREPEAT`）注册唯一的 `Key.ReturnDp`（默认 `Ctrl+Alt+D`）双向切源热键，保持 0% 空闲 CPU 与 0 常驻低级钩子。关闭自动接管或多屏接管失败时，显示器仍可显示电视系统。
   - `TvLocked` 用于没有可见电脑屏幕的场景（如笔记本合盖或「仅第二屏幕」），由电视独占键鼠。切回 DP / HDMI 会结束控制，开盖后若出现可见电脑屏幕则转入 `TvFocused`。
   - `TvFocused`：多屏模式且当前键鼠焦点在电视；安装 `WH_KEYBOARD_LL` + `WH_MOUSE_LL` + `WM_INPUT` 原始鼠标增量（通过 `HELD_MODS` 独立追踪修饰键并临时禁用 5 连 Shift 粘滞键弹窗），同时将 Windows 光标隐身停泊至不可见区。
   - `TvStandby`：多屏模式且焦点切回电脑（显示器画面仍保持在电视系统）；卸载鼠标钩子与原始输入，仅保留 `ReturnDp` 与 `ToggleFocus` 两个待命全局热键，并在电脑接缝边启用可调阻力的跨屏触发墙。
@@ -98,8 +98,8 @@ MiKVM 放弃了外挂 `scrcpy.exe` 隐形窗口方案，改由 Rust 原生客户
 - **文件部署与启动诊断**
   - [deploy.rs](../src/adb/deploy.rs) 按文件大小检查三个活跃辅助 JAR（`MiTVDaemon.jar`、`MtkDirectTool.jar`、`MiTVEdge.jar`）和 `scrcpy-server`。每次部署使用进程号和递增序号生成独立的临时文件，设置权限并核对字节数后替换目标。失败时只清理本次上传的临时文件。仅对临时故障退避重试，每个文件最多尝试三次。三个辅助 JAR 全部核验成功后，才为该设备缓存结果。
   - 启用诊断日志时，若 `scrcpy-server` 启动异常退出或控制通道握手超时，[日志解析器](../src/scrcpy_proto/server_log.rs) 按进程号关联近期的服务器日志与 Android 异常，优先保留异常类型、最深层原因和相关调用栈。每次最多记录 4 行，每行最多 200 个字符。
-- **电脑回切与外接输入监听**
-  - `Key.ReturnDp`（默认 `Ctrl+Alt+D`）与托盘「切回电脑」共用 `handle_source_switch(None)`，先结束键鼠控制，再由后台线程按 `PcSource` 选择接口。浮窗的 DP、HDMI 1、HDMI 2 按钮始终切换到所点的接口。
+- **电脑 ↔ 电视单键双向切换与外接输入监听**
+  - `Key.ReturnDp`（默认 `Ctrl+Alt+D`）支持单键双向切换：在电视会话（`TvFocused` / `TvLocked` / `TvStandby`）或断线恢复中按下，与托盘「切回电脑」共用 `handle_source_switch(None)`，结束控制并按 `PcSource` 切回电脑（记录 700ms 回切冷却避免长按反弹）；在电脑 `Idle` 态按下经 `WM_HOTKEY` 触发，先通过单次 `probe_focus_and_remember_at` 探测焦点并刷新外接输入缓存——若电视已在电视系统且开启自动接管，跳过 `HOME` 直接挂载键鼠控制；若已在电视系统且关闭自动接管，则切回 `PcSource`；否则切到电视系统并按配置自动接管。浮窗的 DP、HDMI 1、HDMI 2 按钮始终切换到所点的接口。
   - 使用遥控器切回任一外接输入时，`dp_watcher.rs` 通过常驻 `adb shell` 检测到 `ExternalSourceActivity`，发送 `WM_DP_RETURNED`。主线程结束控制并刷新状态，无需再次切源。若之前临时切成了「仅电脑屏幕」，程序会恢复扩展布局，合盖时则推迟到开盖后恢复。
 - **首次刷新时自动发现设备**
   - 启动后首次刷新状态时，若连接失败，`main.rs` 中的 `trigger_refresh()` 会尝试一次局域网扫描。无论首次连接是否成功，`STARTUP_AUTO_SCAN_DONE` 都会阻止后续普通刷新重复扫描。点击浮窗红点重连时，若连接失败仍可再次扫描。
@@ -194,7 +194,7 @@ Key.Power=Ctrl+Alt+P
 
 ## 5. 发布检查清单
 
-1. 在 Windows 上运行 `cargo test --locked`（默认执行 154 项单元与接缝状态机测试，跳过 3 项桌面集成测试以防静默改动本机剪贴板或注入按键），并在干净桌面环境运行 `cargo test --locked --test win32_integration -- --ignored --test-threads=1`（共 3 项串行 Win32 桌面集成测试），确认全部通过、零警告。运行 `cargo build --release --locked`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前依次跑通单元测试与显式启用的串行 Win32 桌面集成测试，用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，验证 ComCtl32 v6 和 PerMonitorV2 清单，校验标签与 `Cargo.toml`/`assets/app.manifest`/`extras/scoop/mikvm.json` 版本一致，对锁定版本的 `scrcpy` 压缩包校验 SHA-256，并通过 `extras/Fcitx5TvFix/verify.ps1` 以锁定工具链（Eclipse Temurin `17.0.14+7` + `build-tools;34.0.0` + `android-34` + 官方 `io.github.libxposed:api:101.0.1` AAR）强制核验预编译 APK 的固定 SHA-256、v1/v2/v3 签名证书指纹、ZIP 条目白名单及全部未签名载荷（`AndroidManifest.xml`/`resources.arsc`/`classes.dex`/`META-INF/xposed/*`）逐字节源码重建一致性。
+1. 在 Windows 上运行 `cargo test --locked`（默认执行 157 项单元与接缝状态机测试，跳过 3 项桌面集成测试以防静默改动本机剪贴板或注入按键），并在干净桌面环境运行 `cargo test --locked --test win32_integration -- --ignored --test-threads=1`（共 3 项串行 Win32 桌面集成测试），确认全部通过、零警告。运行 `cargo build --release --locked`，确认无错误和警告。GNU 构建用 `objdump -p` 检查 DLL。MSVC 构建通过 [Cargo 配置](../.cargo/config.toml) 静态链接运行库。CI 在打包前依次跑通单元测试与显式启用的串行 Win32 桌面集成测试，用 `dumpbin /dependents` 检查 MSVC 产物只依赖允许的 Windows 系统 DLL，验证 ComCtl32 v6 和 PerMonitorV2 清单，校验标签与 `Cargo.toml`/`assets/app.manifest`/`extras/scoop/mikvm.json` 版本一致，对锁定版本的 `scrcpy` 压缩包校验 SHA-256，并通过 `extras/Fcitx5TvFix/verify.ps1` 以锁定工具链（Eclipse Temurin `17.0.14+7` + `build-tools;34.0.0` + `android-34` + 官方 `io.github.libxposed:api:101.0.1` AAR）强制核验预编译 APK 的固定 SHA-256、v1/v2/v3 签名证书指纹、ZIP 条目白名单及全部未签名载荷（`AndroidManifest.xml`/`resources.arsc`/`classes.dex`/`META-INF/xposed/*`）逐字节源码重建一致性。
 2. 确认没有把个人 `AGENTS.local.md`、`config.ini`、`*.log`、`*.log.old`、`HANDOFF.md`、`.handoffs/`、`scrcpy/`、`*.exe`、`*.jks` 提交进仓库（`git status` 干净）。
 3. 更新版本号（`Cargo.toml`、`Cargo.lock`、`assets/app.manifest`、`extras/scoop/mikvm.json`），提交并推送 `main`。
 4. 打附注标签推送：`git tag -a vX.Y.Z --cleanup=verbatim -F <notes.txt> && git push origin vX.Y.Z`。GitHub Actions 将在独立受控的 `release` job 中自动以纯净版本号 `vX.Y.Z` 作为 Release 标题、提取标签摘要与正文作为简洁 Release Notes，生成 SLSA 构建溯源证明（`actions/attest-build-provenance`），并自动编译附带 `MiKVM-windows-x64-full.zip`、`MiKVM-windows-x64-lite.zip`、`Fcitx5TvFix-v1.0.1.apk` 与 `SHA256SUMS.txt`。

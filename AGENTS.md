@@ -70,7 +70,7 @@ MiKVM/
 │   └── scoop/mikvm.json           # Scoop package manifest template with autoupdate & SHA256SUMS support
 ├── .github/
 │   ├── ISSUE_TEMPLATE/bug_report.yml  # User-facing GitHub Bug Report form (guides attaching mikvm.log)
-│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows unit tests (154) + serial Win32 desktop integration tests (3), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
+│   └── workflows/release.yml      # Least-privilege SHA-pinned CI: Windows unit tests (157) + serial Win32 desktop integration tests (3), version/manifest/DLL/scrcpy SHA-256 & Fcitx5TvFix APK cert/source-parity gates, tag-only release + SLSA provenance attestations
 ├── tests/
 │   └── win32_integration.rs       # Independent serial opt-in (#[ignore]) Win32 desktop integration suite (--ignored --test-threads=1): real clipboard privacy filtering (with non-plain clipboard clobber guard), real MiKVM.exe apply_update.ps1 ready-handshake E2E (25s bounded timeout), and WH_KEYBOARD_LL + SendInput smoke test
 └── src/
@@ -138,9 +138,9 @@ MiKVM/
    - Suppress Windows 5x-Shift StickyKeys popup via `StickyKeysGuard` (`SPI_SETSTICKYKEYS` without registry write) strictly while capturing TV, and restore on standby/exit.
    - Because there is no focus-stealing `scrcpy.exe` window, Windows IMEs are never disturbed (`src/ime.rs` is retired).
 
-4. **Unified `WH_KEYBOARD_LL` / `WH_MOUSE_LL` & Dead-Channel Bailout (Never Re-introduce `RegisterHotKey`)**
-   - Windows reserves `VK_F12` for debuggers and blocks `RegisterHotKey` on it.
-   - `TvStandby` keeps `WH_KEYBOARD_LL` active *only* for `KeyAction::is_standby_global()` (`ReturnDp` and `ToggleFocus`), passing all other keys straight to Windows; `Idle` uninstalls hooks completely.
+4. **Unified `WH_KEYBOARD_LL` / `WH_MOUSE_LL`, `Idle` Bidirectional `RegisterHotKey` & Dead-Channel Bailout**
+   - Windows reserves bare `VK_F12` for debuggers and blocks `RegisterHotKey` on it, so active TV capture and `TvStandby` continue using `WH_KEYBOARD_LL` exclusively (never replace TV-session hooks with `RegisterHotKey`).
+   - `TvStandby` keeps `WH_KEYBOARD_LL` active *only* for `KeyAction::is_standby_global()` (`ReturnDp` and `ToggleFocus`), passing all other keys straight to Windows; `Idle` uninstalls low-level hooks completely and registers ONLY the single bidirectional `Key.ReturnDp` chord via Win32 `RegisterHotKey` (`MOD_NOREPEAT`, 0% idle CPU, conflict-checked in `keymap_ui` and skipped in `IS_TEST_INSTANCE`). Pressing it in `Idle` probes live focus + `mitv.tvplayer.hdmi.last.source` (`probe_focus_and_remember_at`): if TV is already active (e.g. via physical remote) and `AutoTakeoverOnTv=True`, it attaches control directly without sending `HOME`; if `AutoTakeoverOnTv=False`, it returns to `PcSource`; otherwise it switches to TV (+ takeover). A 700ms post-return cooldown prevents held-key bounce across `TvFocused -> Idle`, and `swallow_if_physically_down(return_dp_vk)` prevents held-key leak across `Idle -> TvFocused`.
    - **Dead-channel bailout guard**: Before swallowing any PC keystroke or mouse event in `TvFocused`/`TvLocked`, hooks check `is_tv_channel_live_or_bail()` — if `GLOBAL_CLIENT` is missing or `!is_alive()`, they immediately post `WM_CONTROL_EXITED` (once, with `wParam=1` so the UI thread logs the bailout with zero disk I/O inside the hook) and pass the input straight through via `CallNextHookEx` so PC input can never be swallowed into a dead channel!
    - Use lock-free 256-bit `SWALLOWED_VKS` (`[AtomicU64; 4]`) and `try_lock()` inside hook callbacks; NEVER block or call `diag_log!` inside a low-level hook. Include `MOD_WIN` in both `standby_mod_mask()` and `tv_held_mod_mask()` so Windows shortcuts (`Win+Shift+S`, `Win+D`) are never hijacked.
    - **Keydown routing order (`decide_tv_keydown`)**: In `TvFocused`/`TvLocked`, skip repeated modifiers already in `SWALLOWED_VKS`, then match hotkeys FIRST so `action.is_repeatable()` (`VolUp`/`VolDown`/`BrightnessUp`/`BrightnessDown`) auto-repeats cleanly while held; only swallow unmatched already-swallowed keys right before forwarding `ACTION_DOWN` to Android TV (preventing stuck keys when a switch hotkey is held across `TvStandby -> TvFocused`).

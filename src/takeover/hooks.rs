@@ -194,6 +194,17 @@ pub(super) fn release_pc_modifiers_and_swallow() {
     }
 }
 
+/// Marks a non-modifier trigger key (such as `Key.ReturnDp` held across `Idle -> TvFocused`)
+/// as swallowed if it is still physically down when TV capture begins, preventing auto-repeat
+/// characters from leaking into Android TV before the user releases the combo.
+pub(super) fn swallow_if_physically_down(vk: u16) {
+    unsafe {
+        if (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
+            swallowed_test_and_set(vk);
+        }
+    }
+}
+
 /// Transfers any modifiers held during TvFocused into SWALLOWED_VKS before leaving capture,
 /// so releasing Ctrl+Alt after pressing Ctrl+Alt+S doesn't leak stray KEYUPs to Windows.
 pub(super) fn swallow_currently_held_modifiers() {

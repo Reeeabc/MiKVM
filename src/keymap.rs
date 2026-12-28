@@ -17,6 +17,25 @@ impl KeyChord {
         Self { mods, vk }
     }
 
+    /// Converts MiKVM's internal modifier bits into Win32 `RegisterHotKey` flags
+    /// (`MOD_CONTROL` / `MOD_ALT` differ in bit order from `MOD_CTRL` / `MOD_ALT`).
+    pub const fn win32_hotkey_modifiers(self) -> u32 {
+        let mut flags = MOD_NOREPEAT;
+        if (self.mods & MOD_CTRL) != 0 {
+            flags |= MOD_CONTROL;
+        }
+        if (self.mods & MOD_ALT) != 0 {
+            flags |= windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_ALT;
+        }
+        if (self.mods & MOD_SHIFT) != 0 {
+            flags |= windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_SHIFT;
+        }
+        if (self.mods & MOD_WIN) != 0 {
+            flags |= windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_WIN;
+        }
+        flags
+    }
+
     pub fn format(self) -> String {
         let mut parts: Vec<String> = Vec::with_capacity(4);
         if (self.mods & MOD_CTRL) != 0 {
@@ -130,7 +149,7 @@ impl KeyAction {
 
     pub const fn label(self) -> &'static str {
         match self {
-            KeyAction::ReturnDp => "切回电脑信号源",
+            KeyAction::ReturnDp => "切换信号源 (电脑↔电视)",
             KeyAction::ToggleFocus => "切换键鼠焦点 (PC↔电视)",
             KeyAction::Back => "返回 (Back)",
             KeyAction::Home => "主页 (Home)",
@@ -161,6 +180,11 @@ impl KeyAction {
 
     pub const fn is_standby_global(self) -> bool {
         matches!(self, KeyAction::ReturnDp | KeyAction::ToggleFocus)
+    }
+
+    /// Active even in `Idle` on the PC desktop via Win32 `RegisterHotKey`.
+    pub const fn is_idle_global(self) -> bool {
+        matches!(self, KeyAction::ReturnDp)
     }
 
     pub const fn android_keycode(self) -> Option<i32> {
@@ -254,12 +278,18 @@ impl KeyMap {
         }
         let conflict = self.find_conflict(action, chord);
         if conflict.is_some_and(KeyAction::is_required) {
-            return format!("{key} 已用于切回电脑，请换一个键");
+            return format!("{key} 已用于切换信号源，请换一个键");
         }
         let mut hint = "";
         match shortcut_warning(action, chord) {
             Some(ShortcutWarning::Confirm(effect)) => {
-                let scope = if action.is_standby_global() { "电视待命或接管时" } else { "接管电视时" };
+                let scope = if action.is_idle_global() {
+                    "电脑和电视下"
+                } else if action.is_standby_global() {
+                    "电视待命或接管时"
+                } else {
+                    "接管电视时"
+                };
                 let prompt = format!("{key} 通常用于{effect}。{scope}，MiKVM 可能拦截这个快捷键。\n\n仍要用于「{}」吗？", action.label());
                 if !confirm(&prompt) {
                     return "已取消，原快捷键保持不变".into();
@@ -361,13 +391,13 @@ impl KeyMap {
     pub fn summary_text(&self) -> String {
         let f = |a: KeyAction| self.format_action(a);
         format!(
-            "当前遥控快捷键（遥控键仅控制电视时生效，切焦点/回电脑多屏待命也可用）：\r\n\
-             • 切焦点 (PC↔电视) / 切回电脑：{} / {}\r\n\
+            "当前快捷键（切源随时全局生效，切焦点多屏待命可用，其余仅控电视）：\r\n\
+             • 切源 (电脑↔电视) / 切焦点：{} / {}\r\n\
              • 返回 / 主页 / 菜单 / 语音：{} / {} / {} / {}\r\n\
              • 音量 + / - / 静音：{} / {} / {}\r\n\
              • 亮度 + / - / 息屏：{} / {} / {}",
-            f(KeyAction::ToggleFocus),
             f(KeyAction::ReturnDp),
+            f(KeyAction::ToggleFocus),
             f(KeyAction::Back),
             f(KeyAction::Home),
             f(KeyAction::Menu),
@@ -441,24 +471,40 @@ fn shortcut_warning(action: KeyAction, chord: KeyChord) -> Option<ShortcutWarnin
     if !system.is_empty() {
         return Some(Confirm(system));
     }
-    // Ordinary remote actions never intercept PC input in standby.
+    // Ordinary remote actions never intercept PC input in standby or idle.
     if !action.is_standby_global() {
         return None;
     }
     if mods == 0 {
-        return Some(Hint("电视待命时会拦截此单键，建议加 Ctrl 或 Alt。"));
+        return if action.is_idle_global() {
+            Some(Confirm("日常单键操作"))
+        } else {
+            Some(Hint("电视待命时会拦截此单键，建议加 Ctrl 或 Alt。"))
+        };
     }
     if mods != MOD_CTRL {
         return None;
     }
-    match u8::try_from(vk).ok()? {
-        b'W' => Some(Hint("电视待命时可能影响关闭标签页。")),
-        b'T' => Some(Hint("电视待命时可能影响新建标签页。")),
-        b'N' => Some(Hint("电视待命时可能影响新建窗口。")),
-        b'P' => Some(Hint("电视待命时可能影响打印。")),
-        b'R' => Some(Hint("电视待命时可能影响刷新页面。")),
-        b'C' | b'V' | b'X' | b'A' | b'Z' | b'S' | b'F' => Some(Hint("电视待命时可能影响常用编辑快捷键。")),
-        _ => None,
+    let common_effect = match u8::try_from(vk).ok()? {
+        b'W' => "关闭标签页",
+        b'T' => "新建标签页",
+        b'N' => "新建窗口",
+        b'P' => "打印",
+        b'R' => "刷新页面",
+        b'C' | b'V' | b'X' | b'A' | b'Z' | b'S' | b'F' => "常用编辑快捷键",
+        _ => return None,
+    };
+    if action.is_idle_global() {
+        Some(Confirm(common_effect))
+    } else {
+        Some(Hint(match u8::try_from(vk).ok()? {
+            b'W' => "电视待命时可能影响关闭标签页。",
+            b'T' => "电视待命时可能影响新建标签页。",
+            b'N' => "电视待命时可能影响新建窗口。",
+            b'P' => "电视待命时可能影响打印。",
+            b'R' => "电视待命时可能影响刷新页面。",
+            _ => "电视待命时可能影响常用编辑快捷键。",
+        }))
     }
 }
 
@@ -703,13 +749,46 @@ mod tests {
         for key in ["Esc", "F11", "F12", "Ctrl+W", "Ctrl+T", "Ctrl+N", "Ctrl+P", "Ctrl+R"] {
             let chord = KeyChord::parse(key).unwrap();
             assert_eq!(shortcut_warning(KeyAction::Back, chord), None);
-            assert!(matches!(shortcut_warning(KeyAction::ReturnDp, chord), Some(ShortcutWarning::Hint(_))));
+            assert!(matches!(shortcut_warning(KeyAction::ToggleFocus, chord), Some(ShortcutWarning::Hint(_))));
+            // Always-global source switch requires explicit confirmation on bare keys / common Ctrl shortcuts
+            assert!(matches!(shortcut_warning(KeyAction::ReturnDp, chord), Some(ShortcutWarning::Confirm(_))));
         }
         let mut km = KeyMap::default();
         let shortcut = KeyChord::parse("Ctrl+W").unwrap();
         let message = km.record(KeyAction::ToggleFocus, shortcut, |_| panic!());
         assert!(message.contains("关闭标签页"));
         assert_eq!(km.get(KeyAction::ToggleFocus), Some(shortcut));
+
+        // ReturnDp prompts confirmation for Ctrl+C and keeps old binding if user declines
+        let ctrl_c = KeyChord::parse("Ctrl+C").unwrap();
+        let prev_dp = km.get(KeyAction::ReturnDp);
+        km.record(KeyAction::ReturnDp, ctrl_c, |_| false);
+        assert_eq!(km.get(KeyAction::ReturnDp), prev_dp);
+        km.record(KeyAction::ReturnDp, ctrl_c, |_| true);
+        assert_eq!(km.get(KeyAction::ReturnDp), Some(ctrl_c));
+    }
+
+    #[test]
+    fn win32_hotkey_modifiers_map_swapped_ctrl_alt_bits_with_norepeat() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
+
+        let ctrl_alt = KeyChord::new(MOD_CTRL | MOD_ALT, b'D' as u16);
+        assert_eq!(
+            ctrl_alt.win32_hotkey_modifiers(),
+            kb::MOD_CONTROL | kb::MOD_ALT | kb::MOD_NOREPEAT
+        );
+        let ctrl_only = KeyChord::new(MOD_CTRL, b'T' as u16);
+        assert_eq!(
+            ctrl_only.win32_hotkey_modifiers(),
+            kb::MOD_CONTROL | kb::MOD_NOREPEAT
+        );
+        let alt_shift = KeyChord::new(MOD_ALT | MOD_SHIFT, VK_F9);
+        assert_eq!(
+            alt_shift.win32_hotkey_modifiers(),
+            kb::MOD_ALT | kb::MOD_SHIFT | kb::MOD_NOREPEAT
+        );
+        let bare = KeyChord::new(0, VK_F11);
+        assert_eq!(bare.win32_hotkey_modifiers(), kb::MOD_NOREPEAT);
     }
 
     #[test]
@@ -730,8 +809,11 @@ mod tests {
         let dp_chord = km.get(KeyAction::ReturnDp).unwrap();
         assert_eq!(km.find_conflict(KeyAction::ToggleFocus, dp_chord), Some(KeyAction::ReturnDp));
         assert!(KeyAction::ReturnDp.is_standby_global());
+        assert!(KeyAction::ReturnDp.is_idle_global());
         assert!(KeyAction::ToggleFocus.is_standby_global());
+        assert!(!KeyAction::ToggleFocus.is_idle_global());
         assert!(!KeyAction::Back.is_standby_global());
+        assert!(!KeyAction::Back.is_idle_global());
         assert!(KeyAction::ReturnDp.is_required());
         assert!(!KeyAction::ToggleFocus.is_required());
     }

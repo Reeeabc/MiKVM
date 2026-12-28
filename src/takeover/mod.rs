@@ -38,7 +38,7 @@ use edge::{
 use hooks::{
     install_keyboard_hook, install_mouse_hook, release_pc_modifiers_and_swallow,
     reset_dead_client_guard, set_raw_input_device, swallow_currently_held_modifiers,
-    uninstall_keyboard_hook, uninstall_mouse_hook, StickyKeysGuard,
+    swallow_if_physically_down, uninstall_keyboard_hook, uninstall_mouse_hook, StickyKeysGuard,
 };
 use state::*;
 use std::path::PathBuf;
@@ -725,6 +725,17 @@ impl TakeoverSession {
         // BEFORE switching MODE_ATOMIC so Windows never gets stuck with Ctrl/Shift/Alt held!
         if next.is_tv_capturing() && !prev.is_tv_capturing() {
             release_pc_modifiers_and_swallow();
+            if prev == TakeoverMode::Idle {
+                if let Some(vk) = self
+                    .cfg
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.keymap.get(crate::keymap::KeyAction::ReturnDp))
+                    .map(|ch| ch.vk)
+                {
+                    swallow_if_physically_down(vk);
+                }
+            }
         }
 
         MODE_ATOMIC.store(next as u8, Ordering::Release);

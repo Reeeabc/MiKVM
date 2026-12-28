@@ -19,7 +19,7 @@ mod sys_dll;
 mod takeover;
 mod update;
 
-use crate::adb::DeviceController;
+use crate::adb::{DeviceController, Focus};
 use crate::config::{
     exe_dir, from_wide, is_system_dark_mode, resolve_asset_dir, resolve_data_dir,
     resolve_scrcpy_dir, to_wide, AppConfig, DeviceStatus, SignalSource,
@@ -33,6 +33,7 @@ use crate::flyout::{
     update_flyout_status, was_just_hidden, FlyoutAction,
 };
 use crate::gdi::{create_tray_icon, GdipGuard};
+use crate::keymap::{KeyAction, KeyChord};
 use crate::keymap_ui::refresh_keymap_theme;
 use crate::lan_scan::{apply_rediscovered_address, rediscover_xiaomi_tv};
 use crate::settings_ui::{refresh_settings_theme, show_settings_window};
@@ -62,10 +63,12 @@ extern "system" {
         b_initial_owner: i32,
         lp_name: *const u16,
     ) -> *mut std::ffi::c_void;
+    fn GetTickCount64() -> u64;
 }
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -85,6 +88,9 @@ const WM_SHOW_BALLOON: u32 = WM_APP + 4;
 const TIMER_TRAY_RETRY: usize = 2;
 const TIMER_TEST_AUTO_EXIT: usize = 3;
 const MAX_TRAY_RETRIES: u32 = 10;
+const HOTKEY_ID_SWITCH_SOURCE: i32 = 1;
+const HOTKEY_ID_PROBE: i32 = 2;
+const RETURN_HOTKEY_COOLDOWN_MS: u64 = 700;
 
 fn resolve_instance_mutex_name(env_val: Option<&str>) -> (String, bool) {
     if let Some(raw) = env_val {
@@ -154,6 +160,34 @@ const IDM_EXIT: usize = 1007;
 static STATUS_REVISION: AtomicU32 = AtomicU32::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static STARTUP_AUTO_SCAN_DONE: AtomicBool = AtomicBool::new(false);
+static LAST_RETURN_TO_PC_MS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleTogglePlan {
+    /// TV is already on TV system and auto-takeover is enabled: attach control without sending HOME.
+    AttachControlOnly,
+    /// TV is on an external PC input (or unknown): switch to TV system (with optional takeover).
+    SwitchToTv { auto_takeover: bool },
+    /// TV is already on TV system and auto-takeover is disabled: switch back to configured PC source.
+    ReturnToPc,
+}
+
+fn decide_idle_toggle_plan(focus: Option<Focus>, auto_takeover: bool) -> IdleTogglePlan {
+    match focus {
+        Some(Focus::TV) if auto_takeover => IdleTogglePlan::AttachControlOnly,
+        Some(Focus::TV) => IdleTogglePlan::ReturnToPc,
+        Some(Focus::External) | None => IdleTogglePlan::SwitchToTv { auto_takeover },
+    }
+}
+
+fn is_within_return_cooldown(last_ms: u64, now_ms: u64) -> bool {
+    last_ms != 0 && now_ms.saturating_sub(last_ms) < RETURN_HOTKEY_COOLDOWN_MS
+}
+
+fn record_return_to_pc_tick() {
+    let now = unsafe { GetTickCount64() }.max(1);
+    LAST_RETURN_TO_PC_MS.store(now, Ordering::Release);
+}
 
 const DEFAULT_PLACEHOLDER_ADDR: &str = "192.168.1.200:5555";
 
@@ -173,6 +207,7 @@ struct AppHost {
     idle_icon: HICON,
     active_icon: HICON,
     lid_notify: HPOWERNOTIFY,
+    global_hotkey: Option<KeyChord>,
 }
 
 enum DeferredTakeoverEvent {
@@ -570,6 +605,210 @@ fn handle_source_switch(explicit_src: Option<SignalSource>) {
     });
 }
 
+fn sync_global_switch_hotkey(show_conflict_balloon: bool) {
+    if IS_TEST_INSTANCE.load(Ordering::Acquire) {
+        return;
+    }
+    let Some((hwnd, current, desired)) = with_host(|h| {
+        let desired = h
+            .cfg
+            .lock()
+            .ok()
+            .and_then(|c| c.keymap.get(KeyAction::ReturnDp));
+        (h.hwnd, h.global_hotkey, desired)
+    }) else {
+        return;
+    };
+    if current == desired {
+        return;
+    }
+    if current.is_some() {
+        unsafe {
+            UnregisterHotKey(hwnd, HOTKEY_ID_SWITCH_SOURCE);
+        }
+        with_host(|h| h.global_hotkey = None);
+    }
+    let Some(chord) = desired else {
+        return;
+    };
+    let ok = unsafe {
+        RegisterHotKey(
+            hwnd,
+            HOTKEY_ID_SWITCH_SOURCE,
+            chord.win32_hotkey_modifiers(),
+            chord.vk as u32,
+        ) != 0
+    };
+    if ok {
+        with_host(|h| h.global_hotkey = Some(chord));
+        diag_log!("HOTKEY", "registered global switch hotkey {}", chord.format());
+    } else {
+        let err = unsafe { GetLastError() };
+        diag_log!(
+            "HOTKEY",
+            "RegisterHotKey({}) failed err={}",
+            chord.format(),
+            err
+        );
+        if show_conflict_balloon {
+            let msg = format!(
+                "全局快捷键 {} 已被系统或其他程序占用（电脑画面下将无法直接触发，控制电视时仍可回切），请在「设置 → 自定义快捷键」中修改",
+                chord.format()
+            );
+            unsafe {
+                show_tray_balloon(hwnd, "MiKVM", &msg);
+            }
+        }
+    }
+}
+
+/// Checks whether `chord` can be registered via Win32 `RegisterHotKey` on the UI thread
+/// without stealing MiKVM's own active registration.
+pub(crate) fn is_global_hotkey_available(chord: KeyChord) -> bool {
+    if IS_TEST_INSTANCE.load(Ordering::Acquire) {
+        return true;
+    }
+    let Some((hwnd, current)) = with_host(|h| (h.hwnd, h.global_hotkey)) else {
+        return true;
+    };
+    if current == Some(chord) {
+        return true;
+    }
+    unsafe {
+        let ok = RegisterHotKey(
+            hwnd,
+            HOTKEY_ID_PROBE,
+            chord.win32_hotkey_modifiers(),
+            chord.vk as u32,
+        ) != 0;
+        if ok {
+            UnregisterHotKey(hwnd, HOTKEY_ID_PROBE);
+        }
+        ok
+    }
+}
+
+fn handle_global_switch_hotkey() {
+    if crate::keymap_ui::is_recording() {
+        return;
+    }
+    if current_mode().is_session_active() {
+        return;
+    }
+    let now = unsafe { GetTickCount64() };
+    if is_within_return_cooldown(LAST_RETURN_TO_PC_MS.load(Ordering::Acquire), now) {
+        return;
+    }
+    if is_recovering() {
+        record_return_to_pc_tick();
+        handle_source_switch(None);
+        return;
+    }
+    handle_idle_bidirectional_switch();
+}
+
+fn handle_idle_bidirectional_switch() {
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    hide_flyout();
+
+    let Some((hwnd, cfg, dev, starter)) = with_host(|h| {
+        (
+            h.hwnd as usize,
+            Arc::clone(&h.cfg),
+            Arc::clone(&h.dev),
+            h.starter.clone(),
+        )
+    }) else {
+        BUSY.store(false, Ordering::Release);
+        return;
+    };
+
+    std::thread::spawn(move || {
+        let (addr, auto_to) = cfg
+            .lock()
+            .map(|c| (c.tv_address.clone(), c.auto_takeover_on_tv))
+            .unwrap_or_default();
+        let mut confirmed = None;
+        let mut watch = false;
+        let result = (|| {
+            let Some((target_addr, epoch)) =
+                ensure_connected_or_rediscover(hwnd, &cfg, &dev, &addr)
+            else {
+                return Err(format!("无法连接到 {}", addr));
+            };
+            let focus = dev.probe_focus_and_remember_at(&target_addr, epoch)?;
+            match decide_idle_toggle_plan(focus, auto_to) {
+                IdleTogglePlan::AttachControlOnly => {
+                    diag_log!(
+                        "SWITCH",
+                        "global hotkey: TV already active; attaching control without HOME"
+                    );
+                    let params = starter.start_control_params();
+                    TakeoverSession::run_start_control_blocking(params, None)?;
+                    confirmed = Some(SignalSource::TvSystem);
+                    watch = true;
+                    Ok(())
+                }
+                IdleTogglePlan::SwitchToTv { auto_takeover } => {
+                    let mut switch = |device: &str| {
+                        if dev.device_epoch() != epoch
+                            || !device.trim().eq_ignore_ascii_case(target_addr.trim())
+                        {
+                            return Err("电视地址已变更，请重新切换".into());
+                        }
+                        dev.switch_source(device, SignalSource::TvSystem)?;
+                        confirmed = Some(SignalSource::TvSystem);
+                        Ok(())
+                    };
+                    if auto_takeover {
+                        let params = starter.start_control_params();
+                        TakeoverSession::run_start_control_blocking(params, Some(&mut switch))?;
+                        watch = true;
+                        Ok(())
+                    } else {
+                        switch(&target_addr)
+                    }
+                }
+                IdleTogglePlan::ReturnToPc => {
+                    let src = dev.resolve_pc_source_or_query_at(&target_addr, epoch)?;
+                    if dev.device_epoch() != epoch
+                        || !dev.tv_address().trim().eq_ignore_ascii_case(target_addr.trim())
+                    {
+                        return Err("电视地址已变更，请重新切换".into());
+                    }
+                    dev.switch_source(&target_addr, src)?;
+                    confirmed = Some(src);
+                    Ok(())
+                }
+            }
+        })();
+
+        if let Some(src) = confirmed {
+            let start_watch = watch && result.is_ok();
+            unsafe {
+                PostMessageW(
+                    hwnd as HWND,
+                    WM_SOURCE_CONFIRMED,
+                    src as WPARAM,
+                    start_watch as LPARAM,
+                );
+            }
+        }
+        if let Err(reason) = result {
+            diag_log!("ERR", "global switch hotkey: {}", reason);
+            let text = if confirmed == Some(SignalSource::TvSystem) {
+                format!("已切到电视，键鼠接管失败。可从托盘重试。{}", reason)
+            } else {
+                reason
+            };
+            post_boxed_msg(hwnd as HWND, WM_SHOW_BALLOON, confirmed.is_none() as WPARAM, text);
+        }
+        BUSY.store(false, Ordering::Release);
+    });
+}
+
 fn start_control_only() {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
@@ -653,7 +892,9 @@ fn sync_tray_visual(force_add: bool) -> bool {
                     Some(fk) => format!("MiKVM 电视待命 · 焦点在电脑 (滑边或 {} 切入)", fk),
                     None => "MiKVM 电视待命 · 焦点在电脑 (滑边切入)".to_string(),
                 },
-                TakeoverMode::Idle => "MiKVM — 信号源 / 背光 / 多屏键鼠控制".to_string(),
+                TakeoverMode::Idle => {
+                    format!("MiKVM — 信号源 / 背光 / 多屏键鼠 ({} 切电视)", dp_key)
+                }
             }
         };
         unsafe {
@@ -692,6 +933,7 @@ fn open_settings() {
         dev,
         move || {
             let _ = next_nonzero_u32(&STATUS_REVISION);
+            sync_global_switch_hotkey(true);
             dispatch_takeover_event(DeferredTakeoverEvent::SyncConfig);
             if is_flyout_visible() {
                 trigger_refresh(false);
@@ -717,6 +959,11 @@ fn exit_app() {
     }
     let host = APP_HOST.with(|cell| cell.borrow_mut().take());
     if let Some(h) = host {
+        if h.global_hotkey.is_some() {
+            unsafe {
+                UnregisterHotKey(h.hwnd, HOTKEY_ID_SWITCH_SOURCE);
+            }
+        }
         h.dev.stop_daemon_now();
         unregister_lid_notification(h.lid_notify);
         unsafe {
@@ -905,7 +1152,14 @@ unsafe extern "system" fn host_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             0
         }
+        WM_HOTKEY => {
+            if wp as i32 == HOTKEY_ID_SWITCH_SOURCE {
+                handle_global_switch_hotkey();
+            }
+            0
+        }
         WM_TRIGGER_RETURN_DP => {
+            record_return_to_pc_tick();
             handle_source_switch(None);
             0
         }
@@ -1166,6 +1420,7 @@ fn main() {
             idle_icon,
             active_icon,
             lid_notify: 0,
+            global_hotkey: None,
         });
     });
 
@@ -1203,12 +1458,7 @@ fn main() {
     });
 
     unsafe {
-        if !set_tray_icon_state(
-            host_hwnd,
-            idle_icon,
-            "MiKVM — 信号源 / 背光 / 多屏键鼠控制",
-            true,
-        ) {
+        if !sync_tray_visual(true) {
             diag_log!("TRAY", "initial NIM_ADD failed; scheduling retry timer");
             TRAY_RETRY_COUNT.store(0, Ordering::Relaxed);
             SetTimer(host_hwnd, TIMER_TRAY_RETRY, 1500, None);
@@ -1219,6 +1469,8 @@ fn main() {
                 "无法读取现有 config.ini，已按默认配置运行并禁止自动覆写。请在设置页手动保存或检查文件编码。",
             );
         }
+
+        sync_global_switch_hotkey(cfg_load_err.is_none());
 
         update::signal_update_ready();
 
@@ -1256,6 +1508,44 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_toggle_plan_covers_pc_remote_tv_and_manual_takeover_modes() {
+        // AutoTakeoverOnTv=true: PC or unknown switches to TV+takeover; already on TV attaches without HOME
+        assert_eq!(
+            decide_idle_toggle_plan(Some(Focus::External), true),
+            IdleTogglePlan::SwitchToTv { auto_takeover: true }
+        );
+        assert_eq!(
+            decide_idle_toggle_plan(None, true),
+            IdleTogglePlan::SwitchToTv { auto_takeover: true }
+        );
+        assert_eq!(
+            decide_idle_toggle_plan(Some(Focus::TV), true),
+            IdleTogglePlan::AttachControlOnly
+        );
+
+        // AutoTakeoverOnTv=false: pure bidirectional PC <-> TV source toggle
+        assert_eq!(
+            decide_idle_toggle_plan(Some(Focus::External), false),
+            IdleTogglePlan::SwitchToTv { auto_takeover: false }
+        );
+        assert_eq!(
+            decide_idle_toggle_plan(None, false),
+            IdleTogglePlan::SwitchToTv { auto_takeover: false }
+        );
+        assert_eq!(
+            decide_idle_toggle_plan(Some(Focus::TV), false),
+            IdleTogglePlan::ReturnToPc
+        );
+
+        // Post-return cooldown prevents held ReturnDp auto-repeat from bouncing straight back to TV
+        assert!(!is_within_return_cooldown(0, 100));
+        assert!(is_within_return_cooldown(1000, 1000));
+        assert!(is_within_return_cooldown(1000, 1699));
+        assert!(!is_within_return_cooldown(1000, 1700));
+        assert!(!is_within_return_cooldown(1000, 5000));
+    }
 
     #[test]
     fn test_isolation_mutex_and_auto_exit_guards_never_affect_production() {

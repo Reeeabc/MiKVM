@@ -110,6 +110,10 @@ pub fn active_dialog_hwnd_when_not_recording() -> HWND {
     })
 }
 
+pub fn is_recording() -> bool {
+    REC_HWND.load(Ordering::Acquire) != 0
+}
+
 pub fn refresh_keymap_theme() {
     let pal = ThemePalette::current();
     let new_bg = unsafe { CreateSolidBrush(pal.win32_bg_bgr) };
@@ -316,13 +320,13 @@ where
 
         make_ctrl(
             "STATIC",
-            "提示：遥控快捷键仅在控制电视时生效；切焦点/回电脑在多屏待命态同样可用",
+            "提示：切换信号源在电脑/电视下全局生效；切焦点多屏待命可用；其余仅控电视生效",
             0,
             0,
             pad,
             480.0,
             inner,
-            42.0,
+            44.0,
             ID_LBL_MSG,
         );
 
@@ -431,7 +435,7 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     refresh_key_buttons(hwnd, &draft, None);
                     set_msg(
                         hwnd,
-                        "提示：遥控快捷键仅在控制电视时生效；切焦点/回电脑在多屏待命态同样可用",
+                        "提示：切换信号源在电脑/电视下全局生效；切焦点多屏待命可用；其余仅控电视生效",
                     );
                 }
             }
@@ -449,7 +453,7 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             });
             let Some((action, mut draft)) = pending else { return 0 };
             uninstall_recorder_hook();
-            let status = draft.record(action, chord, |prompt| {
+            let mut status = draft.record(action, chord, |prompt| {
                 MessageBoxW(
                     hwnd,
                     to_wide(prompt).as_ptr(),
@@ -457,6 +461,14 @@ unsafe extern "system" fn keymap_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
                 ) == IDYES
             });
+            if action.is_idle_global()
+                && draft.get(action) == Some(chord)
+                && !crate::is_global_hotkey_available(chord)
+            {
+                status.push_str(
+                    "\r\n注意：该键当前被系统或其他程序占用，电脑画面下可能无法触发，建议更换。",
+                );
+            }
             let updated = KEYMAP_STATE.with(|c| {
                 let mut b = c.borrow_mut();
                 let Some(st) = b.as_mut() else { return false };

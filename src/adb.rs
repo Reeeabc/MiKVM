@@ -368,6 +368,40 @@ impl DeviceController {
         if rc == 0 { parse_focus(&out) } else { None }
     }
 
+    /// Probes live TV focus AND `mitv.tvplayer.hdmi.last.source` in a single shell call bound to
+    /// `(addr, epoch)`, caching any recognized DP/HDMI input so `PcSource::Auto` stays consistent
+    /// even when the user switches via global hotkey before ever opening the flyout.
+    pub(crate) fn probe_focus_and_remember_at(
+        &self,
+        addr: &str,
+        epoch: u64,
+    ) -> Result<Option<Focus>, String> {
+        let (live_addr, dp, h1, h2) = self
+            .cfg
+            .lock()
+            .map(|c| (c.tv_address.clone(), c.dp_input, c.hdmi1_input, c.hdmi2_input))
+            .map_err(|_| "无法读取信号源配置".to_string())?;
+        if self.device_epoch() != epoch || !live_addr.trim().eq_ignore_ascii_case(addr.trim()) {
+            return Err("电视地址已变更，请重新切换".to_string());
+        }
+        let cmd = source::status_probe();
+        let (rc, out, _) = self.shell_at(addr, &cmd, 2500);
+        if self.device_epoch() != epoch
+            || !self.tv_address().trim().eq_ignore_ascii_case(addr.trim())
+        {
+            return Err("电视地址已变更，请重新切换".to_string());
+        }
+        if rc != 0 {
+            return Ok(None);
+        }
+        if let Some(ext) =
+            source::last_input(&out).and_then(|id| map_input_id_to_source(id, dp, h1, h2))
+        {
+            self.remember_external_source_for(addr, epoch, ext);
+        }
+        Ok(parse_focus(&out))
+    }
+
     fn build_status_query_cmd(need_bl: bool, need_vol: bool) -> String {
         let mut cmd = source::status_probe();
         if need_bl {
@@ -663,6 +697,46 @@ mod tests {
 
         dev.remember_external_source_for("192.168.1.201:5555", epoch_b, SignalSource::Hdmi1);
         assert_eq!(dev.resolve_pc_source(), SignalSource::Hdmi1);
+    }
+
+    #[test]
+    fn probe_focus_and_remember_caches_external_input_for_auto_return() {
+        let fake = Arc::new(FakeAdbTransport::new(
+            vec![],
+            vec![],
+            vec![
+                (
+                    0,
+                    "SRC=24\nDisplay #0:\nmCurrentFocus=Window{u0 com.xiaomi.mitv.tvplayer/.ExternalSourceActivity}",
+                    "",
+                ),
+                (
+                    0,
+                    "SRC=24\nDisplay #0:\nmCurrentFocus=Window{u0 app.aerial.launcher/.MainActivity}",
+                    "",
+                ),
+            ],
+        ));
+        let dev = make_test_controller(fake);
+        let epoch = dev.device_epoch();
+        assert_eq!(dev.resolve_pc_source(), SignalSource::Dp);
+
+        assert_eq!(
+            dev.probe_focus_and_remember_at("192.168.1.200:5555", epoch),
+            Ok(Some(Focus::External))
+        );
+        // Remembered HDMI 2 from SRC=24 so subsequent Ctrl+Alt+D returns to HDMI 2 in Auto mode
+        assert_eq!(dev.resolve_pc_source(), SignalSource::Hdmi2);
+
+        assert_eq!(
+            dev.probe_focus_and_remember_at("192.168.1.200:5555", epoch),
+            Ok(Some(Focus::TV))
+        );
+
+        // Stale epoch is rejected cleanly
+        assert!(dev
+            .probe_focus_and_remember_at("192.168.1.200:5555", epoch.wrapping_add(1))
+            .is_err());
     }
 
     #[test]
