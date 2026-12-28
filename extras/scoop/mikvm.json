@@ -6,7 +6,7 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/Reeeabc/MiKVM/releases/download/v2.4.0/MiKVM-windows-x64-full.zip",
-            "hash": "8bbc4c37f7b0d1b8097fe71890ae585d37c76d352d08503988ed210953055fc5"
+            "hash": "fdab9bd244962c1362ed4d52e3b8d4f8166364d428e78c7b7a0897f851be944e"
         }
     },
     "shortcuts": [
